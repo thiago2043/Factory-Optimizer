@@ -1,0 +1,32 @@
+# .NET / C# build artifacts
+bin/
+obj/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+.vs/
+TestResults/
+*.nupkg
+*.snupkg
+*.binlog
+
+# Godot 4 generated / cache files
+.godot/
+.mono/
+*.translation
+*.import
+export_presets.cfg.bak
+
+# Backups e dumps temporários de diagnóstico
+*.bak
+*.bak*
+*~
+ultima_fabrica_copia.txt
+
+# Sistema operacional / IDEs
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

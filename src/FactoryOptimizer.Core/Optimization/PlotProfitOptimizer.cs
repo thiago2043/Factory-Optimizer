@@ -1,0 +1,2375 @@
+using FactoryOptimizer.Core.Domain;
+using FactoryOptimizer.Core.Geometry;
+using FactoryOptimizer.Core.Layout;
+using FactoryOptimizer.Core.Rules;
+using FactoryOptimizer.Core.Solvers.Math;
+using FactoryOptimizer.Core.Solvers.Placement;
+using FactoryOptimizer.Core.Solvers.Production;
+using FactoryOptimizer.Core.Solvers.Routing;
+using FactoryOptimizer.Core.Validation;
+
+namespace FactoryOptimizer.Core.Optimization;
+
+/// <summary>Contrato (Strategy) para otimização inversa: encher a plot maximizando lucro/min.</summary>
+public interface IPlotProfitOptimizer
+{
+    PlotProfitReport OptimizeForMaxProfit(
+        FactoryCatalog catalog,
+        PlotProfitRequest request,
+        BuildSpace buildSpace,
+        GameRuleset ruleset,
+        PlacementOptions? placementOptions = null,
+        RoutingOptions? routingOptions = null,
+        PhysicsConfig? physicsConfig = null);
+}
+
+/// <summary>
+/// Otimizador de Máximo Lucro/min sob restrições de Plot (2D/3D), Inventário e Orçamento:
+/// 1) Resolve um LP exato (Simplex) para obter o teto superior de lucro/min e a mistura ótima de receitas;
+/// 2) Extrai o módulo inteiro irredutível e executa Busca Binária em O(log K) sobre cópias físicas válidas
+///    (empacotadas + roteadas + validadas);
+/// 3) Compara também com o arredondamento inteiro direto do LP para inventários assimétricos;
+/// 4) Calcula lucro real por LP de vazão, compras necessárias, payback e recomendação do próximo upgrade.
+/// </summary>
+public sealed partial class PlotProfitOptimizer : IPlotProfitOptimizer
+{
+    private const double Eps = 1e-7;
+    private bool _probePlacementOnly;
+    private bool _lastProbeAllPlaced;
+    private double _lastBudgetRejectedInfraCost;
+    private double _lastBudgetRejectedOverrun;
+    private string? _lastRejectReason;
+    private static readonly AsyncLocal<List<string>?> LastTraceStore = new();
+    private static volatile IReadOnlyList<string> _lastGlobalTrace = Array.Empty<string>();
+    public static volatile string? LastFailedRoutingSnapshot;
+    public static IReadOnlyList<string> LastDiagnosticTrace =>
+        LastTraceStore.Value ?? _lastGlobalTrace;
+
+    private readonly ILinearProgramSolver _lpSolver;
+    private readonly IPlacementSolver _placementSolver;
+    private readonly IRoutingSolver _routingSolver;
+    private readonly LayoutValidationPipeline _validationPipeline;
+
+    private sealed record RecipeMachinePair(string RecipeId, string MachineId, RecipeDef Recipe, MachineDef Machine, double CyclesPerSec);
+
+    private sealed record EvaluatedCandidate(
+        FullOptimizationReport Report,
+        Dictionary<string, double> SoldRates,
+        Dictionary<string, double> MachineUtilization,
+        double NetProfitPerSecond,
+        int ModuleCopies,
+        double InfrastructureCost = 0,
+        double MachineCost = 0)
+    {
+        public double TotalCost => InfrastructureCost + MachineCost;
+
+        public bool IsBetterThan(EvaluatedCandidate? other)
+        {
+            if (other is null || NetProfitPerSecond > other.NetProfitPerSecond + 1e-6)
+                return true;
+            if (NetProfitPerSecond < other.NetProfitPerSecond - 1e-6)
+                return false;
+            if (System.Math.Abs(TotalCost - other.TotalCost) > 1e-6)
+                return TotalCost < other.TotalCost;
+            return Report.Layout!.Placeables.Count < other.Report.Layout!.Placeables.Count;
+        }
+    }
+
+    private sealed record PhysicalSearchResult(
+        EvaluatedCandidate? BestCandidate,
+        int Trials,
+        IReadOnlyList<UpgradeRecommendation> Upgrades);
+
+    public PlotProfitOptimizer(
+        ILinearProgramSolver? lpSolver = null,
+        IPlacementSolver? placementSolver = null,
+        IRoutingSolver? routingSolver = null,
+        LayoutValidationPipeline? validationPipeline = null)
+    {
+        _lpSolver = lpSolver ?? new TwoPhaseSimplexSolver();
+        _placementSolver = placementSolver ?? new TopologicalPackingPlacer();
+        _routingSolver = routingSolver ?? new PathFinder3DRouter();
+        _validationPipeline = validationPipeline ?? LayoutValidationPipeline.CreateDefault();
+    }
+
+    public PlotProfitReport OptimizeForMaxProfit(
+        FactoryCatalog catalog,
+        PlotProfitRequest request,
+        BuildSpace buildSpace,
+        GameRuleset ruleset,
+        PlacementOptions? placementOptions = null,
+        RoutingOptions? routingOptions = null,
+        PhysicsConfig? physicsConfig = null)
+    {
+        ArgumentNullException.ThrowIfNull(catalog);
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(buildSpace);
+        ArgumentNullException.ThrowIfNull(ruleset);
+        if (request.FocusItemId is { } itemId && !catalog.Items.ContainsKey(itemId))
+            return new PlotProfitReport(false, $"Cadastre o item escolhido para venda: {itemId}.");
+
+OptimizationRunContext.ThrowIfCancellationRequested();
+        OptimizationRunContext.SetPhase("Resolvendo LP inicial (Simplex)...");
+        OptimizationRunContext.Log($"PROFIT_START focus={request.FocusItemId ?? "(livre)"} budget={(request.CashBudget.HasValue ? request.CashBudget.Value.ToString("G") : "inf")} invOnly={request.InventoryOnly}");
+        var (buildableArea, buildableVolume) = ComputeBuildableCapacity(buildSpace, ruleset);
+        if (buildableArea <= 0 || buildableVolume <= 0)
+            return new PlotProfitReport(false, "A plot não possui células construíveis disponíveis.");
+
+        // 1. Coleta pares (Receita, Máquina) elegíveis
+        var recipeFilter = FactoryRuleEvaluator.RecipeFilter(catalog, request.RecipeFilter, ruleset, physicsConfig);
+        var pairs = CollectEligiblePairs(catalog, request, recipeFilter, physicsConfig?.MaxBeltRatePerSecond ?? double.PositiveInfinity);
+        if (pairs.Count == 0)
+            return new PlotProfitReport(false, "Nenhuma receita/máquina elegível encontrada no catálogo.");
+
+        // 2. Resolve o LP Global de Lucro sob Inventário + Orçamento + Espaço -> Teto Superior Exato (UB)
+        var upperBoundResult = SolveGlobalProfitUpperBoundLp(catalog, request, pairs, ruleset, buildableArea, buildableVolume);
+        if (!upperBoundResult.Success || upperBoundResult.ProfitPerSecond <= Eps || upperBoundResult.ContinuousCounts.Count == 0)
+        {
+            var reason = request.InventoryOnly && request.MachineInventory.Count == 0
+                ? "Modo 'Só Inventário' ativo, mas nenhuma máquina foi informada no inventário."
+                : "Nenhuma combinação lucrativa viável dentro do inventário, orçamento e espaço informados.";
+            return new PlotProfitReport(false, reason);
+        }
+
+        double lpUpperBoundPerMin = upperBoundResult.ProfitPerSecond * 60.0;
+        var pOpt = (placementOptions ?? new PlacementOptions { UseRepeatableModules = true }) with
+        {
+            AllowDirectCoupling = routingOptions?.AllowDirectCoupling ?? physicsConfig?.AllowDirectCoupling ?? true
+        };
+        var rOpt = routingOptions ?? RoutingOptions.FromPhysics(physicsConfig ?? PhysicsConfig.Default);
+        rOpt = rOpt with
+        {
+            TransportPieces = rOpt.TransportPieces ?? catalog.TransportPieces.Values.ToList(),
+            ChannelCatalog = rOpt.ChannelCatalog ?? catalog.Channels
+        };
+        var effectivePhysics = physicsConfig ?? PhysicsConfig.Default with
+        {
+            AllowMixedItemsOnLine = rOpt.AllowMixedItemsOnLine, MaxBeltRatePerSecond = rOpt.MaxChannelRatePerCell,
+            BeltSpeedCellsPerSecond = rOpt.BeltSpeedCellsPerSecond, AllowDirectCoupling = rOpt.AllowDirectCoupling,
+            EnableBallisticArcs = rOpt.EnableBallisticArcs, AllowBackboardFreefall = rOpt.AllowBackboardFreefall,
+            MaxBallisticDropCells = rOpt.MaxBallisticDropCells
+        };
+        var trace = InResidualPass.Value && LastTraceStore.Value is { } existingTrace
+            ? existingTrace
+            : new List<string>();
+        LastTraceStore.Value = trace;
+        _lastGlobalTrace = trace;
+        if (!InResidualPass.Value) LastFailedRoutingSnapshot = null;
+
+        var winner = Search(upperBoundResult.ContinuousCounts, upperBoundResult.ProfitPerSecond, request);
+        int evaluatedCount = winner.Trials;
+
+        if (request.FocusItemId is null &&
+            upperBoundResult.ProfitPerSecond > (winner.BestCandidate?.NetProfitPerSecond ?? 0.0) + 1e-6)
+        {
+            // A mistura ideal do LP pode precisar de ligações impossíveis no mapa.
+            // Busca também cadeias de venda alternativas e compara apenas layouts físicos válidos.
+            var outputTokens = pairs.SelectMany(p => p.Recipe.Outputs.Keys).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var producibleIds = outputTokens.Where(token => !TagSet.IsReferenceSelector(token))
+                .Concat(outputTokens.Where(TagSet.IsReferenceSelector)
+                    .SelectMany(token => catalog.FindItemsMatchingReference(token).Select(item => item.Id)))
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var sellableItems = catalog.Items.Values.Where(item =>
+                !item.IsRawResource && item.EstimateTotalMoneyValue(catalog) > 0.0 &&
+                (upperBoundResult.SoldItems.Length != 1 ||
+                    !string.Equals(item.Id, upperBoundResult.SoldItems[0], StringComparison.OrdinalIgnoreCase)) &&
+                producibleIds.Contains(item.Id));
+
+            var alternatives = sellableItems.Select(item =>
+            {
+                OptimizationRunContext.ThrowIfCancellationRequested();
+                var focus = request.WithFocus(item.Id);
+                return (Request: focus, Bound: SolveGlobalProfitUpperBoundLp(
+                    catalog, focus, pairs, ruleset, buildableArea, buildableVolume));
+            })
+                .Where(x => x.Bound.Success && x.Bound.ContinuousCounts.Count > 0)
+                .OrderByDescending(x => x.Bound.ProfitPerSecond)
+                .ThenBy(x => x.Request.FocusItemId, StringComparer.OrdinalIgnoreCase)
+                .Take(InResidualPass.Value ? 12 : 3);
+
+            if (!InResidualPass.Value && upperBoundResult.SoldItems.Length == 1 &&
+                (winner.BestCandidate is null || winner.BestCandidate.NetProfitPerSecond < upperBoundResult.ProfitPerSecond * 0.55))
+            {
+                var primaryFocus = request.WithFocus(upperBoundResult.SoldItems[0]);
+                var primaryCompact = Search(upperBoundResult.ContinuousCounts, upperBoundResult.ProfitPerSecond, primaryFocus);
+                evaluatedCount += primaryCompact.Trials;
+                if (primaryCompact.BestCandidate is { } pc && pc.IsBetterThan(winner.BestCandidate))
+                    winner = primaryCompact;
+            }
+
+            foreach (var alternative in alternatives)
+            {
+                if (InResidualPass.Value && IsResidualTimedOut())
+                    break;
+                if (alternative.Bound.ProfitPerSecond <= (winner.BestCandidate?.NetProfitPerSecond ?? 0.0) + 1e-6)
+                    break;
+
+                var trial = Search(alternative.Bound.ContinuousCounts, alternative.Bound.ProfitPerSecond, alternative.Request);
+                evaluatedCount += trial.Trials;
+                if (trial.BestCandidate is { } candidate && candidate.IsBetterThan(winner.BestCandidate))
+                    winner = trial;
+            }
+        }
+
+        PhysicalSearchResult Search(Dictionary<int, double> counts, double bound, PlotProfitRequest objective) =>
+            SearchPhysicalLayouts(catalog, objective, buildSpace, ruleset, pOpt, rOpt, effectivePhysics,
+                buildableArea, buildableVolume, pairs, counts, bound, trace,
+                compactAlternative: InResidualPass.Value || (request.FocusItemId is null && objective.FocusItemId is not null));
+
+        if (winner.BestCandidate is not { } bestCandidate)
+        {
+            return new PlotProfitReport(
+                isFeasible: false,
+                message: "Não foi possível encaixar e rotear um módulo inteiro completo dentro do espaço/orçamento atual.",
+                lpUpperBoundProfitPerMinute: lpUpperBoundPerMin,
+                evaluatedPhysicalCandidates: evaluatedCount,
+                upgradeRecommendations: winner.Upgrades);
+        }
+
+        if (!InResidualPass.Value && pOpt.UseRepeatableModules &&
+            bestCandidate.NetProfitPerSecond < upperBoundResult.ProfitPerSecond - 1e-6)
+        {
+            bestCandidate = TryFillResidualSpace(
+                catalog, request, buildSpace, ruleset, pOpt, rOpt, effectivePhysics,
+                bestCandidate, upperBoundResult.ProfitPerSecond, ref evaluatedCount);
+        }
+
+        var (breakdown, machineSpend) = ComputePurchaseBreakdown(catalog, request, bestCandidate.Report.Production.RoundedMachinesByType);
+        double totalSpent = machineSpend + bestCandidate.InfrastructureCost;
+        double? remainingBudget = request.CashBudget.HasValue
+            ? System.Math.Max(0.0, request.CashBudget.Value - totalSpent)
+            : null;
+        double actualPerMin = bestCandidate.NetProfitPerSecond * 60.0;
+        double paybackMin = (totalSpent > 1e-6 && actualPerMin > 1e-6) ? totalSpent / actualPerMin : 0.0;
+        double occupiedCells = bestCandidate.Report.Layout!.OccupiedPlaceableCells + bestCandidate.Report.Layout.OccupiedRouteCells;
+        double totalSpace = ruleset.Is3D ? buildableVolume : buildableArea;
+        double spacePct = totalSpace > 0 ? System.Math.Min(100.0, occupiedCells / totalSpace * 100.0) : 0.0;
+        string summaryMsg = bestCandidate.ModuleCopies > 1
+            ? $"Layout com {bestCandidate.ModuleCopies} módulos (${actualPerMin:N1}/min) após {evaluatedCount} teste(s) físico(s)."
+            : $"Layout lucrativo encontrado (${actualPerMin:N1}/min) avaliado em {evaluatedCount} teste(s) físico(s).";
+
+        return new PlotProfitReport(
+            isFeasible: true,
+            message: summaryMsg,
+            optimizationReport: bestCandidate.Report,
+            lpUpperBoundProfitPerMinute: lpUpperBoundPerMin,
+            actualNetProfitPerSecond: bestCandidate.NetProfitPerSecond,
+            moduleCopiesPlaced: bestCandidate.ModuleCopies,
+            evaluatedPhysicalCandidates: evaluatedCount,
+            spaceUtilizationPercent: spacePct,
+            totalMoneySpent: totalSpent,
+            remainingBudget: remainingBudget,
+            paybackMinutes: paybackMin,
+            soldItemsPerSecond: bestCandidate.SoldRates,
+            machineBreakdown: breakdown,
+            upgradeRecommendations: winner.Upgrades,
+            infrastructureMoneySpent: bestCandidate.InfrastructureCost);
+    }
+
+    private PhysicalSearchResult SearchPhysicalLayouts(
+        FactoryCatalog catalog, PlotProfitRequest request, BuildSpace buildSpace, GameRuleset ruleset,
+        PlacementOptions pOpt, RoutingOptions rOpt, PhysicsConfig effectivePhysics,
+        double buildableArea, double buildableVolume, List<RecipeMachinePair> pairs,
+        Dictionary<int, double> continuousCounts, double profitBoundPerSecond, List<string> trace, bool compactAlternative)
+    {
+        var activePairs = continuousCounts
+            .Select(kv => (Pair: pairs[kv.Key], ContinuousCount: kv.Value))
+            .OrderByDescending(x => x.ContinuousCount)
+            .ToList();
+        string objective = request.FocusItemId ?? "(livre)";
+        string searchLine = $"LP_UB=${profitBoundPerSecond * 60.0:N1}/min | focus={objective} | activePairs=[{string.Join(", ", activePairs.Select(x => $"{x.Pair.MachineId}:{x.ContinuousCount:0.###}"))}]";
+        trace.Add(searchLine);
+        OptimizationRunContext.Log(searchLine);
+        int evaluatedCount = 0;
+        var evaluatedKeys = new HashSet<string>(StringComparer.Ordinal);
+
+        EvaluatedCandidate? bestCandidate = null;
+        void Consider(EvaluatedCandidate? cand, IReadOnlyDictionary<string, string>? diagOverride = null)
+        {
+            if (cand is null) { var rej = _lastRejectReason ?? "cand=null(throughput=0 ou budget)"; trace.Add(rej); OptimizationRunContext.Log(rej); _lastRejectReason = null; return; }
+            if (!cand.Report.IsFullyValid)
+            {
+                var cnt = string.Join(",", cand.Report.Production.RoundedMachinesByType.Select(kv => $"{kv.Key}:{kv.Value}"));
+                int unp = cand.Report.Placement?.UnplacedMachines.Count ?? -1;
+                int fail = cand.Report.Routing?.FailedNetIds.Count ?? -1;
+                int conf = cand.Report.Routing?.RemainingConflicts ?? -1;
+                var errs = string.Join("; ", cand.Report.Validation?.Errors.Take(4).Select(e => $"{e.Code}:{e.Message}") ?? Array.Empty<string>());
+                var diagSource = cand.Report.Routing is not null
+                    ? (diagOverride ?? PathFinder3DRouter.LastNetDiagnostics)
+                    : null;
+                var failEntries = diagSource is null
+                    ? Enumerable.Empty<string>()
+                    : (cand.Report.Routing?.FailedNetIds ?? Array.Empty<string>()).Take(4).Select(id =>
+                        $"{id}=>{diagSource.GetValueOrDefault(id, "?")}")
+                        .Concat(diagSource.Where(kv => kv.Key.StartsWith("CONFLICT@")).Take(2).Select(kv =>
+                            $"{kv.Key}=>{kv.Value}"));
+                var failSample = string.Join(" | ", failEntries);
+                if (LastFailedRoutingSnapshot is null && cand.Report.Placement?.AllPlaced == true && cand.Report.Layout is not null)
+                {
+                    var nonOre = cand.Report.Layout.Routes.Values
+                        .Where(r => !r.ItemId.Contains("ore", StringComparison.OrdinalIgnoreCase))
+                        .OrderBy(r => r.NetId, StringComparer.OrdinalIgnoreCase)
+                        .Select(r => $"  ROUTE {r.NetId} ({r.ItemId} direct={r.IsDirectCoupling}): {r.SourcePort.WorldCell}({r.SourcePort.WorldFace}) -> {r.TargetPort.WorldCell}({r.TargetPort.WorldFace}) cells={r.Cells.Count}");
+                    LastFailedRoutingSnapshot = FactoryOptimizer.Core.Application.FactorySnapshotExporter.Export(cand.Report.Layout, cand.Report)
+                        + "\nNON_ORE_ROUTES:\n" + string.Join("\n", nonOre);
+                }
+                var failLine = $"FAIL [{cnt}] unp={unp} fail={fail} conf={conf} [{failSample}] val=[{errs}] notes=[{string.Join(";", cand.Report.UnpairedFlowNotes.Take(2))}]"; trace.Add(failLine); OptimizationRunContext.Log(failLine);
+                return;
+            }
+            var okLine = $"OK [{string.Join(",", cand.Report.Production.RoundedMachinesByType.Select(kv => $"{kv.Key}:{kv.Value}"))}] profit=${cand.NetProfitPerSecond * 60:N1}/min"; trace.Add(okLine); OptimizationRunContext.Log(okLine);
+            if (cand.IsBetterThan(bestCandidate))
+                bestCandidate = cand;
+        }
+
+        var unitCounts = BuildIrreducibleUnitModule(activePairs);
+        int maxAffordableK = ComputeMaxAffordableAndFittingCopies(
+            catalog, request, unitCounts, ruleset, buildableArea, buildableVolume);
+        var activeRunCtrl = OptimizationRunContext.Current;
+
+        if (compactAlternative)
+        {
+            // Cadeias alternativas começam como módulos pequenos, para comparar mais produtos
+            // sem repetir toda a busca de posicionamento e de roteamento do objetivo principal.
+            if (!InResidualPass.Value)
+            {
+                var batch = Enumerable.Range(1, System.Math.Min(2, maxAffordableK))
+                    .Select(scale => (Counts: unitCounts.ToDictionary(p => p.Key, p => p.Value * scale),
+                        ModuleCopies: scale, ProbeValue: scale)).ToList();
+                foreach (var options in new[] { WithOpenCorridors(pOpt), pOpt })
+                {
+                    evaluatedCount += batch.Count;
+                    foreach (var trial in EvaluateCountsBatchParallel(batch, catalog, request, buildSpace, ruleset,
+                        options, rOpt, effectivePhysics, activeRunCtrl))
+                    {
+                        Consider(trial.Candidate, trial.RoutingDiag);
+                        if (options.UseRepeatableModules && trial.Candidate is { Report.IsFullyValid: true } candidate)
+                        {
+                            var repeated = RepeatRoutedModule(catalog, request, buildSpace, ruleset, rOpt, pairs,
+                                candidate, profitBoundPerSecond, buildableArea, buildableVolume, ref evaluatedCount);
+                            if (repeated.ModuleCopies > candidate.ModuleCopies && repeated.IsBetterThan(bestCandidate))
+                                bestCandidate = repeated;
+                        }
+                    }
+                }
+            }
+
+            if (pOpt.UseRepeatableModules)
+            foreach (bool shallow in new[] { false, true })
+            {
+                if (InResidualPass.Value && IsResidualTimedOut())
+                    break;
+                if (shallow && (!ruleset.SupportsFreefall || ruleset is Voxel3DRuleset { RequireGroundOrSupport: true }))
+                    continue;
+                var compactBatch = BuildCompactCounts(activePairs, pairs, unitCounts, residualOnly: InResidualPass.Value, includeSharedDouble: !shallow)
+                    .Where(counts => IsWithinInventoryAndBudget(catalog, request, counts))
+                    .Select(counts => (counts, 1, 1)).ToList();
+                if (compactBatch.Count == 0) continue;
+                foreach (var compactSpace in GetCompactModuleSpaces(buildSpace, ruleset, shallow))
+                {
+                    if (InResidualPass.Value && IsResidualTimedOut())
+                        break;
+                evaluatedCount += compactBatch.Count;
+                foreach (var trial in EvaluateCountsBatchParallel(compactBatch, catalog, request, compactSpace, ruleset,
+                    WithOpenCorridors(pOpt) with { UseShallowSourceDeck = shallow }, rOpt, effectivePhysics, activeRunCtrl))
+                {
+                    if (trial.Candidate is not { Report.IsFullyValid: true } candidate)
+                    {
+                        Consider(trial.Candidate, trial.RoutingDiag);
+                        continue;
+                    }
+
+                    var layout = candidate.Report.Layout!;
+                    layout.UpdateSpace(buildSpace.WithReplacedAnchors(layout.Space.FixedAnchors));
+                    var validation = _validationPipeline.Validate(layout, rOpt.TransportPieces, catalog);
+                    if (!validation.IsValid) continue;
+                    candidate = candidate with
+                    {
+                        Report = new FullOptimizationReport(candidate.Report.Production, candidate.Report.Placement,
+                            candidate.Report.Routing, validation)
+                    };
+                    Consider(candidate);
+                    var repeated = RepeatRoutedModule(catalog, request, buildSpace, ruleset, rOpt, pairs,
+                        candidate, profitBoundPerSecond, buildableArea, buildableVolume, ref evaluatedCount);
+                    if (repeated.IsBetterThan(bestCandidate))
+                        bestCandidate = repeated;
+
+                    var boosted = TryAddElevatedSources(catalog, request, rOpt, pairs, candidate, ref evaluatedCount);
+                    if (boosted is not null)
+                    {
+                        var enlarged = RepeatRoutedModule(catalog, request, buildSpace, ruleset, rOpt, pairs,
+                            boosted, profitBoundPerSecond, buildableArea, buildableVolume, ref evaluatedCount);
+                        if (enlarged.IsBetterThan(bestCandidate))
+                            bestCandidate = enlarged;
+                    }
+                }
+                }
+            }
+
+            return new PhysicalSearchResult(bestCandidate, evaluatedCount, bestCandidate is null ? [] :
+                BuildUpgradeRecommendations(catalog, request, bestCandidate, activePairs, unitCounts,
+                    maxAffordableK, bestCandidate.ModuleCopies, buildSpace, ruleset));
+        }
+
+        // 3. Candidato A: Busca Binária O(log K) sobre o Módulo Inteiro Irredutível
+        int bestModularK = 0;
+        var phase3PlacedCounts = new List<Dictionary<RecipeMachinePair, int>>();
+        var phase3UnplacedCounts = new List<Dictionary<RecipeMachinePair, int>>();
+        var phase3RoutedFailCounts = new List<Dictionary<RecipeMachinePair, int>>();
+        if (maxAffordableK >= 1)
+        {
+            int lo = 1;
+            int hi = maxAffordableK;
+
+            while (lo <= hi)
+            {
+                OptimizationRunContext.EnforceResourceGuard(allowGc: true);
+                int workerCap = activeRunCtrl?.GetEffectiveWorkerTarget() ?? 1;
+                var probes = PickKaryProbes(lo, hi, workerCap);
+
+                var batch = new List<(Dictionary<RecipeMachinePair, int> Counts, int ModuleCopies, int ProbeValue)>();
+                foreach (int probeK in probes)
+                {
+                    var scaledCounts = unitCounts.ToDictionary(kv => kv.Key, kv => kv.Value * probeK);
+                    if (!evaluatedKeys.Add(BuildCountsKey(scaledCounts))) continue;
+                    batch.Add((scaledCounts, probeK, probeK));
+                }
+
+                if (batch.Count == 0) break;
+
+                evaluatedCount += batch.Count;
+                var results = EvaluateCountsBatchParallel(batch, catalog, request, buildSpace, ruleset, pOpt, rOpt, effectivePhysics, activeRunCtrl);
+
+                int highestValid = -1;
+                int lowestInvalidAbove = int.MaxValue;
+                foreach (var res in results)
+                {
+                    Consider(res.Candidate, res.RoutingDiag);
+                    if (res.Candidate is not null && res.Candidate.Report.IsFullyValid)
+                    {
+                        phase3PlacedCounts.Add(res.Counts);
+                        if (res.ProbeValue > bestModularK) bestModularK = res.ProbeValue;
+                        if (res.ProbeValue > highestValid) highestValid = res.ProbeValue;
+                    }
+                    else if (res.Candidate?.Report.Placement is { } pl)
+                    {
+                        if (pl.UnplacedMachines.Count == 0)
+                        {
+                            phase3PlacedCounts.Add(res.Counts);
+                            phase3RoutedFailCounts.Add(res.Counts);
+                        }
+                        else
+                        {
+                            phase3UnplacedCounts.Add(res.Counts);
+                        }
+                    }
+                }
+                foreach (var res in results)
+                {
+                    bool valid = res.Candidate is not null && res.Candidate.Report.IsFullyValid;
+                    if (!valid && res.ProbeValue > highestValid && res.ProbeValue < lowestInvalidAbove)
+                        lowestInvalidAbove = res.ProbeValue;
+                }
+
+                if (highestValid >= 0)
+                {
+                    lo = highestValid + 1;
+                    if (lowestInvalidAbove < int.MaxValue)
+                        hi = System.Math.Min(hi, lowestInvalidAbove - 1);
+                }
+                else
+                {
+                    hi = probes[0] - 1;
+                }
+            }
+        }
+
+        // 4. Candidato B: Arredondamento inteiro direto (floor) da solução LP (excelente para inventário assimétrico)
+        // 3B. Candidato A2: Sonda rapida de capacidade fisica de posicionamento (sem rotear) e refinamento ate o teto real (ex.: 56 minas)
+        var fracUnit = BuildIrreducibleUnitModule(activePairs);
+        var anchorEntry = fracUnit.OrderByDescending(kv => kv.Value).FirstOrDefault();
+        int minRoutedFailAnchor = int.MaxValue;
+        if (anchorEntry.Key is not null && anchorEntry.Value >= 2)
+        {
+            double lpAnchorCont = activePairs.First(x => x.Pair == anchorEntry.Key).ContinuousCount;
+            int maxLpAnchor = (int)System.Math.Floor(lpAnchorCont + 1e-6);
+            int bestAnchorCount = bestCandidate?.Report.Production.Allocations
+                .FirstOrDefault(a => string.Equals(a.RecipeId, anchorEntry.Key.RecipeId, StringComparison.OrdinalIgnoreCase))
+                ?.RoundedMachines ?? 0;
+
+            Dictionary<RecipeMachinePair, int> BuildScaledCounts(int anchorCount)
+            {
+                // Escala a vazão antes de arredondar, para compartilhar processadores que ainda têm capacidade.
+                return activePairs.ToDictionary(x => x.Pair, x => x.Pair == anchorEntry.Key
+                    ? anchorCount
+                    : System.Math.Max(1, (int)System.Math.Ceiling(x.ContinuousCount / lpAnchorCont * anchorCount - 1e-6)));
+            }
+
+            bool IsSameScaledComposition(Dictionary<RecipeMachinePair, int> counts, int anchorCount) =>
+                BuildScaledCounts(anchorCount).All(kv => counts.GetValueOrDefault(kv.Key) == kv.Value);
+
+            var probePOpt = pOpt with { AnnealingSteps = 0 };
+            bool CanPlaceAnchorCount(int anchorCount, PlotProfitOptimizer? targetOpt = null)
+            {
+                var counts = BuildScaledCounts(anchorCount);
+                if (!IsWithinInventoryAndBudget(catalog, request, counts)) return false;
+                var runner = targetOpt ?? this;
+                runner._probePlacementOnly = true;
+                runner._lastProbeAllPlaced = false;
+                try
+                {
+                    runner.EvaluatePhysicalIntegerCandidate(catalog, request, counts, buildSpace, ruleset, probePOpt, rOpt, effectivePhysics, moduleCopies: 1);
+                    return runner._lastProbeAllPlaced;
+                }
+                finally
+                {
+                    runner._probePlacementOnly = false;
+                }
+            }
+
+            // Reaproveita limites de posicionamento/roteamento ja conhecidos da Fase 3
+            int maxKnownPlaceable = bestAnchorCount;
+            int minKnownUnplaceable = int.MaxValue;
+            foreach (var cMap in phase3PlacedCounts)
+                if (cMap.TryGetValue(anchorEntry.Key, out int aCnt) && IsSameScaledComposition(cMap, aCnt))
+                    maxKnownPlaceable = System.Math.Max(maxKnownPlaceable, aCnt);
+            foreach (var cMap in phase3UnplacedCounts)
+                if (cMap.TryGetValue(anchorEntry.Key, out int aCnt) && IsSameScaledComposition(cMap, aCnt))
+                    minKnownUnplaceable = System.Math.Min(minKnownUnplaceable, aCnt);
+            foreach (var cMap in phase3RoutedFailCounts)
+                if (cMap.TryGetValue(anchorEntry.Key, out int aCnt) && IsSameScaledComposition(cMap, aCnt))
+                    minRoutedFailAnchor = System.Math.Min(minRoutedFailAnchor, aCnt);
+
+            // Descobre em paralelo (k-aria) o maior numero de maquinas que fisicamente cabe abaixo do teto de roteamento
+            int pHi = System.Math.Min(maxLpAnchor, System.Math.Min(minKnownUnplaceable - 1, minRoutedFailAnchor - 1));
+            int maxPlaceableAnchor = System.Math.Min(maxKnownPlaceable, pHi);
+            int pLo = maxKnownPlaceable >= pHi
+                ? pHi + 1
+                : System.Math.Max(1, maxPlaceableAnchor + 1);
+            while (pLo <= pHi)
+            {
+                OptimizationRunContext.EnforceResourceGuard(allowGc: false);
+                int workerCap = activeRunCtrl?.GetEffectiveWorkerTarget() ?? 1;
+                var probes = PickKaryProbes(pLo, pHi, workerCap);
+                var fits = new bool[probes.Count];
+
+                if (probes.Count == 1 || activeRunCtrl is null || workerCap <= 1)
+                {
+                    using var _ = activeRunCtrl is not null && activeRunCtrl.ActiveWorkers == 0 ? activeRunCtrl.TrackActiveWork() : null;
+                    for (int pi = 0; pi < probes.Count; pi++)
+                        fits[pi] = CanPlaceAnchorCount(probes[pi], this);
+                }
+                else
+                {
+                    System.Threading.Tasks.Parallel.For(0, probes.Count,
+                        new System.Threading.Tasks.ParallelOptions { CancellationToken = activeRunCtrl.Token },
+                        pi =>
+                        {
+                            using var _ = OptimizationRunContext.Enter(activeRunCtrl);
+                            activeRunCtrl.EnterWorkerSlot();
+                            try
+                            {
+                                activeRunCtrl.EnforceResourceGuard(allowGc: false);
+                                var workerOpt = new PlotProfitOptimizer(_lpSolver, _placementSolver, _routingSolver, _validationPipeline);
+                                fits[pi] = CanPlaceAnchorCount(probes[pi], workerOpt);
+                            }
+                            finally
+                            {
+                                activeRunCtrl.ExitWorkerSlot();
+                            }
+                        });
+                }
+
+                int highestFit = -1;
+                int lowestNoFitAbove = int.MaxValue;
+                for (int pi = 0; pi < probes.Count; pi++)
+                {
+                    if (fits[pi])
+                    {
+                        if (probes[pi] > maxPlaceableAnchor) maxPlaceableAnchor = probes[pi];
+                        if (probes[pi] > highestFit) highestFit = probes[pi];
+                    }
+                }
+                for (int pi = 0; pi < probes.Count; pi++)
+                {
+                    if (!fits[pi] && probes[pi] > highestFit && probes[pi] < lowestNoFitAbove)
+                        lowestNoFitAbove = probes[pi];
+                }
+
+                if (highestFit >= 0)
+                {
+                    pLo = highestFit + 1;
+                    if (lowestNoFitAbove < int.MaxValue)
+                        pHi = System.Math.Min(pHi, lowestNoFitAbove - 1);
+                }
+                else
+                {
+                    pHi = probes[0] - 1;
+                }
+            }
+
+            if (maxPlaceableAnchor > bestAnchorCount)
+            {
+                int fracLo = bestAnchorCount + 1;
+                int fracHi = maxPlaceableAnchor;
+                bool firstFracWave = true;
+
+                while (fracLo <= fracHi)
+                {
+                    OptimizationRunContext.EnforceResourceGuard(allowGc: true);
+                    int workerCap = activeRunCtrl?.GetEffectiveWorkerTarget() ?? 1;
+                    List<int> probes;
+                    if (firstFracWave && workerCap <= 1)
+                        probes = [fracHi];
+                    else
+                    {
+                        probes = PickKaryProbes(fracLo, fracHi, workerCap);
+                        if (bestCandidate is null && !probes.Contains(fracLo))
+                            probes[0] = fracLo;
+                        if (firstFracWave && minRoutedFailAnchor == int.MaxValue && !probes.Contains(fracHi))
+                            probes[^1] = fracHi;
+                    }
+                    firstFracWave = false;
+
+                    var batch = new List<(Dictionary<RecipeMachinePair, int> Counts, int ModuleCopies, int ProbeValue)>();
+                    var skippedSet = new HashSet<int>();
+                    foreach (int aVal in probes)
+                    {
+                        var fracCounts = BuildScaledCounts(aVal);
+                        if (!evaluatedKeys.Add(BuildCountsKey(fracCounts)))
+                        {
+                            skippedSet.Add(aVal);
+                            continue;
+                        }
+                        batch.Add((fracCounts, 1, aVal));
+                    }
+
+                    if (batch.Count == 0)
+                    {
+                        fracHi = probes[0] - 1;
+                        continue;
+                    }
+
+                    evaluatedCount += batch.Count;
+                    var results = EvaluateCountsBatchParallel(batch, catalog, request, buildSpace, ruleset, pOpt, rOpt, effectivePhysics, activeRunCtrl);
+
+                    int highestValid = -1;
+                    int lowestInvalidAbove = int.MaxValue;
+                    foreach (var res in results)
+                    {
+                        Consider(res.Candidate, res.RoutingDiag);
+                        if (res.Candidate is not null && res.Candidate.Report.IsFullyValid)
+                        {
+                            if (res.ProbeValue > highestValid) highestValid = res.ProbeValue;
+                        }
+                        else if (res.Candidate is not null && res.Candidate.Report.Placement is { UnplacedMachines.Count: 0 })
+                        {
+                            minRoutedFailAnchor = System.Math.Min(minRoutedFailAnchor, res.ProbeValue);
+                        }
+                    }
+
+                    foreach (var res in results)
+                    {
+                        bool valid = res.Candidate is not null && res.Candidate.Report.IsFullyValid;
+                        if (!valid && res.ProbeValue > highestValid && res.ProbeValue < lowestInvalidAbove)
+                            lowestInvalidAbove = res.ProbeValue;
+                    }
+                    foreach (int sk in skippedSet)
+                    {
+                        if (sk > highestValid && sk < lowestInvalidAbove)
+                            lowestInvalidAbove = sk;
+                    }
+
+                    if (highestValid >= 0)
+                    {
+                        fracLo = highestValid + 1;
+                        if (lowestInvalidAbove < int.MaxValue)
+                            fracHi = System.Math.Min(fracHi, lowestInvalidAbove - 1);
+                    }
+                    else
+                    {
+                        fracHi = probes[0] - 1;
+                    }
+                }
+            }
+        }
+
+        var flooredCounts = new Dictionary<RecipeMachinePair, int>();
+        foreach (var (pair, cont) in activePairs)
+        {
+            int fl = (int)System.Math.Floor(cont + 1e-6);
+            if (fl >= 1) flooredCounts[pair] = fl;
+        }
+
+        if (flooredCounts.Count > 0 && IsWithinInventoryAndBudget(catalog, request, flooredCounts))
+        {
+            bool sameAsModular = bestModularK > 0
+                && flooredCounts.Count == unitCounts.Count
+                && flooredCounts.All(kv => unitCounts.TryGetValue(kv.Key, out int u) && u * bestModularK == kv.Value);
+
+            if (!sameAsModular && evaluatedKeys.Add(BuildCountsKey(flooredCounts)))
+            {
+                evaluatedCount++;
+                var floorCand = EvaluatePhysicalIntegerCandidate(
+                    catalog, request, flooredCounts, buildSpace, ruleset, pOpt, rOpt, effectivePhysics, moduleCopies: 1);
+                Consider(floorCand);
+            }
+        }
+
+        // 4B. Busca Inteira Branch-and-Bound (MILP) sobre todo o catalogo sob orcamento/inventario/setup fracionario
+        bool shouldRunMilp = request.CashBudget.HasValue
+            || request.InventoryOnly
+            || activePairs.Any(x => x.ContinuousCount < 1.0 - 1e-5)
+            || bestCandidate is null;
+
+        if (shouldRunMilp)
+        {
+            var triedKeys = new HashSet<string>(evaluatedKeys, StringComparer.Ordinal);
+            var triedBudgets = new List<double>();
+            var pending = new List<(double ProfitPerSec, Dictionary<RecipeMachinePair, int> Counts)>();
+
+            void AddBbCandidates(double? budgetCap)
+            {
+                var found = SolveIntegerProfitCandidatesBranchAndBound(
+                    catalog, request, pairs, ruleset, buildableArea, buildableVolume, budgetCap);
+                foreach (var item in found)
+                {
+                    if (!IsWithinInventoryAndBudget(catalog, request, item.Counts)) continue;
+                    string key = BuildCountsKey(item.Counts);
+                    if (triedKeys.Add(key))
+                        pending.Add(item);
+                }
+                pending.Sort((a, b) => b.ProfitPerSec.CompareTo(a.ProfitPerSec));
+            }
+
+            AddBbCandidates(request.CashBudget);
+
+            void EnqueueStepDownNeighbors(Dictionary<RecipeMachinePair, int> failedCounts, int unplacedCount = 0)
+            {
+                bool addedAny = false;
+                void TryEnqueueReduced(Dictionary<RecipeMachinePair, int> reduced)
+                {
+                    if (!IsWithinInventoryAndBudget(catalog, request, reduced)) return;
+                    string key = BuildCountsKey(reduced);
+                    if (!triedKeys.Add(key)) return;
+                    if (!IsIntegerCandidateEconomicallyFeasible(catalog, request, reduced, ruleset, buildableArea, buildableVolume, request.CashBudget))
+                        return;
+
+                    var tp = SolveFixedMachineThroughputLp(catalog, request, reduced, buildSpace);
+                    if (!tp.Success || tp.NetProfitPerSecond <= Eps) return;
+                    if (bestCandidate is not null && tp.NetProfitPerSecond <= bestCandidate.NetProfitPerSecond + 1e-6)
+                        return;
+
+                    pending.Add((tp.NetProfitPerSecond, reduced));
+                    addedAny = true;
+                }
+
+                int totalMach = failedCounts.Values.Sum();
+                if (unplacedCount > 0 && totalMach > failedCounts.Count)
+                {
+                    double fitRatio = System.Math.Clamp((double)(totalMach - unplacedCount - 2) / totalMach, 0.20, 0.90);
+                    foreach (double scale in new[] { fitRatio, fitRatio * 0.65, fitRatio * 0.35 })
+                    {
+                        var scaled = failedCounts.ToDictionary(
+                            kv => kv.Key,
+                            kv => System.Math.Max(1, (int)System.Math.Floor(kv.Value * scale + 1e-6)));
+                        TryEnqueueReduced(scaled);
+                    }
+                    if (bestCandidate is null)
+                        TryEnqueueReduced(failedCounts.ToDictionary(kv => kv.Key, _ => 1));
+                }
+
+                foreach (var kv in failedCounts.Where(kv => kv.Value > 1).OrderByDescending(kv => kv.Value).Take(3))
+                {
+                    int jump = unplacedCount > 0 ? System.Math.Max(1, unplacedCount) : System.Math.Max(1, kv.Value / 4);
+                    var reduced = new Dictionary<RecipeMachinePair, int>(failedCounts)
+                    {
+                        [kv.Key] = System.Math.Max(1, kv.Value - jump)
+                    };
+                    TryEnqueueReduced(reduced);
+                }
+                if (addedAny)
+                    pending.Sort((a, b) => b.ProfitPerSec.CompareTo(a.ProfitPerSec));
+            }
+
+            int milpPhysicalTried = 0;
+            int milpRoutedTried = 0;
+            const int maxMilpPhysicalTrials = 24;
+            const int maxMilpRoutedTrials = 10;
+            var runCtrl = OptimizationRunContext.Current;
+            var milpWorkQueueLock = new object();
+            int workerCount = runCtrl is not null ? System.Math.Max(1, runCtrl.GetEffectiveWorkerTarget()) : 1;
+            int activePoolWorkers = 0;
+
+            bool TryDequeueNextMilp(out (double ProfitPerSec, Dictionary<RecipeMachinePair, int> Counts) nextItem)
+            {
+                lock (milpWorkQueueLock)
+                {
+                    while (pending.Count > 0 && milpPhysicalTried < maxMilpPhysicalTrials && milpRoutedTried < maxMilpRoutedTrials)
+                    {
+                        var item = pending[0];
+                        pending.RemoveAt(0);
+                        if (bestCandidate is not null && item.ProfitPerSec <= bestCandidate.NetProfitPerSecond + 1e-6)
+                        {
+                            pending.Clear();
+                            break;
+                        }
+                        if (!request.CashBudget.HasValue && !request.InventoryOnly &&
+                            bestCandidate is not null && anchorEntry.Key is not null && minRoutedFailAnchor < int.MaxValue &&
+                            item.Counts.Count == fracUnit.Count &&
+                            item.Counts.TryGetValue(anchorEntry.Key, out int nextAnchorCount) &&
+                            nextAnchorCount >= minRoutedFailAnchor &&
+                            fracUnit.Keys.All(item.Counts.ContainsKey))
+                            continue;
+
+                        milpPhysicalTried++;
+                        evaluatedCount++;
+                        activePoolWorkers++;
+                        nextItem = item;
+                        return true;
+                    }
+                }
+                nextItem = default;
+                return false;
+            }
+
+            void ProcessMilpOutcome(
+                Dictionary<RecipeMachinePair, int> counts,
+                EvaluatedCandidate? cand,
+                double rejInfra,
+                double rejOverrun,
+                string? rejReason,
+                IReadOnlyDictionary<string, string>? rDiag)
+            {
+                lock (milpWorkQueueLock)
+                {
+                    activePoolWorkers--;
+                    if (runCtrl?.Token.IsCancellationRequested == true)
+                    {
+                        System.Threading.Monitor.PulseAll(milpWorkQueueLock);
+                        return;
+                    }
+                    _lastBudgetRejectedInfraCost = rejInfra;
+                    _lastBudgetRejectedOverrun = rejOverrun;
+                    _lastRejectReason = rejReason;
+                    if (cand?.Report.Routing is not null) milpRoutedTried++;
+                    Consider(cand, rDiag ?? new Dictionary<string, string>());
+
+                    if (cand is null || !cand.Report.IsFullyValid)
+                    {
+                        int unpCount = cand is null ? 0 : (cand.Report.Placement?.UnplacedMachines.Count ?? -1);
+                        EnqueueStepDownNeighbors(counts, unpCount);
+                    }
+
+                    if (cand is null && rejInfra > 0.0 && request.CashBudget is { } rawBudget)
+                    {
+                        double[] targetBudgets =
+                        [
+                            System.Math.Max(0.0, rawBudget - rejOverrun - 1.0),
+                            System.Math.Max(0.0, rawBudget - rejInfra)
+                        ];
+                        foreach (double adjustedBudget in targetBudgets)
+                        {
+                            if (adjustedBudget > 0.0 && triedBudgets.Count < 4 &&
+                                !triedBudgets.Any(b => System.Math.Abs(b - adjustedBudget) < 1.0))
+                            {
+                                triedBudgets.Add(adjustedBudget);
+                                AddBbCandidates(adjustedBudget);
+                            }
+                        }
+                    }
+                    System.Threading.Monitor.PulseAll(milpWorkQueueLock);
+                }
+            }
+
+            if (workerCount <= 1 || runCtrl is null)
+            {
+                while (TryDequeueNextMilp(out var item))
+                {
+                    OptimizationRunContext.EnforceResourceGuard(allowGc: true);
+                    _lastBudgetRejectedInfraCost = 0.0;
+                    _lastBudgetRejectedOverrun = 0.0;
+                    _lastRejectReason = null;
+                    var cand = EvaluatePhysicalIntegerCandidate(
+                        catalog, request, item.Counts, buildSpace, ruleset, pOpt, rOpt, effectivePhysics, moduleCopies: 1);
+                    var dSnap = cand?.Report.Routing is not null
+                        ? new Dictionary<string, string>(PathFinder3DRouter.LastNetDiagnostics, StringComparer.OrdinalIgnoreCase)
+                        : null;
+                    ProcessMilpOutcome(item.Counts, cand, _lastBudgetRejectedInfraCost, _lastBudgetRejectedOverrun, _lastRejectReason, dSnap);
+                }
+            }
+            else
+            {
+                var poolTasks = new System.Threading.Tasks.Task[workerCount];
+                for (int wi = 0; wi < workerCount; wi++)
+                {
+                    poolTasks[wi] = System.Threading.Tasks.Task.Run(() =>
+                    {
+                        using var _ = OptimizationRunContext.Enter(runCtrl);
+                        while (!runCtrl.Token.IsCancellationRequested)
+                        {
+                            (double ProfitPerSec, Dictionary<RecipeMachinePair, int> Counts) item;
+                            if (!TryDequeueNextMilp(out item))
+                            {
+                                lock (milpWorkQueueLock)
+                                {
+                                    if (pending.Count == 0 && activePoolWorkers == 0) break;
+                                    if (milpPhysicalTried >= maxMilpPhysicalTrials || milpRoutedTried >= maxMilpRoutedTrials) break;
+                                    System.Threading.Monitor.Wait(milpWorkQueueLock, 50);
+                                }
+                                continue;
+                            }
+
+                            runCtrl.EnterWorkerSlot();
+                            EvaluatedCandidate? cand = null;
+                            IReadOnlyDictionary<string, string>? dSnap = null;
+                            double rInf = 0.0, rOvr = 0.0;
+                            string? rRej = null;
+                            try
+                            {
+                                runCtrl.EnforceResourceGuard(allowGc: false);
+                                var wOpt = new PlotProfitOptimizer(_lpSolver, _placementSolver, _routingSolver, _validationPipeline);
+                                cand = wOpt.EvaluatePhysicalIntegerCandidate(
+                                    catalog, request, item.Counts, buildSpace, ruleset, pOpt, rOpt, effectivePhysics, moduleCopies: 1);
+                                rInf = wOpt._lastBudgetRejectedInfraCost;
+                                rOvr = wOpt._lastBudgetRejectedOverrun;
+                                rRej = wOpt._lastRejectReason;
+                                if (cand?.Report.Routing is not null)
+                                    dSnap = new Dictionary<string, string>(PathFinder3DRouter.LastNetDiagnostics, StringComparer.OrdinalIgnoreCase);
+                            }
+                            finally
+                            {
+                                runCtrl.ExitWorkerSlot();
+                                ProcessMilpOutcome(item.Counts, cand, rInf, rOvr, rRej, dSnap);
+                            }
+                        }
+                    }, runCtrl.Token);
+                }
+                try
+                {
+                    System.Threading.Tasks.Task.WaitAll(poolTasks);
+                }
+                catch (AggregateException ae) when (runCtrl.Token.IsCancellationRequested || ae.InnerExceptions.All(e => e is OperationCanceledException))
+                {
+                    runCtrl.Token.ThrowIfCancellationRequested();
+                    throw new OperationCanceledException(runCtrl.Token);
+                }
+            }
+        }
+        // 5. Fallback caso o módulo unitário seja maior que o inventário: tenta 1 máquina de cada receita ativa se couber no orçamento
+        if (bestCandidate is null)
+        {
+            var singleCounts = activePairs.ToDictionary(x => x.Pair, _ => 1);
+            if (IsWithinInventoryAndBudget(catalog, request, singleCounts) && evaluatedKeys.Add(BuildCountsKey(singleCounts)))
+            {
+                evaluatedCount++;
+                Consider(EvaluatePhysicalIntegerCandidate(
+                    catalog, request, singleCounts, buildSpace, ruleset, pOpt, rOpt, effectivePhysics, moduleCopies: 1));
+            }
+        }
+
+        if (bestCandidate is null)
+            return new PhysicalSearchResult(null, evaluatedCount,
+                BuildInitialBlockedUpgradeRecommendations(catalog, request, unitCounts));
+
+        var allocations = bestCandidate.Report.Production.Allocations;
+        if (allocations.Any(a => System.Math.Ceiling(a.ExactMachines - 1e-6) < a.RoundedMachines))
+        {
+            // Uma proporção arredondada pode deixar várias máquinas ociosas.
+            // Recalcula as quantidades a partir da vazão validada e deixa mais espaço entre as peças.
+            var pairsByAllocation = pairs.ToDictionary(p => (p.RecipeId, p.MachineId));
+            var batch = new List<(Dictionary<RecipeMachinePair, int> Counts, int ModuleCopies, int ProbeValue)>();
+            var compactKeys = new HashSet<string>(StringComparer.Ordinal);
+            for (int scale = 1; scale <= System.Math.Min(4, request.MaxModuleCopiesToSearch); scale++)
+            {
+                if (scale * bestCandidate.NetProfitPerSecond > profitBoundPerSecond + 1e-6)
+                    break;
+                var counts = allocations.ToDictionary(
+                    a => pairsByAllocation[(a.RecipeId, a.MachineId)],
+                    a => System.Math.Max(1, (int)System.Math.Ceiling(a.ExactMachines * scale - 1e-6)));
+                if (IsIntegerCandidateEconomicallyFeasible(catalog, request, counts, ruleset, buildableArea, buildableVolume, request.CashBudget) &&
+                    compactKeys.Add(BuildCountsKey(counts)))
+                    batch.Add((counts, 1, scale));
+            }
+
+            if (batch.Count > 0)
+            {
+                evaluatedCount += batch.Count;
+                foreach (var trial in EvaluateCountsBatchParallel(batch, catalog, request, buildSpace, ruleset,
+                    WithOpenCorridors(pOpt), rOpt, effectivePhysics, activeRunCtrl))
+                    Consider(trial.Candidate, trial.RoutingDiag);
+            }
+        }
+
+        if (pOpt.UseRepeatableModules)
+            bestCandidate = RepeatRoutedModule(catalog, request, buildSpace, ruleset, rOpt, pairs,
+                bestCandidate, profitBoundPerSecond, buildableArea, buildableVolume, ref evaluatedCount);
+
+        var upgrades = BuildUpgradeRecommendations(
+            catalog, request, bestCandidate, activePairs, unitCounts,
+            maxAffordableK, bestModularK, buildSpace, ruleset);
+
+        return new PhysicalSearchResult(bestCandidate, evaluatedCount, upgrades);
+    }
+
+    private static PlacementOptions WithOpenCorridors(PlacementOptions options) => options with
+    {
+        CorridorSpacing = System.Math.Max(2, options.CorridorSpacing),
+        CompactnessWeight = options.CompactnessWeight * 0.3
+    };
+
+    private static string BuildCountsKey(Dictionary<RecipeMachinePair, int> counts) =>
+        string.Join("|", counts
+            .Where(kv => kv.Value > 0)
+            .OrderBy(kv => kv.Key.RecipeId, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(kv => kv.Key.MachineId, StringComparer.OrdinalIgnoreCase)
+            .Select(kv => $"{kv.Key.RecipeId}@{kv.Key.MachineId}={kv.Value}"));
+
+    private bool IsIntegerCandidateEconomicallyFeasible(
+        FactoryCatalog catalog,
+        PlotProfitRequest request,
+        Dictionary<RecipeMachinePair, int> counts,
+        GameRuleset ruleset,
+        double buildableArea,
+        double buildableVolume,
+        double? budgetCap)
+    {
+        if (counts.Count == 0) return false;
+        var byMachine = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        double totalArea = 0.0;
+        double totalVol = 0.0;
+
+        foreach (var (pair, qty) in counts)
+        {
+            if (qty <= 0) continue;
+            byMachine[pair.MachineId] = byMachine.GetValueOrDefault(pair.MachineId) + qty;
+            totalArea += qty * (double)(pair.Machine.Size.X * pair.Machine.Size.Z);
+            totalVol += qty * (double)pair.Machine.Size.X * pair.Machine.Size.Y * pair.Machine.Size.Z;
+        }
+
+        if (byMachine.Count == 0) return false;
+        if (ruleset.Is3D ? totalVol > buildableVolume + 1e-6 : totalArea > buildableArea + 1e-6)
+            return false;
+
+        double totalSpend = 0.0;
+        foreach (var (mId, qty) in byMachine)
+        {
+            var mDef = catalog.Machines[mId];
+            if (mDef.MaxCountPerPlot.HasValue && qty > mDef.MaxCountPerPlot.Value)
+                return false;
+            int owned = request.MachineInventory.GetValueOrDefault(mId, 0);
+            if (request.InventoryOnly)
+            {
+                if (qty > owned) return false;
+            }
+            else
+            {
+                int toBuy = System.Math.Max(0, qty - owned);
+                totalSpend += toBuy * mDef.EstimateUnitMoneyCost(catalog);
+            }
+        }
+
+        return request.InventoryOnly || !budgetCap.HasValue || totalSpend <= budgetCap.Value + 1e-6;
+    }
+
+    private sealed record BbNode(
+        Dictionary<int, (double Min, double Max)> Bounds,
+        double UpperBoundProfit,
+        Dictionary<int, double> Solution);
+
+    private List<(double ProfitPerSec, Dictionary<RecipeMachinePair, int> Counts)> SolveIntegerProfitCandidatesBranchAndBound(
+        FactoryCatalog catalog,
+        PlotProfitRequest request,
+        List<RecipeMachinePair> pairs,
+        GameRuleset ruleset,
+        double buildableArea,
+        double buildableVolume,
+        double? budgetCap,
+        int maxNodes = 160,
+        int maxSolutions = 8)
+    {
+        var results = new List<(double ProfitPerSec, Dictionary<RecipeMachinePair, int> Counts)>();
+        var seenKeys = new HashSet<string>(StringComparer.Ordinal);
+        const int topKKeep = 6;
+        double GetPruneThreshold() => results.Count < topKKeep
+            ? 0.0
+            : results.OrderByDescending(r => r.ProfitPerSec).ElementAt(topKKeep - 1).ProfitPerSec * 0.9999;
+
+        void TryRecordCounts(Dictionary<RecipeMachinePair, int> rawCounts)
+        {
+            if (!IsIntegerCandidateEconomicallyFeasible(catalog, request, rawCounts, ruleset, buildableArea, buildableVolume, budgetCap))
+                return;
+
+            string key = BuildCountsKey(rawCounts);
+            if (!seenKeys.Add(key)) return;
+
+            var tp = SolveFixedMachineThroughputLp(catalog, request, rawCounts);
+            if (!tp.Success || tp.NetProfitPerSecond <= Eps) return;
+
+            // Remove pares com uso zero para nao desperdicarmos orcamento/espaco
+            var trimmed = new Dictionary<RecipeMachinePair, int>();
+            foreach (var (pair, qty) in rawCounts)
+            {
+                if (tp.ActiveMachines.TryGetValue(pair, out double used) && used > 1e-7)
+                    trimmed[pair] = qty;
+            }
+            var finalCounts = trimmed.Count > 0 ? trimmed : rawCounts;
+            string trimmedKey = BuildCountsKey(finalCounts);
+            if (trimmedKey != key)
+            {
+                if (!seenKeys.Add(trimmedKey)) return;
+                if (!IsIntegerCandidateEconomicallyFeasible(catalog, request, finalCounts, ruleset, buildableArea, buildableVolume, budgetCap))
+                    return;
+            }
+
+                        results.Add((tp.NetProfitPerSecond, finalCounts));
+        }
+
+        void TryPrimalHeuristics(Dictionary<int, double> sol)
+        {
+            // 1. Floor puro
+            var floored = new Dictionary<RecipeMachinePair, int>();
+            foreach (var (idx, val) in sol)
+            {
+                int q = (int)System.Math.Floor(val + 1e-6);
+                if (q > 0) floored[pairs[idx]] = q;
+            }
+            if (floored.Count > 0) TryRecordCounts(floored);
+
+            // 2. Arredonda setups (<1) para 1 e reduz produtores (>1) ate caber no orcamento
+            var chain = new Dictionary<RecipeMachinePair, int>();
+            foreach (var (idx, val) in sol)
+            {
+                if (val <= 1e-7) continue;
+                int q = val < 1.0 ? 1 : (int)System.Math.Floor(val + 1e-6);
+                if (q > 0) chain[pairs[idx]] = q;
+            }
+            if (chain.Count > 0)
+            {
+                int guard = 0;
+                while (!IsIntegerCandidateEconomicallyFeasible(catalog, request, chain, ruleset, buildableArea, buildableVolume, budgetCap) && guard++ < 64)
+                {
+                    var reducible = chain
+                        .Where(kv => kv.Value > 1)
+                        .OrderByDescending(kv => kv.Value)
+                        .ThenByDescending(kv => catalog.Machines[kv.Key.MachineId].EstimateUnitMoneyCost(catalog))
+                        .FirstOrDefault();
+                    if (reducible.Key is null) break;
+                    chain[reducible.Key] = reducible.Value - 1;
+                }
+                TryRecordCounts(chain);
+            }
+        }
+
+        var rootLp = SolveGlobalProfitUpperBoundLp(catalog, request, pairs, ruleset, buildableArea, buildableVolume, null, budgetCap);
+        if (!rootLp.Success || rootLp.ProfitPerSecond <= Eps || rootLp.ContinuousCounts.Count == 0)
+            return results;
+
+        var pq = new PriorityQueue<BbNode, double>();
+        pq.Enqueue(new BbNode(new Dictionary<int, (double Min, double Max)>(), rootLp.ProfitPerSecond, rootLp.ContinuousCounts), -rootLp.ProfitPerSecond);
+
+        int nodesSolved = 1;
+        while (pq.Count > 0 && nodesSolved < maxNodes)
+        { OptimizationRunContext.ThrowIfCancellationRequested(); if (nodesSolved == 0 || (nodesSolved % 25) == 0) { OptimizationRunContext.SetPhase($"MILP: nó {nodesSolved}/{maxNodes} (fila={pq.Count})..."); if (nodesSolved > 0 && (nodesSolved % 100) == 0) OptimizationRunContext.Log($"MILP_PROGRESS nodes={nodesSolved}/{maxNodes} queue={pq.Count}"); }
+            var node = pq.Dequeue();
+            if (results.Count >= topKKeep && node.UpperBoundProfit <= GetPruneThreshold())
+                break;
+
+            int branchIdx = -1;
+            double bestBranchScore = -1.0;
+
+            foreach (var (idx, val) in node.Solution)
+            {
+                if (val <= 1e-7) continue;
+                bool isFrac = val < 1.0
+                    ? (val < 1.0 - 1e-5)
+                    : (System.Math.Abs(val - System.Math.Round(val)) > 1e-4);
+                if (!isFrac) continue;
+
+                double unitPrice = catalog.Machines[pairs[idx].MachineId].EstimateUnitMoneyCost(catalog);
+                double score = val < 1.0
+                    ? 1e12 + (1.0 - val) * System.Math.Max(100.0, unitPrice)
+                    : System.Math.Min(val - System.Math.Floor(val), System.Math.Ceiling(val) - val) * System.Math.Max(10.0, unitPrice) + unitPrice * 0.01;
+
+                if (score > bestBranchScore)
+                {
+                    bestBranchScore = score;
+                    branchIdx = idx;
+                }
+            }
+
+            if (branchIdx < 0)
+            {
+                var exactInt = new Dictionary<RecipeMachinePair, int>();
+                foreach (var (idx, val) in node.Solution)
+                {
+                    int q = (int)System.Math.Round(val);
+                    if (q > 0) exactInt[pairs[idx]] = q;
+                }
+                TryRecordCounts(exactInt);
+                continue;
+            }
+
+            TryPrimalHeuristics(node.Solution);
+
+            double fracVal = node.Solution[branchIdx];
+            double loCap = System.Math.Floor(fracVal);
+            double hiFloor = System.Math.Ceiling(fracVal);
+
+            // Ramo 1: x[branchIdx] <= floor(val)
+            bool canLeft = !node.Bounds.TryGetValue(branchIdx, out var existingB) || existingB.Min <= loCap + 1e-9;
+            if (canLeft && nodesSolved < maxNodes)
+            {
+                var leftBounds = new Dictionary<int, (double Min, double Max)>(node.Bounds);
+                double curMin = existingB.Min;
+                double curMax = node.Bounds.ContainsKey(branchIdx) ? existingB.Max : double.PositiveInfinity;
+                leftBounds[branchIdx] = (curMin, System.Math.Min(curMax, loCap));
+
+                var leftLp = SolveGlobalProfitUpperBoundLp(catalog, request, pairs, ruleset, buildableArea, buildableVolume, leftBounds, budgetCap);
+                nodesSolved++;
+                if (leftLp.Success && leftLp.ProfitPerSecond > Eps &&
+                    (results.Count < topKKeep || leftLp.ProfitPerSecond > GetPruneThreshold()))
+                {
+                    pq.Enqueue(new BbNode(leftBounds, leftLp.ProfitPerSecond, leftLp.ContinuousCounts), -leftLp.ProfitPerSecond);
+                }
+            }
+
+            // Ramo 2: x[branchIdx] >= ceil(val)
+            bool canRight = !node.Bounds.TryGetValue(branchIdx, out var existingB2) || existingB2.Max >= hiFloor - 1e-9;
+            if (canRight && nodesSolved < maxNodes)
+            {
+                var rightBounds = new Dictionary<int, (double Min, double Max)>(node.Bounds);
+                double curMin = node.Bounds.ContainsKey(branchIdx) ? existingB2.Min : 0.0;
+                double curMax = node.Bounds.ContainsKey(branchIdx) ? existingB2.Max : double.PositiveInfinity;
+                rightBounds[branchIdx] = (System.Math.Max(curMin, hiFloor), curMax);
+
+                var rightLp = SolveGlobalProfitUpperBoundLp(catalog, request, pairs, ruleset, buildableArea, buildableVolume, rightBounds, budgetCap);
+                nodesSolved++;
+                if (rightLp.Success && rightLp.ProfitPerSecond > Eps &&
+                    (results.Count < topKKeep || rightLp.ProfitPerSecond > GetPruneThreshold()))
+                {
+                    pq.Enqueue(new BbNode(rightBounds, rightLp.ProfitPerSecond, rightLp.ContinuousCounts), -rightLp.ProfitPerSecond);
+                }
+            }
+        }
+
+        return results
+            .OrderByDescending(x => x.ProfitPerSec)
+            .Take(maxSolutions)
+            .ToList();
+    }
+
+    private (bool Success, double ProfitPerSecond, Dictionary<int, double> ContinuousCounts, string[] SoldItems) SolveGlobalProfitUpperBoundLp(
+        FactoryCatalog catalog,
+        PlotProfitRequest request,
+        List<RecipeMachinePair> pairs,
+        GameRuleset ruleset,
+        double buildableArea,
+        double buildableVolume,
+        Dictionary<int, (double Min, double Max)>? pairBounds = null,
+        double? cashBudgetOverride = null)
+    {
+        var lp = new LinearProgram(OptimizationSense.Maximize);
+        var producedTokens = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var allTokens = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var id in catalog.Items.Keys) allTokens.Add(id);
+
+        // 1. Variáveis de receitas/máquinas
+        var pairVarIndices = new int[pairs.Count];
+        var pairsByMachine = new Dictionary<string, List<int>>(StringComparer.OrdinalIgnoreCase);
+
+        for (int i = 0; i < pairs.Count; i++)
+        {
+            var p = pairs[i];
+            double powerCost = (p.Machine.PowerUsage + p.Recipe.ExtraPower) * request.EnergyCostPerUnit;
+            pairVarIndices[i] = lp.AddVariable($"m[{p.RecipeId}@{p.MachineId}]", -powerCost - 1e-5);
+            if (pairBounds is not null && pairBounds.TryGetValue(i, out var pb))
+            {
+                if (pb.Min > 0.0)
+                    lp.AddConstraint($"pb_min[{i}]", new Dictionary<int, double> { [pairVarIndices[i]] = 1.0 }, ConstraintSense.GreaterOrEqual, pb.Min);
+                if (double.IsFinite(pb.Max))
+                    lp.AddConstraint($"pb_max[{i}]", new Dictionary<int, double> { [pairVarIndices[i]] = 1.0 }, ConstraintSense.LessOrEqual, pb.Max);
+            }
+
+            if (!pairsByMachine.TryGetValue(p.MachineId, out var list))
+            {
+                list = new List<int>();
+                pairsByMachine[p.MachineId] = list;
+            }
+            list.Add(pairVarIndices[i]);
+
+            foreach (var inp in p.Recipe.Inputs.Keys) allTokens.Add(inp);
+            foreach (var outp in p.Recipe.Outputs.Keys)
+            {
+                allTokens.Add(outp);
+                producedTokens.Add(outp);
+            }
+        }
+
+        // 2. Split Inventário (owned) + Compra (bought) por tipo de máquina
+        var boughtVarsByMachine = new Dictionary<string, (int VarIdx, double UnitPrice)>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (machineId, varList) in pairsByMachine)
+        {
+            int ownedQty = request.MachineInventory.GetValueOrDefault(machineId, 0);
+            var machineDef = catalog.Machines[machineId];
+            double unitPrice = machineDef.EstimateUnitMoneyCost(catalog);
+
+            var coefs = new Dictionary<int, double>();
+            foreach (var vIdx in varList) coefs[vIdx] = 1.0;
+
+            if (request.InventoryOnly)
+            {
+                int capQty = machineDef.MaxCountPerPlot.HasValue ? System.Math.Min(ownedQty, machineDef.MaxCountPerPlot.Value) : ownedQty;
+                lp.AddConstraint($"inv_only[{machineId}]", coefs, ConstraintSense.LessOrEqual, capQty);
+            }
+            else
+            {
+                if (ownedQty > 0)
+                {
+                    int ownedVar = lp.AddVariable($"owned[{machineId}]", 0.0);
+                    coefs[ownedVar] = -1.0;
+                    lp.AddConstraint($"inv_cap[{machineId}]",
+                        new Dictionary<int, double> { [ownedVar] = 1.0 },
+                        ConstraintSense.LessOrEqual,
+                        ownedQty);
+                }
+
+                int boughtVar = lp.AddVariable($"bought[{machineId}]", -1e-6 * System.Math.Max(1.0, unitPrice));
+                coefs[boughtVar] = -1.0;
+                boughtVarsByMachine[machineId] = (boughtVar, unitPrice);
+
+                lp.AddConstraint($"mach_split[{machineId}]", coefs, ConstraintSense.Equal, 0.0);
+                if (machineDef.MaxCountPerPlot.HasValue) lp.AddConstraint($"plot_lim[{machineId}]", varList.ToDictionary(idx => idx, _ => 1.0), ConstraintSense.LessOrEqual, machineDef.MaxCountPerPlot.Value);
+            }
+        }
+
+        // 3. Restrição de Orçamento em dinheiro
+        double? effectiveLpBudget = cashBudgetOverride ?? request.CashBudget;
+        if (!request.InventoryOnly && effectiveLpBudget.HasValue)
+        {
+            var budgetCoefs = new Dictionary<int, double>();
+            foreach (var (_, (boughtVar, price)) in boughtVarsByMachine)
+            {
+                if (price > 0.0) budgetCoefs[boughtVar] = price;
+            }
+            if (budgetCoefs.Count > 0)
+                lp.AddConstraint("cash_budget", budgetCoefs, ConstraintSense.LessOrEqual, effectiveLpBudget.Value);
+        }
+
+        // 4. Pontes lineares para tags '@'
+        var tagBridges = new List<(int VarIdx, string ConcreteId, string TagToken, bool IsInput)>();
+        var concreteProducedByTag = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var token in allTokens.Where(TagSet.IsReferenceSelector).ToList())
+        {
+            var matches = catalog.FindItemsMatchingReference(token);
+            bool usedIn = pairs.Any(p => p.Recipe.Inputs.ContainsKey(token));
+            bool usedOut = producedTokens.Contains(token);
+
+            foreach (var item in matches)
+            {
+                if (usedIn)
+                    tagBridges.Add((lp.AddVariable($"tin[{item.Id}->{token}]", 0.0), item.Id, token, true));
+                if (usedOut)
+                {
+                    tagBridges.Add((lp.AddVariable($"tout[{token}->{item.Id}]", 0.0), item.Id, token, false));
+                    concreteProducedByTag.Add(item.Id);
+                }
+            }
+        }
+
+        // 5. Variáveis de fornecimento externo (raw), venda (sell) e sobra (surplus)
+        var rawVars = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var sellVars = new Dictionary<string, (int VarIdx, double UnitVal)>(StringComparer.OrdinalIgnoreCase);
+        var surplusVars = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var token in allTokens.OrderBy(t => t, StringComparer.OrdinalIgnoreCase))
+        {
+            if (TagSet.IsReferenceSelector(token)) continue;
+
+            catalog.Items.TryGetValue(token, out var itemDef);
+            double unitValue = itemDef?.EstimateTotalMoneyValue(catalog) ?? 0.0;
+            double rawUnitCost = request.RawSupplyCosts.TryGetValue(token, out var explicitCost) ? explicitCost : unitValue;
+
+            bool isExplicitRaw = itemDef is { IsRawResource: true };
+            bool hasProducer = producedTokens.Contains(token) || concreteProducedByTag.Contains(token);
+            bool canImportRaw = !hasProducer || isExplicitRaw || request.RawSupplyLimits.ContainsKey(token);
+
+            if (canImportRaw)
+            {
+                rawVars[token] = lp.AddVariable($"raw[{token}]", -rawUnitCost - 1e-6);
+                if (request.RawSupplyLimits.TryGetValue(token, out var rawLimit))
+                {
+                    lp.AddConstraint($"raw_lim[{token}]",
+                        new Dictionary<int, double> { [rawVars[token]] = 1.0 },
+                        ConstraintSense.LessOrEqual,
+                        rawLimit);
+                }
+            }
+
+            // Só gera receita de venda se o item for produzido por alguma receita (impede arbitragem infinita)
+            bool matchesFocus = string.IsNullOrEmpty(request.FocusItemId)
+                || string.Equals(token, request.FocusItemId, StringComparison.OrdinalIgnoreCase);
+
+            if (hasProducer && !isExplicitRaw && matchesFocus && unitValue > 0.0)
+            {
+                sellVars[token] = (lp.AddVariable($"sell[{token}]", unitValue), unitValue);
+            }
+
+            surplusVars[token] = lp.AddVariable($"surplus[{token}]", -1e-7);
+        }
+
+        // 6. Conservação de massa por item/tag
+        foreach (var token in allTokens.OrderBy(t => t, StringComparer.OrdinalIgnoreCase))
+        {
+            var coefs = new Dictionary<int, double>();
+
+            for (int i = 0; i < pairs.Count; i++)
+            {
+                var p = pairs[i];
+                double net = 0.0;
+                if (p.Recipe.Outputs.TryGetValue(token, out var oq)) net += oq;
+                if (p.Recipe.Inputs.TryGetValue(token, out var iq)) net -= iq;
+                if (System.Math.Abs(net) > 1e-15)
+                    coefs[pairVarIndices[i]] = net * p.CyclesPerSec;
+            }
+
+            foreach (var b in tagBridges)
+            {
+                if (b.IsInput)
+                {
+                    if (string.Equals(token, b.ConcreteId, StringComparison.OrdinalIgnoreCase)) coefs[b.VarIdx] = coefs.GetValueOrDefault(b.VarIdx) - 1.0;
+                    else if (string.Equals(token, b.TagToken, StringComparison.OrdinalIgnoreCase)) coefs[b.VarIdx] = coefs.GetValueOrDefault(b.VarIdx) + 1.0;
+                }
+                else
+                {
+                    if (string.Equals(token, b.TagToken, StringComparison.OrdinalIgnoreCase)) coefs[b.VarIdx] = coefs.GetValueOrDefault(b.VarIdx) - 1.0;
+                    else if (string.Equals(token, b.ConcreteId, StringComparison.OrdinalIgnoreCase)) coefs[b.VarIdx] = coefs.GetValueOrDefault(b.VarIdx) + 1.0;
+                }
+            }
+
+            if (rawVars.TryGetValue(token, out var rIdx)) coefs[rIdx] = 1.0;
+            if (sellVars.TryGetValue(token, out var sEntry)) coefs[sEntry.VarIdx] = -1.0;
+            if (surplusVars.TryGetValue(token, out var surIdx)) coefs[surIdx] = -1.0;
+
+            if (coefs.Count > 0)
+                lp.AddConstraint($"bal[{token}]", coefs, ConstraintSense.Equal, 0.0);
+        }
+
+        // 7. Restrição de espaço físico (garante problema sempre limitado / bounded)
+        var spaceCoefs = new Dictionary<int, double>();
+        for (int i = 0; i < pairs.Count; i++)
+        {
+            var sz = pairs[i].Machine.Size;
+            spaceCoefs[pairVarIndices[i]] = ruleset.Is3D
+                ? (double)sz.X * sz.Y * sz.Z
+                : (double)sz.X * sz.Z;
+        }
+        double spaceCap = (ruleset.Is3D ? buildableVolume : buildableArea) * request.PlotFillFactor;
+        lp.AddConstraint("plot_space", spaceCoefs, ConstraintSense.LessOrEqual, spaceCap);
+
+        if (request.MaxTotalPower.HasValue)
+        {
+            var pCoefs = new Dictionary<int, double>();
+            for (int i = 0; i < pairs.Count; i++)
+            {
+                double pw = pairs[i].Machine.PowerUsage + pairs[i].Recipe.ExtraPower;
+                if (pw > 0.0) pCoefs[pairVarIndices[i]] = pw;
+            }
+            if (pCoefs.Count > 0)
+                lp.AddConstraint("max_power", pCoefs, ConstraintSense.LessOrEqual, request.MaxTotalPower.Value);
+        }
+
+        if (request.MaxTotalMachines.HasValue)
+        {
+            var mCoefs = pairVarIndices.ToDictionary(idx => idx, _ => 1.0);
+            lp.AddConstraint("max_machines", mCoefs, ConstraintSense.LessOrEqual, request.MaxTotalMachines.Value);
+        }
+
+        var res = _lpSolver.Solve(lp);
+        if (res.Status != SimplexStatus.Optimal)
+            return (false, 0.0, new Dictionary<int, double>(), []);
+
+        var counts = new Dictionary<int, double>();
+        double powerCostTotal = 0.0;
+        for (int i = 0; i < pairs.Count; i++)
+        {
+            double val = res.VariableValues[pairVarIndices[i]];
+            if (val > Eps)
+            {
+                counts[i] = val;
+                powerCostTotal += val * (pairs[i].Machine.PowerUsage + pairs[i].Recipe.ExtraPower) * request.EnergyCostPerUnit;
+            }
+        }
+
+        double revenue = 0.0;
+        foreach (var (_, (vIdx, uVal)) in sellVars)
+            revenue += res.VariableValues[vIdx] * uVal;
+
+        double rawCost = 0.0;
+        foreach (var (itemId, vIdx) in rawVars)
+        {
+            double qty = res.VariableValues[vIdx];
+            if (qty <= Eps) continue;
+            double c = request.RawSupplyCosts.TryGetValue(itemId, out var ec)
+                ? ec
+                : (catalog.Items.TryGetValue(itemId, out var it) ? it.EstimateTotalMoneyValue(catalog) : 0.0);
+            rawCost += qty * c;
+        }
+
+        var soldItems = sellVars.Where(kv => res.VariableValues[kv.Value.VarIdx] > Eps).Select(kv => kv.Key).ToArray();
+        return (true, revenue - rawCost - powerCostTotal, counts, soldItems);
+    }
+
+    /// <summary>
+    /// Resolve um LP compacto de vazão sobre quantidades inteiras fixas de máquinas e executa
+    /// Posicionamento + Roteamento + Validação Física.
+    /// </summary>
+private sealed record ParallelProbeOutcome(
+        Dictionary<RecipeMachinePair, int> Counts,
+        int ProbeValue,
+        EvaluatedCandidate? Candidate,
+        IReadOnlyDictionary<string, string>? RoutingDiag = null);
+
+    private static List<int> PickKaryProbes(int lo, int hi, int workerCap)
+    {
+        int range = hi - lo + 1;
+        if (range <= 1) return [lo];
+        if (workerCap <= 1) return [lo + (hi - lo) / 2];
+        if (range <= workerCap)
+        {
+            var all = new List<int>(range);
+            for (int v = lo; v <= hi; v++) all.Add(v);
+            return all;
+        }
+
+        var probes = new List<int>(workerCap);
+        for (int i = 0; i < workerCap; i++)
+        {
+            int val = lo + (int)System.Math.Floor((double)(i + 1) * range / (workerCap + 1));
+            val = System.Math.Clamp(val, lo, hi);
+            if (probes.Count == 0 || probes[^1] != val)
+                probes.Add(val);
+        }
+        return probes;
+    }
+
+    private ParallelProbeOutcome[] EvaluateCountsBatchParallel(
+        List<(Dictionary<RecipeMachinePair, int> Counts, int ModuleCopies, int ProbeValue)> batch,
+        FactoryCatalog catalog,
+        PlotProfitRequest request,
+        BuildSpace buildSpace,
+        GameRuleset ruleset,
+        PlacementOptions pOpt,
+        RoutingOptions rOpt,
+        PhysicsConfig effectivePhysics,
+        OptimizationRunControl? runCtrl)
+    {
+        var outcomes = new ParallelProbeOutcome[batch.Count];
+        if (batch.Count == 1 || runCtrl is null || runCtrl.GetEffectiveWorkerTarget() <= 1)
+        {
+            using var _ = runCtrl is not null && runCtrl.ActiveWorkers == 0 ? runCtrl.TrackActiveWork() : null;
+            for (int i = 0; i < batch.Count; i++)
+            {
+                OptimizationRunContext.EnforceResourceGuard(allowGc: false);
+                var cand = EvaluatePhysicalIntegerCandidate(
+                    catalog, request, batch[i].Counts, buildSpace, ruleset, pOpt, rOpt, effectivePhysics, batch[i].ModuleCopies);
+                var dSnap = cand?.Report.Routing is not null ? new Dictionary<string, string>(PathFinder3DRouter.LastNetDiagnostics, StringComparer.OrdinalIgnoreCase) : null; outcomes[i] = new ParallelProbeOutcome(batch[i].Counts, batch[i].ProbeValue, cand, dSnap);
+            }
+            return outcomes;
+        }
+
+        System.Threading.Tasks.Parallel.For(0, batch.Count,
+            new System.Threading.Tasks.ParallelOptions { CancellationToken = runCtrl.Token },
+            i =>
+            {
+                using var _ = OptimizationRunContext.Enter(runCtrl);
+                runCtrl.EnterWorkerSlot();
+                try
+                {
+                    runCtrl.EnforceResourceGuard(allowGc: false);
+                    var workerOpt = new PlotProfitOptimizer(_lpSolver, _placementSolver, _routingSolver, _validationPipeline);
+                    var cand = workerOpt.EvaluatePhysicalIntegerCandidate(
+                        catalog, request, batch[i].Counts, buildSpace, ruleset, pOpt, rOpt, effectivePhysics, batch[i].ModuleCopies);
+                    var dSnap = cand?.Report.Routing is not null ? new Dictionary<string, string>(PathFinder3DRouter.LastNetDiagnostics, StringComparer.OrdinalIgnoreCase) : null; outcomes[i] = new ParallelProbeOutcome(batch[i].Counts, batch[i].ProbeValue, cand, dSnap);
+                }
+                finally
+                {
+                    runCtrl.ExitWorkerSlot();
+                }
+            });
+
+        return outcomes;
+    }
+
+    private sealed record ParallelMilpOutcome(
+        Dictionary<RecipeMachinePair, int> Counts,
+        EvaluatedCandidate? Candidate,
+        double BudgetRejectedInfraCost,
+        double BudgetRejectedOverrun,
+        string? RejectReason);
+
+    private ParallelMilpOutcome[] EvaluateMilpBatchParallel(
+        List<(double ProfitPerSec, Dictionary<RecipeMachinePair, int> Counts)> batch,
+        FactoryCatalog catalog,
+        PlotProfitRequest request,
+        BuildSpace buildSpace,
+        GameRuleset ruleset,
+        PlacementOptions pOpt,
+        RoutingOptions rOpt,
+        PhysicsConfig effectivePhysics,
+        OptimizationRunControl? runCtrl)
+    {
+        var outcomes = new ParallelMilpOutcome[batch.Count];
+        if (batch.Count == 1 || runCtrl is null)
+        {
+            for (int i = 0; i < batch.Count; i++)
+            {
+                OptimizationRunContext.EnforceResourceGuard(allowGc: false);
+                _lastBudgetRejectedInfraCost = 0.0;
+                _lastBudgetRejectedOverrun = 0.0;
+                _lastRejectReason = null;
+                var cand = EvaluatePhysicalIntegerCandidate(
+                    catalog, request, batch[i].Counts, buildSpace, ruleset, pOpt, rOpt, effectivePhysics, moduleCopies: 1);
+                outcomes[i] = new ParallelMilpOutcome(
+                    batch[i].Counts, cand, _lastBudgetRejectedInfraCost, _lastBudgetRejectedOverrun, _lastRejectReason);
+            }
+            return outcomes;
+        }
+
+        System.Threading.Tasks.Parallel.For(0, batch.Count, new System.Threading.Tasks.ParallelOptions { CancellationToken = runCtrl.Token }, i =>
+        {
+            using var _ = OptimizationRunContext.Enter(runCtrl);
+            runCtrl.EnterWorkerSlot();
+            try
+            {
+                runCtrl.EnforceResourceGuard(allowGc: false);
+                var workerOptimizer = new PlotProfitOptimizer(_lpSolver, _placementSolver, _routingSolver, _validationPipeline);
+                var cand = workerOptimizer.EvaluatePhysicalIntegerCandidate(
+                    catalog, request, batch[i].Counts, buildSpace, ruleset, pOpt, rOpt, effectivePhysics, moduleCopies: 1);
+                outcomes[i] = new ParallelMilpOutcome(
+                    batch[i].Counts,
+                    cand,
+                    workerOptimizer._lastBudgetRejectedInfraCost,
+                    workerOptimizer._lastBudgetRejectedOverrun,
+                    workerOptimizer._lastRejectReason);
+            }
+            finally
+            {
+                runCtrl.ExitWorkerSlot();
+            }
+        });
+
+        return outcomes;
+    }
+
+    private EvaluatedCandidate? EvaluatePhysicalIntegerCandidate(
+        FactoryCatalog catalog,
+        PlotProfitRequest request,
+        Dictionary<RecipeMachinePair, int> integerCounts,
+        BuildSpace buildSpace,
+        GameRuleset ruleset,
+        PlacementOptions placementOptions,
+        RoutingOptions routingOptions,
+        PhysicsConfig effectivePhysics,
+        int moduleCopies)
+    {
+        var throughput = SolveFixedMachineThroughputLp(catalog, request, integerCounts, buildSpace);
+        if (!throughput.Success || throughput.NetProfitPerSecond <= Eps)
+            return null;
+
+        var plan = BuildProductionPlanFromThroughput(integerCounts, throughput);
+        var placementSpace = buildSpace.HasAutoPlacedAnchors ? buildSpace.WithoutAutoPlacedAnchors() : buildSpace;
+        var placement = _placementSolver.Place(catalog, plan, placementSpace, ruleset, placementOptions with { Physics = effectivePhysics });
+        if (_probePlacementOnly) { _lastProbeAllPlaced = placement.AllPlaced; return null; }
+
+        placement.Layout.Physics = effectivePhysics;
+        if (!placement.AllPlaced)
+            return new EvaluatedCandidate(
+                new FullOptimizationReport(plan, placement),
+                throughput.SoldRates,
+                throughput.MachineUtilization,
+                throughput.NetProfitPerSecond,
+                moduleCopies);
+
+        var finalSpace = buildSpace.HasAutoPlacedAnchors
+            ? AnchorAutoPlacer.PlaceAutoAnchors(catalog, plan, placement.Layout, buildSpace, placement.InstancesByRecipe, routingOptions)
+            : buildSpace;
+        placement.Layout.UpdateSpace(finalSpace);
+
+        if (buildSpace.HasAutoPlacedAnchors)
+        {
+            bool anchorCollides = finalSpace.FixedAnchors.Any(anc =>
+            {
+                var b = anc.Bounds;
+                for (int y = b.Min.Y; y < b.MaxExclusive.Y; y++)
+                    for (int z = b.Min.Z; z < b.MaxExclusive.Z; z++)
+                        for (int x = b.Min.X; x < b.MaxExclusive.X; x++)
+                            if (placement.Layout.IsCellOccupiedByPlaceable(new GridCoord3D(x, y, z)))
+                                return true;
+                return false;
+            });
+            if (anchorCollides)
+            {
+                var failVal = _validationPipeline.Validate(placement.Layout, routingOptions.TransportPieces, catalog);
+                return new EvaluatedCandidate(
+                    new FullOptimizationReport(plan, placement, null, failVal),
+                    throughput.SoldRates, throughput.MachineUtilization, throughput.NetProfitPerSecond, moduleCopies);
+            }
+        }
+
+        var (routing, notes) = FlowPortMatcher.RouteProduction(catalog, plan, placement.InstancesByRecipe, placement.Layout, routingOptions, _routingSolver,
+            includeSurplus: false, abortOnUnpairedNotes: true);
+
+        bool sellNetHasIssue = false;
+        if (notes.Count == 0 && (!routing.CongestionResolved || routing.FailedNetIds.Count > 0))
+        {
+            var sellBounds = finalSpace.FixedAnchors.Where(a => a.Kind == FixedAnchorKind.SellZone).Select(a => a.Bounds).ToArray();
+            if (sellBounds.Length > 0)
+            {
+                var diagSnap = PathFinder3DRouter.LastNetDiagnostics;
+                var routedById = routing.Routes.ToDictionary(r => r.NetId, StringComparer.OrdinalIgnoreCase);
+                sellNetHasIssue = routing.FailedNetIds.Any(id => !routedById.TryGetValue(id, out var r) || sellBounds.Any(b => b.Contains(r.TargetPort.WorldCell)))
+                    || routing.Routes.Any(r => sellBounds.Any(b => b.Contains(r.TargetPort.WorldCell)) &&
+                        diagSnap.Any(kv => kv.Key.StartsWith("CONFLICT@", StringComparison.Ordinal) && kv.Value.Contains(r.NetId, StringComparison.OrdinalIgnoreCase)));
+            }
+        }
+
+        if (sellNetHasIssue && notes.Count == 0 && !PathFinder3DRouter.LastRunHadStaticPortFailure() && routing.FailedNetIds.Count <= 4 && (!routing.CongestionResolved || routing.FailedNetIds.Count > 0)
+            && buildSpace.HasAutoPlacedAnchors
+            && buildSpace.FixedAnchors.Any(a => a.IsAutoPlaced && a.Kind == FixedAnchorKind.SellZone))
+        {
+            int currentAutoSells = finalSpace.FixedAnchors.Count(a => a.IsAutoPlaced && a.Kind == FixedAnchorKind.SellZone);
+            if (currentAutoSells < 4)
+            {
+                var retrySpace = AnchorAutoPlacer.PlaceAutoAnchors(
+                    catalog, plan, placement.Layout, buildSpace, placement.InstancesByRecipe, routingOptions,
+                    minSellZoneCount: currentAutoSells + 1);
+                int retryAutoSells = retrySpace.FixedAnchors.Count(a => a.IsAutoPlaced && a.Kind == FixedAnchorKind.SellZone);
+                if (retryAutoSells > currentAutoSells)
+                {
+                    placement.Layout.UpdateSpace(retrySpace);
+                    var (retryRouting, retryNotes) = FlowPortMatcher.RouteProduction(
+                        catalog, plan, placement.InstancesByRecipe, placement.Layout, routingOptions, _routingSolver,
+                        includeSurplus: false, abortOnUnpairedNotes: true);
+                    bool retryBetter =
+                        (retryRouting.CongestionResolved && retryRouting.FailedNetIds.Count == 0)
+                        || (retryRouting.FailedNetIds.Count < routing.FailedNetIds.Count)
+                        || (retryRouting.FailedNetIds.Count == routing.FailedNetIds.Count && retryRouting.RemainingConflicts < routing.RemainingConflicts);
+                    if (retryBetter)
+                    {
+                        finalSpace = retrySpace;
+                        routing = retryRouting;
+                        notes = retryNotes;
+                    }
+                    else
+                    {
+                        placement.Layout.UpdateSpace(finalSpace);
+                    }
+                }
+            }
+        }
+
+        foreach (var route in routing.Routes)
+            placement.Layout.SetRoute(route);
+
+        var validation = _validationPipeline.Validate(placement.Layout, routingOptions.TransportPieces, catalog);
+        var fullReport = new FullOptimizationReport(plan, placement, routing, validation, notes);
+        double infrastructureCost = 0;
+        double machineCost = 0;
+        if (fullReport.IsFullyValid)
+        {
+            // O custo das peças só é conhecido depois de traçar as rotas e contar objetos compartilhados.
+            infrastructureCost = ComputeInfrastructureCost(catalog, request, placement.Layout, routingOptions);
+            (_, machineCost) = ComputePurchaseBreakdown(catalog, request, plan.RoundedMachinesByType);
+            if (request.CashBudget is { } budget && machineCost + infrastructureCost > budget + 1e-6)
+            {
+                _lastBudgetRejectedInfraCost = infrastructureCost;
+                _lastBudgetRejectedOverrun = (machineCost + infrastructureCost) - budget;
+                var cntStr = string.Join(",", plan.RoundedMachinesByType.Select(kv => $"{kv.Key}:{kv.Value}"));
+                _lastRejectReason = $"REJECT_BUDGET [{cntStr}] mach=${machineCost:N0} + infra=${infrastructureCost:N0} > budget=${budget:N0}";
+                return null;
+            }
+        }
+
+        return new EvaluatedCandidate(
+            fullReport,
+            throughput.SoldRates,
+            throughput.MachineUtilization,
+            throughput.NetProfitPerSecond,
+            moduleCopies,
+            infrastructureCost,
+            machineCost);
+    }
+
+    private static double ComputeInfrastructureCost(FactoryCatalog catalog, PlotProfitRequest request,
+        FactoryLayout layout, RoutingOptions options)
+    {
+        var bom = TransportBillOfMaterials.Compute(layout, catalog, options.TransportPieces, request.MachineInventory);
+        return bom.TotalBuildCosts.Sum(cost => cost.Key is "money" or "dinheiro" or "cash" or "$"
+            ? cost.Value : cost.Value * (catalog.Items.GetValueOrDefault(cost.Key)?.EstimateTotalMoneyValue(catalog) ?? 0));
+    }
+
+    private (bool Success, double NetProfitPerSecond, Dictionary<RecipeMachinePair, double> ActiveMachines, Dictionary<string, double> RawRates, Dictionary<string, double> SoldRates, Dictionary<string, double> SurplusRates, Dictionary<string, double> MachineUtilization, ResolvedTagTransfer[] TagTransfers, int Iterations)
+        SolveFixedMachineThroughputLp(
+            FactoryCatalog catalog,
+            PlotProfitRequest request,
+            Dictionary<RecipeMachinePair, int> integerCounts,
+            BuildSpace? buildSpace = null)
+    {
+        var lp = new LinearProgram(OptimizationSense.Maximize);
+        var pairList = integerCounts.Keys.ToList();
+        var pairVars = new int[pairList.Count];
+        var producedTokens = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var allTokens = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        for (int i = 0; i < pairList.Count; i++)
+        {
+            var p = pairList[i];
+            double powerCost = (p.Machine.PowerUsage + p.Recipe.ExtraPower) * request.EnergyCostPerUnit;
+            pairVars[i] = lp.AddVariable($"act[{p.RecipeId}]", -powerCost - 1e-6);
+
+            lp.AddConstraint($"cap[{p.RecipeId}]",
+                new Dictionary<int, double> { [pairVars[i]] = 1.0 },
+                ConstraintSense.LessOrEqual,
+                integerCounts[p]);
+
+            foreach (var k in p.Recipe.Inputs.Keys) allTokens.Add(k);
+            foreach (var k in p.Recipe.Outputs.Keys) { allTokens.Add(k); producedTokens.Add(k); }
+        }
+
+        // Pontes de tags '@'
+        var tagBridges = new List<(int VarIdx, string ConcreteId, string TagToken, bool IsInput)>();
+        var concreteProducedByTag = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var token in allTokens.Where(TagSet.IsReferenceSelector).ToList())
+        {
+            var matches = catalog.FindItemsMatchingReference(token);
+            bool usedIn = pairList.Any(p => p.Recipe.Inputs.ContainsKey(token));
+            bool usedOut = producedTokens.Contains(token);
+            foreach (var item in matches)
+            {
+                allTokens.Add(item.Id);
+                if (usedIn) tagBridges.Add((lp.AddVariable($"tin[{item.Id}->{token}]", 0.0), item.Id, token, true));
+                if (usedOut) { tagBridges.Add((lp.AddVariable($"tout[{token}->{item.Id}]", 0.0), item.Id, token, false)); concreteProducedByTag.Add(item.Id); }
+            }
+        }
+
+        var rawVars = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var sellVars = new Dictionary<string, (int VarIdx, double UnitVal)>(StringComparer.OrdinalIgnoreCase);
+        var surplusVars = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var token in allTokens.OrderBy(t => t, StringComparer.OrdinalIgnoreCase))
+        {
+            if (TagSet.IsReferenceSelector(token)) continue;
+            catalog.Items.TryGetValue(token, out var itemDef);
+            double unitValue = itemDef?.EstimateTotalMoneyValue(catalog) ?? 0.0;
+            double rawUnitCost = request.RawSupplyCosts.TryGetValue(token, out var ec) ? ec : unitValue;
+
+            bool isExplicitRaw = itemDef is { IsRawResource: true };
+            bool hasProducer = producedTokens.Contains(token) || concreteProducedByTag.Contains(token);
+            bool catalogHasProducer = hasProducer || catalog.Recipes.Values.Any(r =>
+                r.Outputs.Keys.Any(ok => string.Equals(ok, token, StringComparison.OrdinalIgnoreCase) ||
+                    (TagSet.IsReferenceSelector(ok) && TagSet.MatchesReference(token, itemDef?.Tags ?? TagSet.Empty, ok))));
+            bool hasInputAnchor = buildSpace?.FixedAnchors.Any(a =>
+                a.Kind == FixedAnchorKind.InputSource &&
+                a.GetExternalPorts().Any(p => p.Definition.AllowsItem(
+                    PortDirection.Output, itemDef?.ChannelId ?? "solid", token, itemDef?.Tags ?? TagSet.Empty))) == true;
+            bool canImportRaw = isExplicitRaw
+                || request.RawSupplyLimits.ContainsKey(token)
+                || request.RawSupplyCosts.ContainsKey(token)
+                || hasInputAnchor
+                || (!hasProducer && !catalogHasProducer);
+
+            if (canImportRaw)
+            {
+                rawVars[token] = lp.AddVariable($"raw[{token}]", -rawUnitCost - 1e-6);
+                if (request.RawSupplyLimits.TryGetValue(token, out var rl))
+                    lp.AddConstraint($"rlim[{token}]", new Dictionary<int, double> { [rawVars[token]] = 1.0 }, ConstraintSense.LessOrEqual, rl);
+            }
+
+            bool matchesFocus = string.IsNullOrEmpty(request.FocusItemId)
+                || string.Equals(token, request.FocusItemId, StringComparison.OrdinalIgnoreCase);
+
+            if (hasProducer && !isExplicitRaw && matchesFocus && unitValue > 0.0)
+                sellVars[token] = (lp.AddVariable($"sell[{token}]", unitValue), unitValue);
+
+            surplusVars[token] = lp.AddVariable($"sur[{token}]", -1e-7);
+        }
+
+        foreach (var token in allTokens.OrderBy(t => t, StringComparer.OrdinalIgnoreCase))
+        {
+            var coefs = new Dictionary<int, double>();
+            for (int i = 0; i < pairList.Count; i++)
+            {
+                var p = pairList[i];
+                double net = 0.0;
+                if (p.Recipe.Outputs.TryGetValue(token, out var oq)) net += oq;
+                if (p.Recipe.Inputs.TryGetValue(token, out var iq)) net -= iq;
+                if (System.Math.Abs(net) > 1e-15) coefs[pairVars[i]] = net * p.CyclesPerSec;
+            }
+
+            foreach (var b in tagBridges)
+            {
+                if (b.IsInput)
+                {
+                    if (string.Equals(token, b.ConcreteId, StringComparison.OrdinalIgnoreCase)) coefs[b.VarIdx] = coefs.GetValueOrDefault(b.VarIdx) - 1.0;
+                    else if (string.Equals(token, b.TagToken, StringComparison.OrdinalIgnoreCase)) coefs[b.VarIdx] = coefs.GetValueOrDefault(b.VarIdx) + 1.0;
+                }
+                else
+                {
+                    if (string.Equals(token, b.TagToken, StringComparison.OrdinalIgnoreCase)) coefs[b.VarIdx] = coefs.GetValueOrDefault(b.VarIdx) - 1.0;
+                    else if (string.Equals(token, b.ConcreteId, StringComparison.OrdinalIgnoreCase)) coefs[b.VarIdx] = coefs.GetValueOrDefault(b.VarIdx) + 1.0;
+                }
+            }
+
+            if (rawVars.TryGetValue(token, out var rIdx)) coefs[rIdx] = 1.0;
+            if (sellVars.TryGetValue(token, out var sEntry)) coefs[sEntry.VarIdx] = -1.0;
+            if (surplusVars.TryGetValue(token, out var surIdx)) coefs[surIdx] = -1.0;
+
+            if (coefs.Count > 0)
+                lp.AddConstraint($"bal[{token}]", coefs, ConstraintSense.Equal, 0.0);
+        }
+
+        if (request.MaxTotalPower.HasValue)
+        {
+            var pCoefs = new Dictionary<int, double>();
+            for (int i = 0; i < pairList.Count; i++)
+            {
+                double pw = pairList[i].Machine.PowerUsage + pairList[i].Recipe.ExtraPower;
+                if (pw > 0.0) pCoefs[pairVars[i]] = pw;
+            }
+            if (pCoefs.Count > 0)
+                lp.AddConstraint("max_power", pCoefs, ConstraintSense.LessOrEqual, request.MaxTotalPower.Value);
+        }
+
+        var res = _lpSolver.Solve(lp);
+        if (res.Status != SimplexStatus.Optimal)
+            return (false, 0.0, new(), new(), new(), new(), new(), [], res.Iterations);
+
+        var activeMap = new Dictionary<RecipeMachinePair, double>();
+        var activeByMachine = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+        var capByMachine = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        double powerCostTotal = 0.0;
+
+        for (int i = 0; i < pairList.Count; i++)
+        {
+            var p = pairList[i];
+            double act = res.VariableValues[pairVars[i]];
+            activeMap[p] = act;
+            activeByMachine[p.MachineId] = activeByMachine.GetValueOrDefault(p.MachineId) + act;
+            capByMachine[p.MachineId] = capByMachine.GetValueOrDefault(p.MachineId) + integerCounts[p];
+            powerCostTotal += act * (p.Machine.PowerUsage + p.Recipe.ExtraPower) * request.EnergyCostPerUnit;
+        }
+
+        var utilByMachine = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (mId, cap) in capByMachine)
+            utilByMachine[mId] = cap > 0 ? activeByMachine.GetValueOrDefault(mId) / cap : 0.0;
+
+        var rawRates = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+        double rawCost = 0.0;
+        foreach (var (itemId, vIdx) in rawVars)
+        {
+            double qty = res.VariableValues[vIdx];
+            if (qty <= Eps) continue;
+            rawRates[itemId] = qty;
+            double c = request.RawSupplyCosts.TryGetValue(itemId, out var ec)
+                ? ec
+                : (catalog.Items.TryGetValue(itemId, out var it) ? it.EstimateTotalMoneyValue(catalog) : 0.0);
+            rawCost += qty * c;
+        }
+
+        var soldRates = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+        double revenue = 0.0;
+        foreach (var (itemId, (vIdx, uVal)) in sellVars)
+        {
+            double qty = res.VariableValues[vIdx];
+            if (qty <= Eps) continue;
+            soldRates[itemId] = qty;
+            revenue += qty * uVal;
+        }
+
+        var surplusRates = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (itemId, vIdx) in surplusVars)
+        {
+            double qty = res.VariableValues[vIdx];
+            if (qty > Eps) surplusRates[itemId] = qty;
+        }
+
+        var transfers = tagBridges.Where(bridge => res.VariableValues[bridge.VarIdx] > Eps)
+            .Select(bridge => new ResolvedTagTransfer(bridge.ConcreteId, bridge.TagToken, bridge.IsInput,
+                res.VariableValues[bridge.VarIdx])).ToArray();
+        return (true, revenue - rawCost - powerCostTotal, activeMap, rawRates, soldRates, surplusRates, utilByMachine, transfers, res.Iterations);
+    }
+
+    private static ProductionPlan BuildProductionPlanFromThroughput(
+        Dictionary<RecipeMachinePair, int> integerCounts,
+        (bool Success, double NetProfitPerSecond, Dictionary<RecipeMachinePair, double> ActiveMachines, Dictionary<string, double> RawRates, Dictionary<string, double> SoldRates, Dictionary<string, double> SurplusRates, Dictionary<string, double> MachineUtilization, ResolvedTagTransfer[] TagTransfers, int Iterations) tp)
+    {
+        var allocations = new List<RecipeAllocation>();
+        var exactByMachine = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+        var roundedByMachine = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        double totalPower = 0.0, totalArea = 0.0;
+
+        foreach (var (pair, intCount) in integerCounts)
+        {
+            double active = tp.ActiveMachines.GetValueOrDefault(pair, 0.0);
+            if (active <= Eps || intCount <= 0) continue;
+
+            double cycles = active * pair.CyclesPerSec;
+            double power = active * (pair.Machine.PowerUsage + pair.Recipe.ExtraPower);
+            double area = intCount * (pair.Machine.Size.X * (double)pair.Machine.Size.Z);
+
+            var inputs = pair.Recipe.Inputs.ToDictionary(kv => kv.Key, kv => kv.Value * cycles, StringComparer.OrdinalIgnoreCase);
+            var outputs = pair.Recipe.Outputs.ToDictionary(kv => kv.Key, kv => kv.Value * cycles, StringComparer.OrdinalIgnoreCase);
+
+            allocations.Add(new RecipeAllocation(
+                pair.RecipeId, pair.MachineId, active, intCount, cycles, power, area, inputs, outputs));
+
+            exactByMachine[pair.MachineId] = exactByMachine.GetValueOrDefault(pair.MachineId) + active;
+            roundedByMachine[pair.MachineId] = roundedByMachine.GetValueOrDefault(pair.MachineId) + intCount;
+            totalPower += power;
+            totalArea += area;
+        }
+
+        // Constrói fluxo completo incluindo TARGET:{item} para roteamento automático até Sell Zones fixas
+        var flows = ProductionFlows.Build(allocations, tp.RawRates, tp.SoldRates, tp.SurplusRates, Eps);
+
+        return new ProductionPlan(
+            status: ProductionSolveStatus.Optimal,
+            message: $"Lucro otimizado em {tp.Iterations} iteração(ões): ${tp.NetProfitPerSecond * 60.0:N2}/min.",
+            simplexIterations: tp.Iterations,
+            allocations: allocations,
+            exactMachinesByType: exactByMachine,
+            roundedMachinesByType: roundedByMachine,
+            rawMaterialRates: tp.RawRates,
+            surplusRates: tp.SurplusRates,
+            flowRequirements: flows,
+            totalPower: totalPower,
+            totalFootprintArea: totalArea,
+            netProfitPerSecond: tp.NetProfitPerSecond,
+            dependencyFlows: tp.TagTransfers.Length == 0 ? flows :
+                ProductionFlows.Build(allocations, tp.RawRates, tp.SoldRates, tp.SurplusRates, Eps, tp.TagTransfers),
+            targetRates: tp.SoldRates);
+    }
+
+    private static List<RecipeMachinePair> CollectEligiblePairs(FactoryCatalog catalog, PlotProfitRequest request, TagFilter recipeFilter, double solidBeltCap = double.PositiveInfinity)
+    {
+        var list = new List<RecipeMachinePair>();
+        foreach (var recipe in catalog.Recipes.Values)
+        {
+            if (!recipeFilter.Allows(recipe.Id, recipe.Tags)) continue;
+            foreach (var machine in catalog.FindCompatibleMachines(recipe))
+            {
+                if (!request.MachineFilter.Allows(machine.Id, machine.Tags)) continue;
+                list.Add(new RecipeMachinePair(recipe.Id, machine.Id, recipe, machine, TransportCapacityEstimator.EstimateEffectiveMaxCyclesPerSecond(catalog, recipe, machine, solidBeltRateCap: solidBeltCap)));
+            }
+        }
+        return list;
+    }
+
+    private static double ModuleAnchorCount(List<(RecipeMachinePair Pair, double ContinuousCount)> activePairs) =>
+        activePairs.Where(x => x.ContinuousCount >= 0.5)
+            .Select(x => x.ContinuousCount)
+            .DefaultIfEmpty(activePairs.Max(x => x.ContinuousCount))
+            .Min();
+
+    private static Dictionary<RecipeMachinePair, int> BuildIrreducibleUnitModule(List<(RecipeMachinePair Pair, double ContinuousCount)> activePairs)
+    {
+        // Usa o menor count >= 0.5 (ou o maior disponível) como âncora para evitar explosão em razões extremas (ex.: 500:1)
+        double anchorCount = ModuleAnchorCount(activePairs);
+        if (anchorCount <= Eps) anchorCount = 1.0;
+
+        var raw = new Dictionary<RecipeMachinePair, int>();
+        int gcd = 0;
+        foreach (var (pair, cont) in activePairs)
+        {
+            int n = System.Math.Max(1, (int)System.Math.Ceiling(cont / anchorCount - 1e-6));
+            raw[pair] = n;
+            gcd = gcd == 0 ? n : ComputeGcd(gcd, n);
+        }
+
+        if (gcd > 1)
+        {
+            foreach (var key in raw.Keys.ToList())
+                raw[key] /= gcd;
+        }
+        return raw;
+    }
+
+    private static int ComputeMaxAffordableAndFittingCopies(
+        FactoryCatalog catalog,
+        PlotProfitRequest request,
+        Dictionary<RecipeMachinePair, int> unitCounts,
+        GameRuleset ruleset,
+        double buildableArea,
+        double buildableVolume)
+    {
+        double unitSpace = 0.0;
+        int unitMachines = 0;
+        double unitPower = 0.0;
+        var unitByMachine = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var (pair, cnt) in unitCounts)
+        {
+            unitMachines += cnt;
+            unitPower += cnt * (pair.Machine.PowerUsage + pair.Recipe.ExtraPower);
+            unitSpace += cnt * (ruleset.Is3D
+                ? (double)pair.Machine.Size.X * pair.Machine.Size.Y * pair.Machine.Size.Z
+                : (double)pair.Machine.Size.X * pair.Machine.Size.Z);
+            unitByMachine[pair.MachineId] = unitByMachine.GetValueOrDefault(pair.MachineId) + cnt;
+        }
+
+        double maxSpace = ruleset.Is3D ? buildableVolume : buildableArea;
+        int limit = unitSpace > 0 ? (int)System.Math.Floor(maxSpace / unitSpace) : request.MaxModuleCopiesToSearch;
+        limit = System.Math.Min(limit, request.MaxModuleCopiesToSearch);
+
+        foreach (var (mId, uQty) in unitByMachine) { if (catalog.Machines.TryGetValue(mId, out var md) && md.MaxCountPerPlot.HasValue && uQty > 0) limit = System.Math.Min(limit, md.MaxCountPerPlot.Value / uQty); }
+        if (request.MaxTotalMachines.HasValue && unitMachines > 0)
+            limit = System.Math.Min(limit, request.MaxTotalMachines.Value / unitMachines);
+
+        if (request.MaxTotalPower.HasValue && unitPower > Eps)
+            limit = System.Math.Min(limit, (int)System.Math.Floor(request.MaxTotalPower.Value / unitPower + 1e-6));
+
+        if (request.InventoryOnly)
+        {
+            foreach (var (mId, uQty) in unitByMachine)
+                limit = System.Math.Min(limit, request.MachineInventory.GetValueOrDefault(mId, 0) / uQty);
+            return System.Math.Max(0, limit);
+        }
+
+        if (request.CashBudget.HasValue)
+        {
+            int affordable = 0;
+            for (int k = 1; k <= limit; k++)
+            {
+                double neededCash = 0.0;
+                foreach (var (mId, uQty) in unitByMachine)
+                {
+                    int toBuy = System.Math.Max(0, k * uQty - request.MachineInventory.GetValueOrDefault(mId, 0));
+                    neededCash += toBuy * catalog.Machines[mId].EstimateUnitMoneyCost(catalog);
+                }
+                if (neededCash <= request.CashBudget.Value + 1e-6) affordable = k;
+                else break;
+            }
+            limit = affordable;
+        }
+
+        return System.Math.Max(0, limit);
+    }
+
+    private static bool IsWithinInventoryAndBudget(
+        FactoryCatalog catalog,
+        PlotProfitRequest request,
+        Dictionary<RecipeMachinePair, int> counts)
+    {
+        var byMachine = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        int totalMachines = 0;
+
+        foreach (var (pair, qty) in counts)
+        {
+            byMachine[pair.MachineId] = byMachine.GetValueOrDefault(pair.MachineId) + qty;
+            totalMachines += qty;
+        }
+
+        if (request.MaxTotalMachines.HasValue && totalMachines > request.MaxTotalMachines.Value)
+            return false;
+
+        double totalSpend = 0.0;
+        foreach (var (mId, needed) in byMachine)
+        {
+            if (catalog.Machines.TryGetValue(mId, out var mdLim) && mdLim.MaxCountPerPlot.HasValue && needed > mdLim.MaxCountPerPlot.Value) return false;
+            int owned = request.MachineInventory.GetValueOrDefault(mId, 0);
+            int toBuy = System.Math.Max(0, needed - owned);
+            if (request.InventoryOnly && toBuy > 0) return false;
+            totalSpend += toBuy * catalog.Machines[mId].EstimateUnitMoneyCost(catalog);
+        }
+
+        return !request.CashBudget.HasValue || totalSpend <= request.CashBudget.Value + 1e-6;
+    }
+
+    private static (List<MachinePurchaseEntry> Breakdown, double TotalSpent) ComputePurchaseBreakdown(
+        FactoryCatalog catalog,
+        PlotProfitRequest request,
+        IReadOnlyDictionary<string, int> placedByMachine)
+    {
+        var list = new List<MachinePurchaseEntry>();
+        double totalSpent = 0.0;
+
+        foreach (var (mId, needed) in placedByMachine.OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase))
+        {
+            int owned = request.MachineInventory.GetValueOrDefault(mId, 0);
+            int usedInv = System.Math.Min(needed, owned);
+            int toBuy = System.Math.Max(0, needed - owned);
+            double price = catalog.Machines.TryGetValue(mId, out var mDef) ? mDef.EstimateUnitMoneyCost(catalog) : 0.0;
+            double cost = toBuy * price;
+            totalSpent += cost;
+            list.Add(new MachinePurchaseEntry(mId, needed, usedInv, toBuy, price, cost));
+        }
+
+        return (list, totalSpent);
+    }
+
+    private List<UpgradeRecommendation> BuildUpgradeRecommendations(
+        FactoryCatalog catalog,
+        PlotProfitRequest request,
+        EvaluatedCandidate best,
+        List<(RecipeMachinePair Pair, double ContinuousCount)> activePairs,
+        Dictionary<RecipeMachinePair, int> unitCounts,
+        int maxAffordableK,
+        int bestModularK,
+        BuildSpace buildSpace,
+        GameRuleset ruleset)
+    {
+        var recs = new List<UpgradeRecommendation>();
+
+        // 1. Se espaço limitou antes do orçamento/inventário, sinaliza expansão de plot
+        if (bestModularK > 0 && bestModularK < maxAffordableK)
+        {
+            recs.Add(new UpgradeRecommendation(
+                "Expandir Plot ou Empilhar em 3D",
+                $"O orçamento/inventário permitiria até {maxAffordableK} módulos, mas apenas {bestModularK} couberam com rotas válidas.",
+                EstimatedCost: 0.0,
+                EstimatedGainPerMinute: (best.NetProfitPerSecond * 60.0) / System.Math.Max(1, bestModularK),
+                PaybackMinutes: 0.0));
+        }
+
+        // 2. Avalia ganho real de adicionar +1 unidade de cada máquina gargalo (ou +1 módulo completo)
+        var currentCounts = new Dictionary<RecipeMachinePair, int>();
+        foreach (var a in best.Report.Production.Allocations)
+        {
+            var matched = activePairs.FirstOrDefault(x =>
+                string.Equals(x.Pair.RecipeId, a.RecipeId, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(x.Pair.MachineId, a.MachineId, StringComparison.OrdinalIgnoreCase)).Pair;
+
+            if (matched is null
+                && catalog.Recipes.TryGetValue(a.RecipeId, out var rDef)
+                && catalog.Machines.TryGetValue(a.MachineId, out var mDef))
+            {
+                matched = new RecipeMachinePair(
+                    rDef.Id, mDef.Id, rDef, mDef,
+                    mDef.SpeedMultiplier / System.Math.Max(1e-9, rDef.DurationSeconds));
+            }
+
+            if (matched is not null)
+                currentCounts[matched] = currentCounts.GetValueOrDefault(matched) + a.RoundedMachines;
+        }
+
+        foreach (var pair in currentCounts.Keys.ToList())
+        {
+            if (best.MachineUtilization.GetValueOrDefault(pair.MachineId) < 0.95)
+                continue;
+
+            var plusOne = new Dictionary<RecipeMachinePair, int>(currentCounts)
+            {
+                [pair] = currentCounts[pair] + 1
+            };
+
+            var sim = SolveFixedMachineThroughputLp(catalog, request, plusOne);
+            double gainPerMin = (sim.NetProfitPerSecond - best.NetProfitPerSecond) * 60.0;
+            if (gainPerMin > 1e-4)
+            {
+                double cost = pair.Machine.EstimateUnitMoneyCost(catalog);
+                double payback = cost > 0 ? cost / gainPerMin : 0.0;
+                recs.Add(new UpgradeRecommendation(
+                    $"Comprar +1 {pair.Machine.DisplayName}",
+                    $"Máquina gargalo em {best.MachineUtilization[pair.MachineId] * 100.0:0}% de uso.",
+                    cost, gainPerMin, payback));
+            }
+        }
+
+        // 3. Simula adicionar +1 módulo inteiro completo
+        var plusModule = new Dictionary<RecipeMachinePair, int>(currentCounts);
+        double moduleCost = 0.0;
+        foreach (var (uPair, uQty) in unitCounts)
+        {
+            plusModule[uPair] = plusModule.GetValueOrDefault(uPair) + uQty;
+            moduleCost += uQty * uPair.Machine.EstimateUnitMoneyCost(catalog);
+        }
+
+        var modSim = SolveFixedMachineThroughputLp(catalog, request, plusModule);
+        double modGainPerMin = (modSim.NetProfitPerSecond - best.NetProfitPerSecond) * 60.0;
+        if (modGainPerMin > 1e-4)
+        {
+            double payback = moduleCost > 0 ? moduleCost / modGainPerMin : 0.0;
+            recs.Add(new UpgradeRecommendation(
+                "Adicionar +1 Módulo Completo",
+                $"Duplica a cadeia balanceada ({string.Join(" + ", unitCounts.Select(kv => $"{kv.Value}x {kv.Key.Machine.DisplayName}"))}).",
+                moduleCost, modGainPerMin, payback));
+        }
+
+        return recs.OrderBy(r => r.PaybackMinutes).ThenByDescending(r => r.EstimatedGainPerMinute).Take(5).ToList();
+    }
+
+    private static List<UpgradeRecommendation> BuildInitialBlockedUpgradeRecommendations(
+        FactoryCatalog catalog,
+        PlotProfitRequest request,
+        Dictionary<RecipeMachinePair, int> unitCounts)
+    {
+        var missing = new List<string>();
+        double neededCash = 0.0;
+
+        foreach (var (pair, uQty) in unitCounts)
+        {
+            int owned = request.MachineInventory.GetValueOrDefault(pair.MachineId, 0);
+            int toBuy = System.Math.Max(0, uQty - owned);
+            if (toBuy > 0)
+            {
+                missing.Add($"{toBuy}x {pair.Machine.DisplayName}");
+                neededCash += toBuy * pair.Machine.EstimateUnitMoneyCost(catalog);
+            }
+        }
+
+        if (missing.Count == 0)
+            return new List<UpgradeRecommendation>
+            {
+                new("Aumentar Área da Plot", "O primeiro módulo inteiro não coube na área atual com rotas livres.", 0, 0, 0)
+            };
+
+        return new List<UpgradeRecommendation>
+        {
+            new("Completar 1º Módulo", $"Faltam {string.Join(", ", missing)} para fechar o primeiro módulo.", neededCash, 0, 0)
+        };
+    }
+
+    private static (double Area, double Volume) ComputeBuildableCapacity(BuildSpace space, GameRuleset ruleset)
+    {
+        var b = space.OverallBounds;
+        if (b.Volume <= 120_000)
+        {
+            long area = 0;
+            long vol = 0;
+            var max = b.MaxExclusive;
+            int minY = b.Min.Y;
+            int maxY = ruleset.Is3D ? max.Y : minY + 1;
+
+            for (int z = b.Min.Z; z < max.Z; z++)
+            {
+                for (int x = b.Min.X; x < max.X; x++)
+                {
+                    bool floorOk = space.Contains(new GridCoord3D(x, minY, z)) && !space.IsCellOccupiedByFixedAnchorOnly(new GridCoord3D(x, minY, z));
+                    if (floorOk) area++;
+
+                    for (int y = minY; y < maxY; y++)
+                    {
+                        var c = new GridCoord3D(x, y, z);
+                        if (space.Contains(c) && !space.IsCellOccupiedByFixedAnchorOnly(c)) vol++;
+                    }
+                }
+            }
+            return (area, vol);
+        }
+
+        // Aproximação rápida O(R) para plots gigantes
+        double approxArea = space.AllowedRegions.Sum(r => (double)r.FootprintArea);
+        double approxVol = space.AllowedRegions.Sum(r => (double)r.Volume);
+        return (approxArea, ruleset.Is3D ? approxVol : approxArea);
+    }
+
+    private static int ComputeGcd(int a, int b)
+    {
+        a = System.Math.Abs(a);
+        b = System.Math.Abs(b);
+        while (b != 0) { int t = a % b; a = b; b = t; }
+        return a;
+    }
+}

@@ -1,0 +1,30 @@
+; Engine configuration file.
+; Gerado automaticamente pelo Script 05 do FactoryOptimizer.
+
+config_version=5
+
+[application]
+
+config/name="Factory Optimizer 2D/3D"
+run/main_scene="res://Scenes/Main.tscn"
+config/features=PackedStringArray("4.7", "C#", "GL Compatibility")
+
+[display]
+
+window/size/viewport_width=1280
+window/size/viewport_height=720
+window/handheld/orientation=6
+
+[dotnet]
+
+project/assembly_name="FactoryOptimizer.Godot"
+
+[input_devices]
+
+pointing/emulate_touch_from_mouse=false
+
+[rendering]
+
+renderer/rendering_method="gl_compatibility"
+renderer/rendering_method.mobile="gl_compatibility"
+textures/vram_compression/import_etc2_astc=true

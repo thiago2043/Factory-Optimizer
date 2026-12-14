@@ -1,0 +1,5 @@
+<Solution>
+  <Project Path="src/FactoryOptimizer.Core/FactoryOptimizer.Core.csproj" />
+  <Project Path="src/FactoryOptimizer.Godot/FactoryOptimizer.Godot.csproj" />
+  <Project Path="tests/FactoryOptimizer.Core.Tests/FactoryOptimizer.Core.Tests.csproj" />
+</Solution>
