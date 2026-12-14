@@ -198,10 +198,14 @@ internal static class PlacementConflictRepairer
         RoutingResult routing,
         IReadOnlyDictionary<string, string> diag)
     {
+        // Inclui processadoras e também extratores posicionados no piso base (fallback de overflow),
+        // pois extratores no piso base podem ficar encurralados em cantos e se beneficiam de rotação/ajuste local.
+        int baseFloorY = layout.Space.OverallBounds.Min.Y;
         var processors = layout.Placeables.Values
             .OfType<MachineInstance>()
-            .Where(m => m.AssignedRecipeIds.Any(rId =>
-                catalog.Recipes.TryGetValue(rId, out var r) && !r.IsExtractionRecipe))
+            .Where(m => m.Origin.Y == baseFloorY ||
+                m.AssignedRecipeIds.Any(rId =>
+                    catalog.Recipes.TryGetValue(rId, out var r) && !r.IsExtractionRecipe))
             .ToList();
         if (processors.Count == 0)
             processors = layout.Placeables.Values.OfType<MachineInstance>().ToList();

@@ -250,7 +250,7 @@ OptimizationRunContext.ThrowIfCancellationRequested();
                 .Where(x => x.Bound.Success && x.Bound.ContinuousCounts.Count > 0)
                 .OrderByDescending(x => x.Bound.ProfitPerSecond)
                 .ThenBy(x => x.Request.FocusItemId, StringComparer.OrdinalIgnoreCase)
-                .Take(InResidualPass.Value ? 12 : 3);
+                .Take(3);
 
             foreach (var alternative in alternatives)
             {
@@ -259,7 +259,7 @@ OptimizationRunContext.ThrowIfCancellationRequested();
                 if (alternative.Bound.ProfitPerSecond <= (winner.BestCandidate?.NetProfitPerSecond ?? 0.0) + 1e-6)
                     break;
 
-                var trial = Search(alternative.Bound.ContinuousCounts, alternative.Bound.ProfitPerSecond, alternative.Request);
+                var trial = Search(alternative.Bound.ContinuousCounts, alternative.Bound.ProfitPerSecond, alternative.Request, winner.BestCandidate);
                 evaluatedCount += trial.Trials;
                 if (trial.BestCandidate is { } candidate && candidate.IsBetterThan(winner.BestCandidate))
                     winner = trial;
@@ -370,7 +370,13 @@ OptimizationRunContext.ThrowIfCancellationRequested();
                     LastFailedRoutingSnapshot = FactoryOptimizer.Core.Application.FactorySnapshotExporter.Export(cand.Report.Layout, cand.Report)
                         + "\nNON_ORE_ROUTES:\n" + string.Join("\n", nonOre);
                 }
-                var failLine = $"FAIL [{cnt}] unp={unp} fail={fail} conf={conf} [{failSample}] val=[{errs}] notes=[{string.Join(";", cand.Report.UnpairedFlowNotes.Take(2))}]"; trace.Add(failLine); OptimizationRunContext.Log(failLine);
+                // Lista as máquinas não posicionadas (tipo + motivo) para diagnosticar falhas de encaixe
+                // sem precisar reproduzir o candidato isoladamente.
+                var unpSample = cand.Report.Placement is { UnplacedMachines.Count: > 0 } plc
+                    ? string.Join("; ", plc.UnplacedMachines.Take(3).Select(u => $"{u.MachineId}:{u.Reason}"))
+                    : "";
+                var failLine = $"FAIL [{cnt}] unp={unp} fail={fail} conf={conf} [{failSample}] val=[{errs}] notes=[{string.Join(";", cand.Report.UnpairedFlowNotes.Take(2))}]" +
+                    (unpSample.Length > 0 ? $" unplaced=[{unpSample}]" : ""); trace.Add(failLine); OptimizationRunContext.Log(failLine);
                 return;
             }
             var okLine = $"OK [{string.Join(",", cand.Report.Production.RoundedMachinesByType.Select(kv => $"{kv.Key}:{kv.Value}"))}] profit=${cand.NetProfitPerSecond * 60:N1}/min"; trace.Add(okLine); OptimizationRunContext.Log(okLine);
@@ -389,13 +395,43 @@ OptimizationRunContext.ThrowIfCancellationRequested();
             // sem repetir toda a busca de posicionamento e de roteamento do objetivo principal.
             if (!InResidualPass.Value)
             {
-                var batch = Enumerable.Range(1, System.Math.Min(2, maxAffordableK))
-                    .Select(scale => (Counts: unitCounts.ToDictionary(p => p.Key, p => p.Value * scale),
-                        ModuleCopies: scale, ProbeValue: scale)).ToList();
-                foreach (var options in new[] { WithOpenCorridors(pOpt), pOpt })
+                double unitProfitEst = 0.0;
+                if (bestCandidate is not null)
                 {
-                    evaluatedCount += batch.Count;
-                    foreach (var trial in EvaluateCountsBatchParallel(batch, catalog, request, buildSpace, ruleset,
+                    var unitTp = SolveFixedMachineThroughputLp(catalog, request, unitCounts, buildSpace);
+                    if (unitTp.Success && unitTp.NetProfitPerSecond > Eps)
+                        unitProfitEst = unitTp.NetProfitPerSecond;
+                }
+                var batch = new List<(Dictionary<RecipeMachinePair, int> Counts, int ModuleCopies, int ProbeValue)>();
+                for (int scale = 1; scale <= System.Math.Min(2, maxAffordableK); scale++)
+                {
+                    var scCounts = unitCounts.ToDictionary(p => p.Key, p => p.Value * scale);
+                    if (bestCandidate is not null && unitProfitEst > Eps)
+                    {
+                        int maxRep = ComputeMaxAffordableAndFittingCopies(
+                            catalog, request, scCounts, ruleset, buildableArea, buildableVolume);
+                        if (unitProfitEst * scale * System.Math.Max(1, maxRep) <= bestCandidate.NetProfitPerSecond * 1.001)
+                            continue;
+                    }
+                    batch.Add((scCounts, scale, scale));
+                }
+                var corridorOptions = new[] { WithOpenCorridors(pOpt), pOpt };
+                bool openCorridorScale1Succeeded = false;
+                double openCorridorScale1BestProfit = 0.0;
+                for (int oi = 0; oi < corridorOptions.Length; oi++)
+                {
+                    var options = corridorOptions[oi];
+                    // Se o módulo unitário com corredores abertos já funcionou mas seu tiling ficou muito abaixo
+                    // do incumbent atual (< 65%), evita gastar tempo em uma segunda tentativa sem corredores.
+                    if (oi == 1 && openCorridorScale1Succeeded && bestCandidate is not null &&
+                        openCorridorScale1BestProfit < bestCandidate.NetProfitPerSecond * 0.65)
+                        break;
+                    // Na segunda passada (sem corredores abertos), avalia apenas o módulo unitário (scale=1)
+                    // para tentar um tiling mais compacto sem repetir roteamentos pesados de scale=2.
+                    var passBatch = oi == 0 ? batch : batch.Where(b => b.ProbeValue == 1).ToList();
+                    if (passBatch.Count == 0) continue;
+                    evaluatedCount += passBatch.Count;
+                    foreach (var trial in EvaluateCountsBatchParallel(passBatch, catalog, request, buildSpace, ruleset,
                         options, rOpt, effectivePhysics, activeRunCtrl))
                     {
                         Consider(trial.Candidate, trial.RoutingDiag);
@@ -403,6 +439,12 @@ OptimizationRunContext.ThrowIfCancellationRequested();
                         {
                             var repeated = RepeatRoutedModule(catalog, request, buildSpace, ruleset, rOpt, pairs,
                                 candidate, profitBoundPerSecond, buildableArea, buildableVolume, ref evaluatedCount);
+                            if (oi == 0 && trial.ProbeValue == 1)
+                            {
+                                openCorridorScale1Succeeded = true;
+                                openCorridorScale1BestProfit = System.Math.Max(openCorridorScale1BestProfit,
+                                    System.Math.Max(candidate.NetProfitPerSecond, repeated.NetProfitPerSecond));
+                            }
                             if (repeated.ModuleCopies > candidate.ModuleCopies && repeated.IsBetterThan(bestCandidate))
                                 bestCandidate = repeated;
                         }
@@ -435,10 +477,13 @@ OptimizationRunContext.ThrowIfCancellationRequested();
                     long spaceVol = compactSpace.OverallBounds.Volume;
                     long fullFloor = buildSpace.OverallBounds.FootprintArea;
                     long fullVol = buildSpace.OverallBounds.Volume;
-                    // Limite superior geométrico de cópias deste sub-bloco dentro da plot inteira
+                    // Limite superior geométrico real de cópias deste sub-bloco dentro da plot inteira
+                    // (evita superestimar cópias por divisão simples de área em retângulos como 15x20 ou 22x17).
                     int maxBoxCopies = shallow
                         ? (int)System.Math.Max(1, fullVol / System.Math.Max(1, spaceVol))
-                        : (int)System.Math.Max(1, fullFloor / System.Math.Max(1, spaceFloor));
+                        : ComputeMaxTilingCopies2D(
+                            buildSpace.OverallBounds.Size.X, buildSpace.OverallBounds.Size.Z,
+                            compactSpace.OverallBounds.Size.X, compactSpace.OverallBounds.Size.Z);
                     // Se o espaço é a fração assimétrica 0.75x0.58 (só cabe 1-2 cópias) e já temos qualquer incumbent razoável, pula.
                     bool isAsymmetricSingle = spaceFloor * 2 > fullFloor * 0.75 &&
                                               compactSpace.OverallBounds.Size.X < buildSpace.OverallBounds.Size.X &&
@@ -455,7 +500,14 @@ OptimizationRunContext.ThrowIfCancellationRequested();
                         long procFloor = counts.Where(kv => !kv.Key.Recipe.IsExtractionRecipe)
                             .Sum(kv => (long)kv.Value * kv.Key.Machine.Size.X * kv.Key.Machine.Size.Z);
                         long totalVol = counts.Sum(kv => (long)kv.Value * kv.Key.Machine.Size.X * kv.Key.Machine.Size.Y * kv.Key.Machine.Size.Z);
-                        if (procFloor > spaceFloor * 0.78 || totalVol > spaceVol * 0.80)
+                        // Árvores de fanout profundas (1→4+ processadores) exigem espaço extra para múltiplos níveis
+                        // de divisores e não cabem em sub-blocos apertados (são melhor avaliadas na plot inteira).
+                        bool hasDeepFanout = !InResidualPass.Value &&
+                            counts.Any(kv => !kv.Key.Recipe.IsExtractionRecipe && kv.Value >= 4) &&
+                            counts.Any(kv => !kv.Key.Recipe.IsExtractionRecipe && kv.Value == 1);
+                        double procCap = hasDeepFanout ? 0.42 : 0.78;
+                        double volCap = hasDeepFanout ? 0.48 : 0.80;
+                        if (procFloor > spaceFloor * procCap || totalVol > spaceVol * volCap)
                             continue;
                         string cKey = BuildCountsKey(counts);
                         if (testedCompactOnSmaller.Contains(cKey) && procFloor * 2.5 < spaceFloor)
@@ -514,6 +566,32 @@ OptimizationRunContext.ThrowIfCancellationRequested();
                 }
             }
 
+            // Quando o tiling repetido gerou processadores redundantes (ExactMachines < RoundedMachines),
+            // testa uma consolidação 1x na plot inteira compartilhando processadores (ex.: 4x(3+3+1) -> 11+11+4),
+            // mantendo o mesmo lucro com muito menos máquinas e liberando espaço para preenchimento residual.
+            if (!InResidualPass.Value && bestCandidate is not null && !ReferenceEquals(bestCandidate, initialIncumbent))
+            {
+                var compactAllocs = bestCandidate.Report.Production.Allocations;
+                if (compactAllocs.Any(a => System.Math.Ceiling(a.ExactMachines - 1e-6) < a.RoundedMachines))
+                {
+                    var pairsByAlloc = pairs.ToDictionary(p => (p.RecipeId, p.MachineId));
+                    if (compactAllocs.All(a => pairsByAlloc.ContainsKey((a.RecipeId, a.MachineId))))
+                    {
+                        var consolidated = compactAllocs.ToDictionary(
+                            a => pairsByAlloc[(a.RecipeId, a.MachineId)],
+                            a => System.Math.Max(1, (int)System.Math.Ceiling(a.ExactMachines - 1e-6)));
+                        ApplyBalancedRoundRobinCounts(consolidated, catalog, rOpt.TransportPieces ?? Array.Empty<TransportPieceDef>(), maxGroupSize: 4);
+                        if (IsIntegerCandidateEconomicallyFeasible(catalog, request, consolidated, ruleset, buildableArea, buildableVolume, request.CashBudget) &&
+                            evaluatedKeys.Add(BuildCountsKey(consolidated)))
+                        {
+                            evaluatedCount++;
+                            Consider(EvaluatePhysicalIntegerCandidate(
+                                catalog, request, consolidated, buildSpace, ruleset, WithOpenCorridors(pOpt), rOpt, effectivePhysics, moduleCopies: 1));
+                        }
+                    }
+                }
+            }
+
             return new PhysicalSearchResult(bestCandidate, evaluatedCount, bestCandidate is null ? [] :
                 BuildUpgradeRecommendations(catalog, request, bestCandidate, activePairs, unitCounts,
                     maxAffordableK, bestCandidate.ModuleCopies, buildSpace, ruleset));
@@ -524,7 +602,12 @@ OptimizationRunContext.ThrowIfCancellationRequested();
         var phase3PlacedCounts = new List<Dictionary<RecipeMachinePair, int>>();
         var phase3UnplacedCounts = new List<Dictionary<RecipeMachinePair, int>>();
         var phase3RoutedFailCounts = new List<Dictionary<RecipeMachinePair, int>>();
-        if (maxAffordableK >= 1)
+        // Quando já temos um incumbent válido e a cadeia possui processadores ultrarrápidos compartilhados
+        // (ContinuousCount <= 0.55 enquanto outra etapa exige >= 3 máquinas), multiplicar unitCounts*K
+        // criaria dezenas de processadores ociosos; a Fase 3B logo abaixo já testa escalas compartilhadas.
+        bool hasHeavilySharedProcessor = activePairs.Any(x => !x.Pair.Recipe.IsExtractionRecipe && x.ContinuousCount <= 0.55)
+            && activePairs.Any(x => !x.Pair.Recipe.IsExtractionRecipe && x.ContinuousCount >= 3.0);
+        if (maxAffordableK >= 1 && !(bestCandidate is not null && hasHeavilySharedProcessor))
         {
             int lo = 1;
             int hi = maxAffordableK;
@@ -742,13 +825,18 @@ OptimizationRunContext.ThrowIfCancellationRequested();
                 {
                     OptimizationRunContext.EnforceResourceGuard(allowGc: true);
                     int workerCap = activeRunCtrl?.GetEffectiveWorkerTarget() ?? 1;
+                    // Em cadeias densas com muitos estágios, limita a onda k-ária a no máximo 4 sondas
+                    // simultâneas e inclui fracLo na 1ª onda para abortar rapidamente quando nem o piso roteia.
+                    int waveWorkers = (fracHi - fracLo >= 5 && activePairs.Count >= 5)
+                        ? System.Math.Min(workerCap, 4)
+                        : workerCap;
                     List<int> probes;
-                    if (firstFracWave && workerCap <= 1)
+                    if (firstFracWave && waveWorkers <= 1)
                         probes = [fracHi];
                     else
                     {
-                        probes = PickKaryProbes(fracLo, fracHi, workerCap);
-                        if (bestCandidate is null && !probes.Contains(fracLo))
+                        probes = PickKaryProbes(fracLo, fracHi, waveWorkers);
+                        if ((bestCandidate is null || (firstFracWave && fracHi - fracLo >= 5)) && !probes.Contains(fracLo))
                             probes[0] = fracLo;
                         if (firstFracWave && minRoutedFailAnchor == int.MaxValue && !probes.Contains(fracHi))
                             probes[^1] = fracHi;
@@ -1122,7 +1210,12 @@ OptimizationRunContext.ThrowIfCancellationRequested();
                     a => pairsByAllocation[(a.RecipeId, a.MachineId)],
                     a => System.Math.Max(1, (int)System.Math.Ceiling(a.ExactMachines * scale - 1e-6)));
                 ApplyBalancedRoundRobinCounts(counts, catalog, rOpt.TransportPieces ?? Array.Empty<TransportPieceDef>(), maxGroupSize: 4);
+                // Evita retestar escalas monolíticas iguais ou maiores que um ponto já comprovadamente falho no roteamento
+                if (anchorEntry.Key is not null && minRoutedFailAnchor < int.MaxValue &&
+                    counts.TryGetValue(anchorEntry.Key, out int scaledAnchor) && scaledAnchor >= minRoutedFailAnchor)
+                    continue;
                 if (IsIntegerCandidateEconomicallyFeasible(catalog, request, counts, ruleset, buildableArea, buildableVolume, request.CashBudget) &&
+                    evaluatedKeys.Add(BuildCountsKey(counts)) &&
                     compactKeys.Add(BuildCountsKey(counts)))
                     batch.Add((counts, 1, scale));
             }
@@ -1152,6 +1245,32 @@ OptimizationRunContext.ThrowIfCancellationRequested();
         CorridorSpacing = System.Math.Max(2, options.CorridorSpacing),
         CompactnessWeight = options.CompactnessWeight * 0.3
     };
+
+    /// <summary>
+    /// Calcula o limite superior geométrico de cópias de um retângulo <paramref name="boxW"/>×<paramref name="boxZ"/>
+    /// dentro de uma área <paramref name="plotW"/>×<paramref name="plotZ"/>, considerando rotações de 0° e 90°
+    /// e encaixe misto na faixa sobrante.
+    /// </summary>
+    internal static int ComputeMaxTilingCopies2D(int plotW, int plotZ, int boxW, int boxZ)
+    {
+        if (boxW <= 0 || boxZ <= 0 || plotW <= 0 || plotZ <= 0) return 0;
+        int best = 0;
+        for (int rot = 0; rot < 2; rot++)
+        {
+            int w = rot == 0 ? boxW : boxZ;
+            int z = rot == 0 ? boxZ : boxW;
+            int nx = plotW / w;
+            int nz = plotZ / z;
+            int grid = nx * nz;
+            if (grid == 0) continue;
+            int remX = plotW - nx * w;
+            int remZ = plotZ - nz * z;
+            int extraX = remX >= z ? (remX / z) * (plotZ / w) : 0;
+            int extraZ = remZ >= w ? (remZ / w) * (plotW / z) : 0;
+            best = System.Math.Max(best, grid + System.Math.Max(extraX, extraZ));
+        }
+        return System.Math.Max(1, best);
+    }
 
     private static string BuildCountsKey(Dictionary<RecipeMachinePair, int> counts) =>
         string.Join("|", counts
@@ -1854,8 +1973,10 @@ private sealed record ParallelProbeOutcome(
             }
         }
 
+        var swRouteEval = System.Diagnostics.Stopwatch.StartNew();
         var (routing, notes) = FlowPortMatcher.RouteProduction(catalog, plan, placement.InstancesByRecipe, placement.Layout, routingOptions, _routingSolver,
             includeSurplus: false, abortOnUnpairedNotes: true);
+        swRouteEval.Stop();
 
         bool sellNetHasIssue = false;
         if (notes.Count == 0 && (!routing.CongestionResolved || routing.FailedNetIds.Count > 0))
@@ -1871,7 +1992,7 @@ private sealed record ParallelProbeOutcome(
             }
         }
 
-        if (sellNetHasIssue && notes.Count == 0 && !PathFinder3DRouter.LastRunHadStaticPortFailure() && routing.FailedNetIds.Count <= 2 && (!routing.CongestionResolved || routing.FailedNetIds.Count > 0)
+        if (sellNetHasIssue && notes.Count == 0 && swRouteEval.ElapsedMilliseconds < 10000 && !PathFinder3DRouter.LastRunHadStaticPortFailure() && routing.FailedNetIds.Count <= 2 && (!routing.CongestionResolved || routing.FailedNetIds.Count > 0)
             && buildSpace.HasAutoPlacedAnchors
             && buildSpace.FixedAnchors.Any(a => a.IsAutoPlaced && a.Kind == FixedAnchorKind.SellZone))
         {
@@ -1907,13 +2028,17 @@ private sealed record ParallelProbeOutcome(
         }
 
         // Loop fechado de reparo posicionamento <-> roteamento para quase-acertos e portas encurraladas
-        if (notes.Count > 0 || !routing.CongestionResolved || routing.FailedNetIds.Count > 0)
+        // (pula quando o roteamento inicial sem notas já demorou > 8s para não estourar o orçamento de tempo).
+        if ((notes.Count > 0 || !routing.CongestionResolved || routing.FailedNetIds.Count > 0) &&
+            (notes.Count > 0 || swRouteEval.ElapsedMilliseconds < 8000) &&
+            !(InResidualPass.Value && IsResidualTimedOut()))
         {
             var repaired = PlacementConflictRepairer.TryRepair(
                 catalog, plan, buildSpace, finalSpace, placement, routing, notes,
                 routingOptions, _routingSolver, _validationPipeline,
                 includeSurplus: false, abortOnUnpairedNotes: true,
-                maxAttempts: 2, maxElapsedMs: 1800);
+                maxAttempts: InResidualPass.Value ? 1 : 2,
+                maxElapsedMs: InResidualPass.Value ? 1200 : 1800);
             if (repaired.Improved)
             {
                 placement = repaired.Placement;

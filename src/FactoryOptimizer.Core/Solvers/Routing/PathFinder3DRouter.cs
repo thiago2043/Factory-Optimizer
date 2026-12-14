@@ -227,12 +227,26 @@ public sealed class PathFinder3DRouter : IRoutingSolver
         return byDir;
     }
 
-private static bool IsStaticUnroutableDiag(string? reason) =>
+    private static bool IsStaticUnroutableDiag(string? reason) =>
         reason is not null &&
         (reason.StartsWith("START_NOT_NAVIGABLE", StringComparison.Ordinal) ||
          reason.StartsWith("GOAL_NOT_NAVIGABLE", StringComparison.Ordinal) ||
          reason.StartsWith("NO_ACTIVE_PIECES", StringComparison.Ordinal) ||
          reason.StartsWith("SOURCE_REQUIRES_ADJACENT_INPUT", StringComparison.Ordinal));
+
+    /// <summary>
+    /// Identifica becos sem saída estáticos (<c>A*_NO_PATH(exp=&lt;=8, ...)</c>), onde a porta
+    /// está fisicamente encurralada por sólidos/bordas e não abre apenas reroteando outras nets.
+    /// </summary>
+    private static bool IsSmallDeadEndDiag(string? reason)
+    {
+        if (reason is null || !reason.StartsWith("A*_NO_PATH(exp=", StringComparison.Ordinal))
+            return false;
+        int start = "A*_NO_PATH(exp=".Length;
+        int comma = reason.IndexOf(',', start);
+        if (comma <= start) return false;
+        return int.TryParse(reason.AsSpan(start, comma - start), out int exp) && exp <= 8;
+    }
 
     internal static bool LastRunHadStaticPortFailure() =>
         LastDiagStore.Value is { Count: > 0 } d && d.Values.Any(IsStaticUnroutableDiag);
@@ -769,7 +783,10 @@ private static bool IsStaticUnroutableDiag(string? reason) =>
                 bestFailedSnap = new HashSet<string>(failedIds, StringComparer.OrdinalIgnoreCase);
                 bestDiagSnap = new Dictionary<string, string>(diag, StringComparer.OrdinalIgnoreCase);
             }
-            else if (++stagnantIterations >= (bestConflicts <= 4 ? 6 : 3) || (stagnantIterations >= 2 && swRoute.ElapsedMilliseconds > 12000))
+            else if (++stagnantIterations >= (bestConflicts <= 4 ? 6 : 3) ||
+                (stagnantIterations >= 2 && swRoute.ElapsedMilliseconds > 12000) ||
+                (conflicts == 0 && failedIds.Count > 0 && stagnantIterations >= 2 &&
+                 failedIds.All(id => diag.TryGetValue(id, out var d) && (IsStaticUnroutableDiag(d) || IsSmallDeadEndDiag(d)))))
             {
                 break;
             }

@@ -441,6 +441,19 @@ bool skipModuleTiling = (ruleset.Is3D && ruleset.SupportsFreefall
                 hasUpwardSolid, hasSideEntryBelt, supportsGravityStacking,
                 stage >= 1 ? requiredHeadroomByRecipe.GetValueOrDefault(allocation.RecipeId, 0) : 0);
 
+            if (bestPlacement is null && useGravityUpperDecks && stage == 0 && minDeckY > buildSpace.OverallBounds.Min.Y)
+            {
+                // Se os andares superiores de extração estiverem lotados (ex.: preenchimento residual com
+                // sky-deck ativo em Y=9..13), permite que extratores excedentes utilizem espaço livre no piso base.
+                bestPlacement = FindBestConstructivePose(
+                    instanceId, machineDef, allocation.RecipeId,
+                    layout, placedList, instanceUpstream,
+                    validRecipeFlowPairs, forbidDirectIn, forbidDirectOut, recipeClearance,
+                    minTransportSpan, buildSpace.OverallBounds.Min.Y, maxDeckY, false,
+                    null, activeDropColumnsXZ, opt, minEntryLength,
+                    hasUpwardSolid, hasSideEntryBelt, supportsGravityStacking, 0);
+            }
+
             if (bestPlacement is null)
             {
                 unplaced.Add(new UnplacedMachineEntry(
@@ -454,7 +467,7 @@ bool skipModuleTiling = (ruleset.Is3D && ruleset.SupportsFreefall
             placedList.Add(bestPlacement);
             recipeInstances.Add(bestPlacement);
 
-            if (useGravityUpperDecks && stage == 0)
+            if (useGravityUpperDecks && stage == 0 && bestPlacement.Origin.Y >= buildSpace.OverallBounds.Min.Y + downstreamDeckHeight)
             {
                 bool usesDirectDropShaft = !NeedsUpperDeckAdjacentBelt(layout, bestPlacement.Definition);
                 if (usesDirectDropShaft)

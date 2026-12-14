@@ -38,7 +38,10 @@ public sealed partial class PlotProfitOptimizer
 
         var best = currentBest;
         const int maxResidualPasses = 5;
-        ResidualDeadlineUtc.Value = DateTime.UtcNow.AddSeconds(45);
+        ResidualDeadlineUtc.Value = DateTime.UtcNow.AddSeconds(request.FocusItemId is null ? 35 : 45);
+        // No modo livre, tenta preencher primeiro com o item vencedor da base (4x mais rápido);
+        // somente quando o item principal não couber mais tenta 1 passe livre para produtos menores.
+        bool freeFallbackTried = request.FocusItemId is not null;
         try
         {
         for (int pass = 1; pass <= maxResidualPasses; pass++)
@@ -53,11 +56,16 @@ public sealed partial class PlotProfitOptimizer
             if (totalVolume - blockedVoxels.Count < 125)
                 break;
 
-            var residualReq = BuildResidualRequest(catalog, request, best);
+            string? preferredFocus = request.FocusItemId;
+            if (preferredFocus is null && !freeFallbackTried && best.SoldRates.Count > 0)
+                preferredFocus = best.SoldRates.OrderByDescending(kv => kv.Value).First().Key;
+
+            var residualReq = BuildResidualRequest(catalog, request, best, focusOverride: preferredFocus);
             if (residualReq is null)
                 break;
 
-            var deckLevels = SelectResidualDeckLevels(originalSpace, ruleset, blockedVoxels);
+            var (minSkyDeckH, twoTierDeckH) = ComputeResidualDeckHeights(catalog, best);
+            var deckLevels = SelectResidualDeckLevels(originalSpace, ruleset, blockedVoxels, minSkyDeckH, twoTierDeckH);
             EvaluatedCandidate? passBest = null;
 
             foreach (var (yStart, freeAtY) in deckLevels)
@@ -189,7 +197,16 @@ public sealed partial class PlotProfitOptimizer
             }
 
             if (passBest is null)
+            {
+                if (!freeFallbackTried && !IsResidualTimedOut())
+                {
+                    // Item principal não coube neste passe: libera 1 passe livre para produtos alternativos menores.
+                    freeFallbackTried = true;
+                    pass--;
+                    continue;
+                }
                 break;
+            }
 
             OptimizationRunContext.Log($"RESIDUAL_ACCEPTED pass={pass} total=${passBest.NetProfitPerSecond * 60:N1}/min");
             best = passBest;
@@ -304,7 +321,8 @@ public sealed partial class PlotProfitOptimizer
         return boxes;
     }
 
-    private static PlotProfitRequest? BuildResidualRequest(FactoryCatalog catalog, PlotProfitRequest original, EvaluatedCandidate baseCand)
+    private static PlotProfitRequest? BuildResidualRequest(
+        FactoryCatalog catalog, PlotProfitRequest original, EvaluatedCandidate baseCand, string? focusOverride = null)
     {
         var usedByType = baseCand.Report.Production.RoundedMachinesByType;
         var remInventory = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
@@ -341,7 +359,7 @@ public sealed partial class PlotProfitOptimizer
             maxTotalMachines: remMachines,
             maxModuleCopiesToSearch: System.Math.Min(8, original.MaxModuleCopiesToSearch),
             plotFillFactor: original.PlotFillFactor,
-            focusItemId: original.FocusItemId,
+            focusItemId: focusOverride ?? original.FocusItemId,
             rawSupplyLimits: remRaw,
             rawSupplyCosts: original.RawSupplyCosts,
             recipeFilter: original.RecipeFilter,
@@ -529,8 +547,35 @@ public sealed partial class PlotProfitOptimizer
             AddDoubleDict(first.TargetRates, second.TargetRates));
     }
 
-    private static List<(int YStart, int FreeCells)> SelectResidualDeckLevels(
-        BuildSpace space, GameRuleset ruleset, HashSet<GridCoord3D> blockedVoxels)
+    /// <summary>
+    /// Calcula a altura mínima para um deck plano elevado (maior máquina ativa da cadeia) e para
+    /// um deck em 2 níveis gravitacionais (maior processadora + maior extratora), sem valores fixos de jogo.
+    /// </summary>
+    private static (int MinSkyDeckHeight, int TwoTierDeckHeight) ComputeResidualDeckHeights(
+        FactoryCatalog catalog, EvaluatedCandidate baseCand)
+    {
+        int maxExtY = 0;
+        int maxProcY = 0;
+        int maxAnyY = 0;
+
+        foreach (var alloc in baseCand.Report.Production.Allocations)
+        {
+            if (!catalog.Machines.TryGetValue(alloc.MachineId, out var mDef)) continue;
+            maxAnyY = System.Math.Max(maxAnyY, mDef.Size.Y);
+            if (catalog.Recipes.TryGetValue(alloc.RecipeId, out var rec) && rec.IsExtractionRecipe)
+                maxExtY = System.Math.Max(maxExtY, mDef.Size.Y);
+            else
+                maxProcY = System.Math.Max(maxProcY, mDef.Size.Y);
+        }
+
+        int minSky = maxAnyY > 0 ? maxAnyY : 5;
+        int twoTier = (maxExtY > 0 && maxProcY > 0) ? (maxProcY + maxExtY) : (minSky + 4);
+        return (minSky, twoTier);
+    }
+
+    internal static List<(int YStart, int FreeCells)> SelectResidualDeckLevels(
+        BuildSpace space, GameRuleset ruleset, HashSet<GridCoord3D> blockedVoxels,
+        int minSkyDeckHeight = 5, int twoTierDeckHeight = 9)
     {
         var bounds = space.OverallBounds;
         int minY = bounds.Min.Y;
@@ -538,6 +583,7 @@ public sealed partial class PlotProfitOptimizer
 
         int CountFreeAtY(int y)
         {
+            if (y < minY || y >= maxExclY) return 0;
             int free = 0;
             for (int z = bounds.Min.Z; z < bounds.MaxExclusive.Z; z++)
                 for (int x = bounds.Min.X; x < bounds.MaxExclusive.X; x++)
@@ -553,31 +599,62 @@ public sealed partial class PlotProfitOptimizer
         var levels = new List<(int YStart, int FreeCells)>();
 
         bool canFloat = ruleset.Is3D && ruleset is not Voxel3DRuleset { RequireGroundOrSupport: true };
-        if (canFloat && maxExclY - minY >= 9)
+        int maxCandidateY = maxExclY - System.Math.Max(2, minSkyDeckHeight);
+        if (canFloat && maxCandidateY >= minY + 2)
         {
-            // Avalia andares elevados combinando espaço livre no piso de processadoras (y) e
-            // espaço livre no andar superior de extratores (y + 4), para descobrir decks 3D
-            // que se encaixam perfeitamente acima das mineradoras já existentes no layout base.
-            var candidates = new List<(int Y, int FreeAtY, double Score)>();
-            for (int y = minY + 2; y <= maxExclY - 7; y++)
+            // Avalia dois perfis de decks elevados 3D:
+            // 1) Deck em 2 níveis (headroom >= twoTierDeckHeight, ex.: yStart=5 com processadoras em Y=5..8 e minas em Y=9..13);
+            // 2) Sky-deck plano acima das camadas inferiores (headroom >= minSkyDeckHeight, ex.: yStart=9 com todas as máquinas em Y=9..13).
+            var twoTierCandidates = new List<(int Y, int FreeAtY, double Score)>();
+            var flatSkyCandidates = new List<(int Y, int FreeAtY, double Score)>();
+            int procOffset = System.Math.Max(2, twoTierDeckHeight - minSkyDeckHeight);
+
+            for (int y = minY + 2; y <= maxCandidateY; y++)
             {
                 int free = CountFreeAtY(y);
-                if (free < 60) continue;
-                int upperY = y + 4;
-                int freeUpper = upperY < maxExclY ? CountFreeAtY(upperY) : 0;
                 int headroom = maxExclY - y;
-                double score = (free + freeUpper * 0.85) * (headroom >= 9 ? 1.15 : 1.0);
-                candidates.Add((y, free, score));
+                if (headroom >= twoTierDeckHeight)
+                {
+                    if (free < 60) continue;
+                    int freeUpper = CountFreeAtY(y + procOffset);
+                    double score = (free + freeUpper * 0.85) * 1.20;
+                    twoTierCandidates.Add((y, free, score));
+                }
+                else
+                {
+                    // Sky-deck plano precisa de boa área aberta tanto na base quanto no topo do andar
+                    if (free < 140) continue;
+                    int freeTop = CountFreeAtY(y + minSkyDeckHeight - 1);
+                    if (freeTop < 140) continue;
+                    double score = System.Math.Min(free, freeTop) * 1.15;
+                    flatSkyCandidates.Add((y, free, score));
+                }
             }
 
-            // Seleciona até 2 andares elevados distintos (ex.: melhor combinado piso+teto e melhor piso puro)
             var pickedY = new HashSet<int>();
-            foreach (var c in candidates.OrderByDescending(x => x.Score))
+            // Seleciona o melhor deck em 2 níveis (se existir) e o melhor sky-deck plano distinto (se existir),
+            // garantindo que o otimizador tente tanto empilhamento vertical quanto um andar livre no topo da plot.
+            var bestTwoTier = twoTierCandidates.OrderByDescending(x => x.Score).FirstOrDefault();
+            var bestFlatSky = flatSkyCandidates.OrderByDescending(x => x.Score).FirstOrDefault();
+
+            var orderedPicks = new List<(int Y, int FreeAtY, double Score)>();
+            if (bestTwoTier.FreeAtY > 0) orderedPicks.Add(bestTwoTier);
+            if (bestFlatSky.FreeAtY > 0 && (!orderedPicks.Any(p => System.Math.Abs(p.Y - bestFlatSky.Y) <= 1)))
+                orderedPicks.Add(bestFlatSky);
+            if (orderedPicks.Count < 2)
             {
-                if (pickedY.Count >= 2) break;
-                if (pickedY.Any(py => System.Math.Abs(py - c.Y) <= 1)) continue;
-                pickedY.Add(c.Y);
-                levels.Add((c.Y, c.FreeAtY));
+                foreach (var c in twoTierCandidates.Concat(flatSkyCandidates).OrderByDescending(x => x.Score))
+                {
+                    if (orderedPicks.Count >= 2) break;
+                    if (orderedPicks.Any(p => System.Math.Abs(p.Y - c.Y) <= 1)) continue;
+                    orderedPicks.Add(c);
+                }
+            }
+
+            foreach (var pick in orderedPicks.OrderByDescending(x => x.Score))
+            {
+                if (pickedY.Add(pick.Y))
+                    levels.Add((pick.Y, pick.FreeAtY));
             }
         }
 
