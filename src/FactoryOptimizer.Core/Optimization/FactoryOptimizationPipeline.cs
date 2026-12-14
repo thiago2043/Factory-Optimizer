@@ -145,7 +145,7 @@ public sealed class FactoryOptimizationPipeline
             && buildSpace.FixedAnchors.Any(a => a.IsAutoPlaced && a.Kind == FixedAnchorKind.SellZone))
         {
             int currentAutoSells = finalSpace.FixedAnchors.Count(a => a.IsAutoPlaced && a.Kind == FixedAnchorKind.SellZone);
-            if (currentAutoSells < 4)
+            if (currentAutoSells < 8)
             {
                 var retrySpace = AnchorAutoPlacer.PlaceAutoAnchors(
                     catalog, productionPlan, placementResult.Layout, buildSpace,
@@ -171,6 +171,21 @@ public sealed class FactoryOptimizationPipeline
                         placementResult.Layout.UpdateSpace(finalSpace);
                     }
                 }
+            }
+        }
+
+        if (placementResult.AllPlaced && (unpairedNotes.Count > 0 || !routingResult.CongestionResolved || routingResult.FailedNetIds.Count > 0))
+        {
+            var repaired = PlacementConflictRepairer.TryRepair(
+                catalog, productionPlan, buildSpace, finalSpace, placementResult, routingResult, unpairedNotes,
+                options, _routingSolver, _validationPipeline,
+                includeSurplus: true, abortOnUnpairedNotes: false);
+            if (repaired.Improved)
+            {
+                placementResult = repaired.Placement;
+                routingResult = repaired.Routing;
+                unpairedNotes = repaired.Notes;
+                finalSpace = repaired.FinalSpace;
             }
         }
 

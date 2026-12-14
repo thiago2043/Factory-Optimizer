@@ -37,8 +37,8 @@ public sealed partial class PlotProfitOptimizer
             return currentBest;
 
         var best = currentBest;
-        const int maxResidualPasses = 3;
-        ResidualDeadlineUtc.Value = DateTime.UtcNow.AddSeconds(30);
+        const int maxResidualPasses = 5;
+        ResidualDeadlineUtc.Value = DateTime.UtcNow.AddSeconds(45);
         try
         {
         for (int pass = 1; pass <= maxResidualPasses; pass++)
@@ -426,11 +426,19 @@ public sealed partial class PlotProfitOptimizer
             return false;
         }
 
-        int initialWaiting = warmup.Machines.Sum(m => m.WaitingOutside);
-        int finalWaiting = simulation.Machines.Sum(m => m.WaitingOutside);
-        if (finalWaiting > initialWaiting + 2)
+        // Separa máquinas do layout base e máquinas recém-adicionadas pelo passe residual:
+        // não rejeita um módulo residual válido por acúmulo de fila que já existia no layout base
+        // (desde que todas as rotas de venda do base continuem entregando >= 98% do esperado acima).
+        var baseMachineIds = baseLayout.Placeables.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        int addedInitWaiting = warmup.Machines.Where(m => !baseMachineIds.Contains(m.MachineId)).Sum(m => m.WaitingOutside);
+        int addedFinalWaiting = simulation.Machines.Where(m => !baseMachineIds.Contains(m.MachineId)).Sum(m => m.WaitingOutside);
+        if (addedFinalWaiting > addedInitWaiting + 2)
         {
-            OptimizationRunContext.Log($"RESIDUAL_QUEUE_REJECTED waiting={initialWaiting}->{finalWaiting}");
+            int baseInitWaiting = warmup.Machines.Where(m => baseMachineIds.Contains(m.MachineId)).Sum(m => m.WaitingOutside);
+            int baseFinalWaiting = simulation.Machines.Where(m => baseMachineIds.Contains(m.MachineId)).Sum(m => m.WaitingOutside);
+            var topWait = simulation.Machines.Where(m => !baseMachineIds.Contains(m.MachineId))
+                .OrderByDescending(m => m.WaitingOutside).FirstOrDefault();
+            OptimizationRunContext.Log($"RESIDUAL_QUEUE_REJECTED added={addedInitWaiting}->{addedFinalWaiting} base={baseInitWaiting}->{baseFinalWaiting} top={topWait?.MachineId}:{topWait?.WaitingOutside}");
             return false;
         }
 
@@ -445,7 +453,7 @@ public sealed partial class PlotProfitOptimizer
         foreach (var r in sales)
         {
             long delta = delivered.GetValueOrDefault(r.NetId) - initial.GetValueOrDefault(r.NetId);
-            double expected = r.RequiredRatePerSecond * sampleSeconds;
+            double expected = r.UnitsPerSecond * sampleSeconds;
             if (addedRouteIds.Contains(r.NetId))
             {
                 if (delta > 0) anyAddedDelivered = true;
@@ -547,32 +555,36 @@ public sealed partial class PlotProfitOptimizer
         bool canFloat = ruleset.Is3D && ruleset is not Voxel3DRuleset { RequireGroundOrSupport: true };
         if (canFloat && maxExclY - minY >= 9)
         {
-            int bestElevatedY = -1;
-            int bestElevatedFree = 0;
-            double bestScore = -1.0;
-
+            // Avalia andares elevados combinando espaço livre no piso de processadoras (y) e
+            // espaço livre no andar superior de extratores (y + 4), para descobrir decks 3D
+            // que se encaixam perfeitamente acima das mineradoras já existentes no layout base.
+            var candidates = new List<(int Y, int FreeAtY, double Score)>();
             for (int y = minY + 2; y <= maxExclY - 7; y++)
             {
                 int free = CountFreeAtY(y);
                 if (free < 60) continue;
+                int upperY = y + 4;
+                int freeUpper = upperY < maxExclY ? CountFreeAtY(upperY) : 0;
                 int headroom = maxExclY - y;
-                double score = free * (headroom >= 9 ? 1.25 : 1.0);
-                if (score > bestScore + 1e-6)
-                {
-                    bestScore = score;
-                    bestElevatedY = y;
-                    bestElevatedFree = free;
-                }
+                double score = (free + freeUpper * 0.85) * (headroom >= 9 ? 1.15 : 1.0);
+                candidates.Add((y, free, score));
             }
 
-            if (bestElevatedY > minY)
-                levels.Add((bestElevatedY, bestElevatedFree));
+            // Seleciona até 2 andares elevados distintos (ex.: melhor combinado piso+teto e melhor piso puro)
+            var pickedY = new HashSet<int>();
+            foreach (var c in candidates.OrderByDescending(x => x.Score))
+            {
+                if (pickedY.Count >= 2) break;
+                if (pickedY.Any(py => System.Math.Abs(py - c.Y) <= 1)) continue;
+                pickedY.Add(c.Y);
+                levels.Add((c.Y, c.FreeAtY));
+            }
         }
 
         if (groundFree >= 40)
             levels.Add((minY, groundFree));
 
-        return levels.OrderByDescending(l => l.FreeCells).ToList();
+        return levels;
     }
 
     private static List<BoundingBox3D> SliceRegionsFromY(IReadOnlyList<BoundingBox3D> regions, int yStart)

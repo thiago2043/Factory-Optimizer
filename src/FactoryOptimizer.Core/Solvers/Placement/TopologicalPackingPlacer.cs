@@ -482,6 +482,15 @@ bool skipModuleTiling = (ruleset.Is3D && ruleset.SupportsFreefall
             return bestPlacement;
         }
 
+        // Ativa empilhamento vertical de processadores baixos no piso térreo somente quando a densidade
+        // real de área dos processadores aperta a plot (> 24% da área), mantendo layouts leves no Y=0
+        // para facilitar o roteamento rápido e limpo. (O TryPlaceDenseGroundFallback sempre empilha se unplaced > 0.)
+        long groundProcFloorArea = orderedAllocations
+            .Where(a => recipeStages.GetValueOrDefault(a.RecipeId, 0) >= 1 && catalog.Machines.ContainsKey(a.MachineId))
+            .Sum(a => (long)a.RoundedMachines * catalog.Machines[a.MachineId].Size.X * catalog.Machines[a.MachineId].Size.Z);
+        bool allowGroundProcessorStacking = freefallNoSupport &&
+            groundProcFloorArea > buildSpace.OverallBounds.FootprintArea * 0.24;
+
         foreach (var chain in placementChains)
         {
             if (chain.Count == 1)
@@ -583,9 +592,18 @@ bool skipModuleTiling = (ruleset.Is3D && ruleset.SupportsFreefall
                 if (useGravityUpperDecks)
                 {
                     if (stage == 0)
+                    {
                         minDeckY = System.Math.Min(maxDeckY, buildSpace.OverallBounds.Min.Y + downstreamDeckHeight);
+                    }
                     else
-                        maxDeckY = buildSpace.OverallBounds.Min.Y;
+                    {
+                        int groundCeilingY = buildSpace.OverallBounds.Min.Y + downstreamDeckHeight;
+                        int minUpY = upstreamInstances.Count > 0 ? upstreamInstances.Min(u => u.Producer.Origin.Y) : groundCeilingY;
+                        int stackMaxY = allowGroundProcessorStacking && machineDef.Size.Y < downstreamDeckHeight
+                            ? System.Math.Min(groundCeilingY - machineDef.Size.Y, minUpY)
+                            : buildSpace.OverallBounds.Min.Y;
+                        maxDeckY = System.Math.Max(minDeckY, System.Math.Min(maxDeckY, stackMaxY));
+                    }
                 }
                 else if (freefallNoSupport && upstreamInstances.Count > 0)
                 {
@@ -649,7 +667,12 @@ bool skipModuleTiling = (ruleset.Is3D && ruleset.SupportsFreefall
                         int maxDeckY = ruleset.Is3D ? buildSpace.OverallBounds.MaxExclusive.Y - stepDef.Size.Y : minDeckY;
                         if (useGravityUpperDecks)
                         {
-                            maxDeckY = buildSpace.OverallBounds.Min.Y;
+                            int groundCeilingY = buildSpace.OverallBounds.Min.Y + downstreamDeckHeight;
+                            int minUpY = stepUpstream.Count > 0 ? stepUpstream.Min(u => u.Producer.Origin.Y) : groundCeilingY;
+                            int stackMaxY = allowGroundProcessorStacking && stepDef.Size.Y < downstreamDeckHeight
+                                ? System.Math.Min(groundCeilingY - stepDef.Size.Y, minUpY)
+                                : buildSpace.OverallBounds.Min.Y;
+                            maxDeckY = System.Math.Max(minDeckY, System.Math.Min(maxDeckY, stackMaxY));
                         }
                         else if (freefallNoSupport && stepUpstream.Count > 0)
                         {
@@ -663,6 +686,23 @@ bool skipModuleTiling = (ruleset.Is3D && ruleset.SupportsFreefall
                 }
             }
         }
+        // Fallback de empacotamento denso no piso térreo: quando a ordem topológica fragmentou o piso
+        // (ex.: processadores menores no centro impedindo grandes montadoras de caber), reempacota o
+        // estágio >= 1 ordenando por maior área total primeiro com faixas alinhadas e empilhamento vertical.
+        if (useGravityUpperDecks && unplaced.Count > 0 &&
+            unplaced.All(u => recipeStages.GetValueOrDefault(u.RecipeId, 0) >= 1))
+        {
+            var denseRes = TryPlaceDenseGroundFallback(
+                catalog, orderedAllocations, flowRequirements, buildSpace, ruleset, opt,
+                recipeStages, validRecipeFlowPairs, recipeClearance, upstreamByRecipe,
+                minTransportSpan, minEntryLength, hasUpwardSolid, hasSideEntryBelt,
+                supportsGravityStacking, freefallNoSupport, downstreamDeckHeight,
+                placedList.Where(m => m.AssignedRecipeIds.Any(r => recipeStages.GetValueOrDefault(r, 0) == 0)).ToList(),
+                activeDropColumnsXZ, requiredHeadroomByRecipe);
+            if (denseRes is not null && denseRes.UnplacedMachines.Count < unplaced.Count)
+                return denseRes;
+        }
+
         var links = BuildInstanceLinks(flowRequirements, instancesByRecipe);
         var linkPairs = BuildDirectedLinkPairSet(links);
         var instanceClearance = ComputeInstanceClearanceRules(placedList, links);
@@ -679,7 +719,22 @@ bool skipModuleTiling = (ruleset.Is3D && ruleset.SupportsFreefall
         }
 
         if (!useGravityUpperDecks)
+        {
             finalCost = RepairBlockedPortsDeterministically(layout, placedList, links, linkPairs, instanceClearance, finalCost, allowUpwardMoves, opt, minTransportSpan, hasUpwardSolid, minEntryLength, hasSideEntryBelt, supportsGravityStacking);
+        }
+        else
+        {
+            // Mesmo em arquitetura de andares por gravidade (extratores acima, processadores no térreo),
+            // repara deterministicamente apenas máquinas de processamento (estágio >= 1) cujas portas ficaram
+            // bloqueadas por vizinhas, mantendo Y fixo e preservando intacta a grade das mineradoras superiores.
+            var groundProcessors = placedList
+                .Where(m => m.AssignedRecipeIds.Any(r => recipeStages.GetValueOrDefault(r, 0) >= 1))
+                .ToList();
+            if (groundProcessors.Count > 0)
+            {
+                finalCost = RepairBlockedPortsDeterministically(layout, placedList, links, linkPairs, instanceClearance, finalCost, allowUpwardMoves: false, opt, minTransportSpan, hasUpwardSolid, minEntryLength, hasSideEntryBelt, supportsGravityStacking, repairSubset: groundProcessors);
+            }
+        }
 
         var readOnlyMap = instancesByRecipe.ToDictionary(
             kv => kv.Key,
@@ -687,6 +742,288 @@ bool skipModuleTiling = (ruleset.Is3D && ruleset.SupportsFreefall
             StringComparer.OrdinalIgnoreCase);
 
         return new PlacementResult(layout, readOnlyMap, unplaced, initialCost, finalCost, executedSteps);
+    }
+
+    /// <summary>
+    /// Fallback de empacotamento denso no piso térreo para layouts 3D por gravidade com alta ocupação:
+    /// mantém intactas as mineradoras nos andares superiores e reempacota os processadores (estágio >= 1)
+    /// em ordem decrescente de área total ocupada, evitando fragmentação por máquinas menores no centro
+    /// e aproveitando o empilhamento vertical dentro da altura disponível abaixo do andar dos extratores.
+    /// </summary>
+    private static PlacementResult? TryPlaceDenseGroundFallback(
+        FactoryCatalog catalog,
+        List<RecipeAllocation> orderedAllocations,
+        IReadOnlyList<ItemFlowRequirement> flowRequirements,
+        BuildSpace buildSpace,
+        GameRuleset ruleset,
+        PlacementOptions opt,
+        Dictionary<string, int> recipeStages,
+        HashSet<string> validRecipeFlowPairs,
+        FanClearanceRules recipeClearance,
+        Dictionary<string, List<(string SourceRecipe, double Rate)>> upstreamByRecipe,
+        int minTransportSpan,
+        int minEntryLength,
+        bool hasUpwardSolid,
+        bool hasSideEntryBelt,
+        bool supportsGravityStacking,
+        bool freefallNoSupport,
+        int downstreamDeckHeight,
+        List<MachineInstance> upperDeckMachines,
+        HashSet<(int X, int Z)> activeDropColumnsXZ,
+        Dictionary<string, int> requiredHeadroomByRecipe)
+    {
+        var denseLayout = new FactoryLayout(buildSpace, ruleset, opt.Physics);
+        var denseInstances = new Dictionary<string, List<MachineInstance>>(StringComparer.OrdinalIgnoreCase);
+        var densePlaced = new List<MachineInstance>(upperDeckMachines.Count + 32);
+        var denseUnplaced = new List<UnplacedMachineEntry>();
+
+        foreach (var up in upperDeckMachines)
+        {
+            var clone = new MachineInstance(up.InstanceId, up.Definition, up.Origin, up.RotationQuarterTurns,
+                additionalRecipeIds: up.AssignedRecipeIds);
+            denseLayout.AddPlaceable(clone);
+            densePlaced.Add(clone);
+            foreach (var rId in clone.AssignedRecipeIds)
+            {
+                if (!denseInstances.TryGetValue(rId, out var rList))
+                {
+                    rList = new List<MachineInstance>();
+                    denseInstances[rId] = rList;
+                }
+                rList.Add(clone);
+            }
+        }
+
+        // Mapa de consumidores downstream para atrair processadores colocados depois das montadoras finais.
+        var downstreamByRecipe = new Dictionary<string, List<(string TargetRecipe, double Rate)>>(StringComparer.OrdinalIgnoreCase);
+        foreach (var flow in flowRequirements)
+        {
+            if (flow.SourceId.StartsWith("RAW:", StringComparison.OrdinalIgnoreCase) ||
+                flow.TargetId.StartsWith("SURPLUS:", StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (!downstreamByRecipe.TryGetValue(flow.SourceId, out var dList))
+            {
+                dList = new List<(string, double)>();
+                downstreamByRecipe[flow.SourceId] = dList;
+            }
+            dList.Add((flow.TargetId, flow.RatePerSecond));
+        }
+
+        // Ordena processadores (estágio >= 1) pela maior área total primeiro (maiores blocos contínuos primeiro),
+        // desempatando por maior altura (máquinas mais altas fixam o piso, mais baixas empilham acima).
+        var groundAllocs = orderedAllocations
+            .Where(a => recipeStages.GetValueOrDefault(a.RecipeId, 0) >= 1)
+            .OrderByDescending(a => catalog.Machines.TryGetValue(a.MachineId, out var md)
+                ? (long)a.RoundedMachines * md.Size.X * md.Size.Z : 0L)
+            .ThenByDescending(a => catalog.Machines.TryGetValue(a.MachineId, out var md) ? md.Size.Y : 0)
+            .ThenByDescending(a => catalog.Machines.TryGetValue(a.MachineId, out var md) ? md.Size.X * md.Size.Z : 0)
+            .ThenBy(a => a.RecipeId, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        var area = buildSpace.OverallBounds;
+        int groundCeilingY = area.Min.Y + downstreamDeckHeight;
+
+        foreach (var alloc in groundAllocs)
+        {
+            if (!catalog.Machines.TryGetValue(alloc.MachineId, out var machineDef))
+            {
+                denseUnplaced.Add(new UnplacedMachineEntry(alloc.RecipeId, alloc.MachineId, "Definicao da maquina nao encontrada no catalogo."));
+                continue;
+            }
+
+            if (!denseInstances.TryGetValue(alloc.RecipeId, out var recipeList))
+            {
+                recipeList = new List<MachineInstance>(alloc.RoundedMachines);
+                denseInstances[alloc.RecipeId] = recipeList;
+            }
+
+            bool forbidIn = recipeClearance.NeedsInputClearance.Contains(alloc.RecipeId);
+            bool forbidOut = recipeClearance.NeedsOutputClearance.Contains(alloc.RecipeId);
+            var upstream = CollectUpstreamInstances(alloc.RecipeId, upstreamByRecipe, denseInstances);
+
+            // Também atrai processadores para perto de consumidores já posicionados (quando colocados antes).
+            var guideAnchors = new List<(MachineInstance Producer, double Weight)>(upstream);
+            if (downstreamByRecipe.TryGetValue(alloc.RecipeId, out var downRecipes))
+            {
+                foreach (var (dstId, rate) in downRecipes)
+                {
+                    if (!denseInstances.TryGetValue(dstId, out var dstInsts) || dstInsts.Count == 0) continue;
+                    double w = rate / dstInsts.Count;
+                    foreach (var di in dstInsts)
+                        guideAnchors.Add((di, w));
+                }
+            }
+
+            int minDeckY = area.Min.Y;
+            int minUpY = upstream.Count > 0 ? upstream.Min(u => u.Producer.Origin.Y) : groundCeilingY;
+            int stackMaxY = freefallNoSupport && machineDef.Size.Y < downstreamDeckHeight
+                ? System.Math.Min(groundCeilingY - machineDef.Size.Y, minUpY)
+                : minDeckY;
+            int maxDeckY = System.Math.Max(minDeckY, System.Math.Min(area.MaxExclusive.Y - machineDef.Size.Y, stackMaxY));
+
+            var clusters = PartitionUpstreamForInstances(guideAnchors, alloc.RoundedMachines, splitByZ: true);
+
+            for (int i = 1; i <= alloc.RoundedMachines; i++)
+            {
+                OptimizationRunContext.ThrowIfCancellationRequested();
+                string instId = $"{alloc.RecipeId}#{i}";
+                var currentGround = densePlaced.Where(m => m.Origin.Y < groundCeilingY).ToList();
+                var usedBox = currentGround.Count > 0
+                    ? currentGround.Select(m => m.Bounds).Aggregate((a, b) => a.Union(b))
+                    : (BoundingBox3D?)null;
+
+                var denseCandidates = BuildDenseGroundCandidates(
+                    machineDef, buildSpace, currentGround, minDeckY, maxDeckY, minTransportSpan);
+
+                MachineInstance? best = null;
+                double bestScore = double.PositiveInfinity;
+                var clusterUp = clusters[i - 1];
+
+                void EvalDense(GridCoord3D origin)
+                {
+                    for (int rot = 0; rot < 4; rot++)
+                    {
+                        var cand = new MachineInstance(instId, machineDef, origin, rot, alloc.RecipeId);
+                        if (!IsPlacementHardValid(cand, denseLayout, ignoreEntityId: null))
+                            continue;
+
+                        double score = ScoreConstructiveCandidate(
+                            cand, denseLayout, usedBox, clusterUp,
+                            validRecipeFlowPairs, forbidIn, forbidOut, recipeClearance,
+                            activeDropColumnsXZ, minTransportSpan, opt, minEntryLength,
+                            hasUpwardSolid, hasSideEntryBelt, supportsGravityStacking,
+                            requiredHeadroomByRecipe.GetValueOrDefault(alloc.RecipeId, 0));
+
+                        // Favorece fileiras ordenadas encostadas nas bordas (reduz frestas inutilizáveis < 3 células)
+                        // e desempata empilhamento vertical de máquinas baixas sobre outras baixas quando o piso aperta.
+                        score += origin.Z * 0.65 + origin.X * 0.35;
+                        int gapLeft = cand.Bounds.Min.X - area.Min.X;
+                        int gapRight = area.MaxExclusive.X - cand.Bounds.MaxExclusive.X;
+                        int gapNorth = cand.Bounds.Min.Z - area.Min.Z;
+                        int gapSouth = area.MaxExclusive.Z - cand.Bounds.MaxExclusive.Z;
+                        if (gapLeft is > 0 and < 2) score += 14.0;
+                        if (gapRight is > 0 and < 2) score += 14.0;
+                        if (gapNorth is > 0 and < 2) score += 14.0;
+                        if (gapSouth is > 0 and < 2) score += 14.0;
+
+                        if (score < bestScore)
+                        {
+                            bestScore = score;
+                            best = cand;
+                        }
+                    }
+                }
+
+                foreach (var origin in denseCandidates)
+                    EvalDense(origin);
+
+                if (best is null)
+                {
+                    for (int y = minDeckY; y <= maxDeckY && best is null; y++)
+                        for (int z = area.Min.Z; z < area.MaxExclusive.Z; z++)
+                            for (int x = area.Min.X; x < area.MaxExclusive.X; x++)
+                                EvalDense(new GridCoord3D(x, y, z));
+                }
+
+                if (best is null)
+                {
+                    denseUnplaced.Add(new UnplacedMachineEntry(
+                        alloc.RecipeId, alloc.MachineId,
+                        "Nao ha espaco valido livre na area de construcao respeitando as regras do jogo."));
+                    continue;
+                }
+
+                denseLayout.AddPlaceable(best);
+                densePlaced.Add(best);
+                recipeList.Add(best);
+            }
+        }
+
+        var links = BuildInstanceLinks(flowRequirements, denseInstances);
+        var linkPairs = BuildDirectedLinkPairSet(links);
+        var clearance = ComputeInstanceClearanceRules(densePlaced, links);
+        double initCost = EvaluateLayoutCost(denseLayout, densePlaced, links, linkPairs, clearance, opt, minTransportSpan, hasUpwardSolid, minEntryLength, hasSideEntryBelt, supportsGravityStacking);
+        var groundOnly = densePlaced.Where(m => m.Origin.Y < groundCeilingY).ToList();
+        double finalCost = groundOnly.Count > 0
+            ? RepairBlockedPortsDeterministically(denseLayout, densePlaced, links, linkPairs, clearance, initCost, allowUpwardMoves: false, opt, minTransportSpan, hasUpwardSolid, minEntryLength, hasSideEntryBelt, supportsGravityStacking, repairSubset: groundOnly)
+            : initCost;
+
+        var readOnly = denseInstances.ToDictionary(
+            kv => kv.Key,
+            kv => (IReadOnlyList<MachineInstance>)kv.Value,
+            StringComparer.OrdinalIgnoreCase);
+
+        return new PlacementResult(denseLayout, readOnly, denseUnplaced, initCost, finalCost, 0);
+    }
+
+    private static HashSet<GridCoord3D> BuildDenseGroundCandidates(
+        MachineDef machineDef,
+        BuildSpace space,
+        List<MachineInstance> groundPlaced,
+        int minDeckY,
+        int maxDeckY,
+        int minTransportSpan)
+    {
+        var area = space.OverallBounds;
+        var set = new HashSet<GridCoord3D>();
+        int s = System.Math.Max(1, minTransportSpan);
+        int maxW = System.Math.Max(machineDef.Size.X, machineDef.Size.Z);
+        int minW = System.Math.Min(machineDef.Size.X, machineDef.Size.Z);
+
+        void Add(int x, int y, int z)
+        {
+            if (x >= area.Min.X && x < area.MaxExclusive.X &&
+                y >= minDeckY && y <= maxDeckY &&
+                z >= area.Min.Z && z < area.MaxExclusive.Z)
+                set.Add(new GridCoord3D(x, y, z));
+        }
+
+        // Grade regular em faixas alinhadas às bordas (stride 2 no plano para cobrir toda a plot sem fragmentar)
+        int step = area.Size.X * area.Size.Z > 1600 ? 3 : 2;
+        for (int z = area.Min.Z; z <= area.MaxExclusive.Z - minW; z += step)
+            for (int x = area.Min.X; x <= area.MaxExclusive.X - minW; x += step)
+                Add(x, minDeckY, z);
+
+        // Bordas exatas (encostado nas 4 extremidades da plot)
+        for (int z = area.Min.Z; z <= area.MaxExclusive.Z - minW; z += step)
+        {
+            Add(area.Min.X, minDeckY, z);
+            Add(area.MaxExclusive.X - machineDef.Size.X, minDeckY, z);
+            Add(area.MaxExclusive.X - machineDef.Size.Z, minDeckY, z);
+        }
+        for (int x = area.Min.X; x <= area.MaxExclusive.X - minW; x += step)
+        {
+            Add(x, minDeckY, area.Min.Z);
+            Add(x, minDeckY, area.MaxExclusive.Z - machineDef.Size.Z);
+            Add(x, minDeckY, area.MaxExclusive.Z - machineDef.Size.X);
+        }
+
+        // Adjacências exatas (gap 0, 1, s, s+1) e empilhamento vertical sobre máquinas mais baixas
+        int[] gaps = { 0, 1, s, s + 1 };
+        foreach (var ex in groundPlaced)
+        {
+            var b = ex.Bounds;
+            var max = b.MaxExclusive;
+            foreach (int g in gaps)
+            {
+                Add(max.X + g, minDeckY, b.Min.Z);
+                Add(b.Min.X - maxW - g, minDeckY, b.Min.Z);
+                Add(b.Min.X - minW - g, minDeckY, b.Min.Z);
+                Add(b.Min.X, minDeckY, max.Z + g);
+                Add(b.Min.X, minDeckY, b.Min.Z - maxW - g);
+                Add(b.Min.X, minDeckY, b.Min.Z - minW - g);
+            }
+            if (max.Y <= maxDeckY)
+            {
+                Add(b.Min.X, max.Y, b.Min.Z);
+                Add(max.X - machineDef.Size.X, max.Y, b.Min.Z);
+                Add(b.Min.X, max.Y, max.Z - machineDef.Size.Z);
+                Add(max.X - machineDef.Size.Z, max.Y, b.Min.Z);
+                Add(b.Min.X, max.Y, max.Z - machineDef.Size.X);
+            }
+        }
+
+        return set;
     }
 
     private static HashSet<string> BuildDirectedLinkPairSet(List<MachineLink> links)
@@ -1266,14 +1603,98 @@ bool skipModuleTiling = (ruleset.Is3D && ruleset.SupportsFreefall
             });
         }
 
-        foreach (var (x, y, z, rot) in bestSlots)
+        // Separa corredores/poços por receita de extração para evitar que dois itens distintos se encarem
+        // no mesmo corredor estreito de largura 2 (onde esteiras 2xN se misturariam/colidiriam).
+        (int Y, int Axis, int ShaftCoord, int AlongCoord)? GetPrimaryShaftKey(MachineInstance inst)
         {
-            var cand = new MachineInstance(instanceId, machineDef, new GridCoord3D(x, y, z), rot, recipeId);
-            if (IsValidDeckPose(cand))
-                return cand;
+            foreach (var p in inst.GetExternalPorts())
+            {
+                if (p.Definition.Direction == PortDirection.Input || p.WorldFace.IsVertical()) continue;
+                var ext = p.ExternalNeighborCell;
+                if (p.WorldFace is Direction3D.East or Direction3D.West)
+                {
+                    int minShaftX = p.WorldFace == Direction3D.East ? ext.X : ext.X - (shaftWidth - 1);
+                    return (ext.Y, 0, minShaftX, ext.Z);
+                }
+                else
+                {
+                    int minShaftZ = p.WorldFace == Direction3D.South ? ext.Z : ext.Z - (shaftWidth - 1);
+                    return (ext.Y, 1, minShaftZ, ext.X);
+                }
+            }
+            return null;
         }
 
-        return null;
+        var shaftSameCount = new Dictionary<(int Y, int Axis, int ShaftCoord), int>();
+        var shaftForeignCoords = new Dictionary<(int Y, int Axis, int ShaftCoord), List<int>>();
+        foreach (var placed in layout.Placeables.Values.OfType<MachineInstance>())
+        {
+            if (placed.Origin.Y < minDeckY) continue;
+            var keyInfo = GetPrimaryShaftKey(placed);
+            if (keyInfo is not { } sk) continue;
+            var sKey = (sk.Y, sk.Axis, sk.ShaftCoord);
+            bool isSame = string.Equals(placed.AssignedRecipeId, recipeId, StringComparison.OrdinalIgnoreCase);
+            if (isSame)
+            {
+                shaftSameCount[sKey] = shaftSameCount.GetValueOrDefault(sKey) + 1;
+            }
+            else
+            {
+                if (!shaftForeignCoords.TryGetValue(sKey, out var list))
+                {
+                    list = new List<int>();
+                    shaftForeignCoords[sKey] = list;
+                }
+                list.Add(sk.AlongCoord);
+            }
+        }
+
+        MachineInstance? bestCand = null;
+        int bestTier = int.MaxValue;
+        int bestSecondary = int.MaxValue; // menor índice no Tier 0/1; maior afastamento (-minDist) no Tier 2
+
+        for (int idx = 0; idx < bestSlots.Count; idx++)
+        {
+            var (x, y, z, rot) = bestSlots[idx];
+            var cand = new MachineInstance(instanceId, machineDef, new GridCoord3D(x, y, z), rot, recipeId);
+            if (!IsValidDeckPose(cand))
+                continue;
+
+            int tier = 1;
+            int secondary = idx;
+            if (GetPrimaryShaftKey(cand) is { } csk)
+            {
+                var sKey = (csk.Y, csk.Axis, csk.ShaftCoord);
+                bool hasForeign = shaftForeignCoords.TryGetValue(sKey, out var foreignList) && foreignList.Count > 0;
+                bool hasSame = shaftSameCount.GetValueOrDefault(sKey) > 0;
+                if (!hasForeign && hasSame)
+                {
+                    tier = 0; // Continua preenchendo corredor puro do mesmo item
+                    secondary = idx;
+                }
+                else if (!hasForeign)
+                {
+                    tier = 1; // Abre corredor vazio exclusivo para este item
+                    secondary = idx;
+                }
+                else
+                {
+                    tier = 2; // Último recurso: fica o mais distante possível do item estrangeiro no corredor
+                    int minForeignDist = foreignList!.Min(fc => System.Math.Abs(fc - csk.AlongCoord));
+                    secondary = -minForeignDist * 1000 + idx;
+                }
+            }
+
+            if (tier < bestTier || (tier == bestTier && secondary < bestSecondary))
+            {
+                bestTier = tier;
+                bestSecondary = secondary;
+                bestCand = cand;
+                if (tier == 0) break; // Primeiro slot válido em corredor puro do mesmo item já é ótimo
+            }
+        }
+
+        return bestCand;
     }
 
     private static GridCoord3D ComputeIdealAnchor(
@@ -1431,6 +1852,13 @@ bool skipModuleTiling = (ruleset.Is3D && ruleset.SupportsFreefall
             {
                 TryAdd(b.Min.X, max.Y, b.Min.Z);
                 TryAdd(b.Min.X, max.Y + 1, b.Min.Z);
+                if (max.Y <= maxDeckY)
+                {
+                    TryAdd(max.X - machineDef.Size.X, max.Y, b.Min.Z);
+                    TryAdd(b.Min.X, max.Y, max.Z - machineDef.Size.Z);
+                    TryAdd(max.X - machineDef.Size.Z, max.Y, b.Min.Z);
+                    TryAdd(b.Min.X, max.Y, max.Z - machineDef.Size.X);
+                }
             }
         }
 
@@ -1484,7 +1912,15 @@ bool skipModuleTiling = (ruleset.Is3D && ruleset.SupportsFreefall
 
         var newUnion = currentUsedBox.HasValue ? currentUsedBox.Value.Union(candidate.Bounds) : candidate.Bounds;
         cost += opt.CompactnessWeight * (newUnion.FootprintArea + opt.HeightWeight * newUnion.Size.Y);
-cost += candidate.Origin.Y * opt.HeightWeight * (supportsGravityStacking && upstream.Count == 0 ? 0.45 : 1.5);
+        // Em layouts densos por gravidade, empilhar uma máquina baixa diretamente sobre outra máquina baixa
+        // (ex.: furnace h=2 em Y=2 sobre laser cutter h=2 em Y=0) economiza 100% da área de piso sem precisar de rampa.
+        bool stackedAboveProcessor = supportsGravityStacking && candidate.Origin.Y > layout.BuildArea.Min.Y &&
+            upstream.Count > 0 && candidate.Origin.Y <= minUpstreamY &&
+            layout.IsCellOccupiedByPlaceable(new GridCoord3D(candidate.Origin.X, candidate.Origin.Y - 1, candidate.Origin.Z));
+        if (stackedAboveProcessor)
+            cost -= 35.0;
+        else
+            cost += candidate.Origin.Y * opt.HeightWeight * (supportsGravityStacking && upstream.Count == 0 ? 0.45 : 1.5);
 
         // Evita colar processadoras nas bordas da plot quando há peças de transporte largas (ex.: 3x1x2)
         if (candidate.Definition.Ports.Any(p => p.Direction != PortDirection.Output))
@@ -1512,6 +1948,28 @@ cost += candidate.Origin.Y * opt.HeightWeight * (supportsGravityStacking && upst
                     };
                     if (roomToWall < requiredOutputHeadroom)
                         cost += 220.0 + (requiredOutputHeadroom - roomToWall) * 40.0;
+
+                    // Garante espaço físico mínimo à frente da saída prioritária: evita becos sem saída contra a parede
+                    // (roomToWall < minTransportSpan) e reserva bolsão completo 3x2 para máquinas de fanout (forbidDirectOut).
+                    if (minTransportSpan >= 2 || minEntryLength >= 2)
+                    {
+                        var outNeighbor = primOut.ExternalNeighborCell;
+                        bool directOutAllowed = opt.AllowDirectCoupling && !forbidDirectOut &&
+                            layout.Space.Contains(outNeighbor) &&
+                            (layout.Space.FixedAnchors.Any(a => a.Kind == FixedAnchorKind.SellZone && a.Bounds.Contains(outNeighbor)) ||
+                             layout.GetPlaceableIdsAt(outNeighbor).Any(id =>
+                                 layout.Placeables.TryGetValue(id, out var pl) && pl is MachineInstance om &&
+                                 validRecipeFlowPairs.Contains($"{candRecipe}->{om.AssignedRecipeId ?? string.Empty}") &&
+                                 om.GetExternalPorts().Any(op => op.Definition.Direction != PortDirection.Output && primOut.IsDirectlyConnectedTo(op))));
+                        if (!directOutAllowed)
+                        {
+                            if (roomToWall < minTransportSpan)
+                                cost += opt.BlockedPortPenalty * 18.0;
+                            else if (forbidDirectOut &&
+                                !IsHorizontalEntryFootprintClear(layout, primOut, candidate.InstanceId, System.Math.Max(minTransportSpan + 1, 3), minTransportSpan))
+                                cost += opt.BlockedPortPenalty * 18.0;
+                        }
+                    }
                 }
             }
         }
@@ -1591,10 +2049,12 @@ cost += candidate.Origin.Y * opt.HeightWeight * (supportsGravityStacking && upst
 
                 if (hasAnyBufPort)
                 {
+                    // Hierarquia estrita: corredor completo (0) < vão de 1 célula (14x) < buffer 100% bloqueado (40x).
+                    // Jamais deve preferir encostar um buffer na parede/mina superior em vez de deixar corredor livre.
                     if (!hasAccessibleBufPort)
-                        cost += opt.BlockedPortPenalty * 4.0;
+                        cost += opt.BlockedPortPenalty * 40.0;
                     else if (!hasCorridorBufPort)
-                        cost += opt.BlockedPortPenalty * 12.0;
+                        cost += opt.BlockedPortPenalty * 14.0;
                 }
             }
         }
@@ -1826,7 +2286,16 @@ int totalInPorts = 0, freeInPorts = 0;
                         if (!alreadyDirect)
                         {
                             bool hitTight = false;
-                            for (int step = 2; step <= minTransportSpan; step++)
+                            int reqOutLen = exForbidOut ? System.Math.Max(minTransportSpan + 1, 3) : minTransportSpan;
+                            if (!exPort.WorldFace.IsVertical() &&
+                                existing.Definition.Ports.Any(p => p.Direction != PortDirection.Output) &&
+                                IsHorizontalEntryFootprintClear(layout, exPort, existing.InstanceId, reqOutLen, minTransportSpan) &&
+                                !IsHorizontalEntryFootprintClear(layout, exPort, existing.InstanceId, reqOutLen, minTransportSpan, candidate.Bounds))
+                            {
+                                cost += opt.BlockedPortPenalty * 16.0;
+                                hitTight = true;
+                            }
+                            for (int step = 2; step <= minTransportSpan && !hitTight; step++)
                             {
                                 if (candidate.Bounds.Contains(exPort.WorldCell.Step(exPort.WorldFace, step)))
                                 {
@@ -2202,12 +2671,14 @@ int totalInPorts = 0, freeInPorts = 0;
         bool hasUpwardSolid = true,
         int minEntryLength = 1,
         bool hasSideEntryBelt = false,
-        bool supportsGravityStacking = false)
+        bool supportsGravityStacking = false,
+        List<MachineInstance>? repairSubset = null)
     {
+        var targets = repairSubset ?? machines;
         for (int pass = 0; pass < 3; pass++)
         {
             bool improvedAny = false;
-            foreach (var machine in machines)
+            foreach (var machine in targets)
             {
                 double portPenalty = ComputeBlockedPortPenaltyForInstance(machine, layout, validLinkPairs, clearance, opt, minTransportSpan, hasUpwardSolid: hasUpwardSolid, minEntryLength: minEntryLength);
                 if (portPenalty < opt.BlockedPortPenalty * 0.5)
@@ -2444,6 +2915,36 @@ int totalInPorts = 0, freeInPorts = 0;
         bool hasNonDownOut = candPorts.Any(p => p.WorldFace != Direction3D.Down && p.Definition.Direction != PortDirection.Input);
         int totalGroundHorizIn = 0, accessibleGroundHorizIn = 0;
         int freeIn = 0, freeOut = 0;
+
+        // Verifica acessibilidade individual por buffer (ex.: montadoras multi-buffer) para que o reparo
+        // determinístico rotacione máquinas cujo algum buffer ficou totalmente selado contra parede ou andar superior.
+        if (candidate.Definition.Buffers.Count > 1)
+        {
+            foreach (var buf in candidate.Definition.Buffers)
+            {
+                bool hasBufPort = false;
+                bool hasFreeBufPort = false;
+                foreach (var bp in candPorts)
+                {
+                    if (bp.Definition.Direction == PortDirection.Output || candidate.Definition.IsBypassInput(bp.Definition.Id))
+                        continue;
+                    var path = candidate.Definition.InputPaths.GetValueOrDefault(bp.Definition.Id);
+                    if (!string.Equals(path?.BufferId, buf.Key, StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    hasBufPort = true;
+                    var nCell = bp.ExternalNeighborCell;
+                    if (!layout.Space.Contains(nCell) || layout.Space.IsCellOccupiedByAnchor(nCell))
+                        continue;
+                    if (!layout.IsCellOccupiedByPlaceable(nCell))
+                    {
+                        hasFreeBufPort = true;
+                        break;
+                    }
+                }
+                if (hasBufPort && !hasFreeBufPort)
+                    penalty += opt.BlockedPortPenalty * 40.0;
+            }
+        }
 
         foreach (var port in candPorts)
         {
@@ -2842,9 +3343,28 @@ int totalInPorts = 0, freeInPorts = 0;
             .Select(_ => new List<(MachineInstance Producer, double Weight)>())
             .ToList();
 
-        if (instanceCount <= 1 || upstream.Count <= 1)
+        if (instanceCount <= 1 || upstream.Count == 0)
         {
             clusters[0].AddRange(upstream);
+            return clusters;
+        }
+
+        // Quando há menos produtores do que consumidores (ex.: 1 press alimentando N dual assemblers),
+        // distribui os produtores entre todos os clusters para que nenhuma máquina consumidora fique
+        // sem âncora espacial e acabe espalhada longe da linha de produção.
+        if (upstream.Count < instanceCount)
+        {
+            var orderedSmall = (splitByZ
+                ? upstream.OrderBy(u => u.Producer.Origin.Z).ThenBy(u => u.Producer.Origin.X)
+                : upstream.OrderBy(u => u.Producer.Origin.X).ThenBy(u => u.Producer.Origin.Z))
+                .ThenBy(u => u.Producer.Origin.Y)
+                .ToList();
+
+            for (int c = 0; c < instanceCount; c++)
+            {
+                int srcIdx = (int)((long)c * orderedSmall.Count / instanceCount);
+                clusters[c].Add(orderedSmall[System.Math.Clamp(srcIdx, 0, orderedSmall.Count - 1)]);
+            }
             return clusters;
         }
 

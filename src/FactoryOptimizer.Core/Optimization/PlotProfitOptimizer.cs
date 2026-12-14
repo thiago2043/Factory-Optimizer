@@ -156,8 +156,73 @@ OptimizationRunContext.ThrowIfCancellationRequested();
         _lastGlobalTrace = trace;
         if (!InResidualPass.Value) LastFailedRoutingSnapshot = null;
 
-        var winner = Search(upperBoundResult.ContinuousCounts, upperBoundResult.ProfitPerSecond, request);
-        int evaluatedCount = winner.Trials;
+        // Quando a solução LP pede >= 2 máquinas em alguma etapa de processamento E o catálogo exige
+        // divisores RoundRobin (sem splitter de 1 célula), executa primeiro a busca modular compacta
+        // (tiling + fontes elevadas) para obter rapidamente um incumbent forte e podar candidatos fracos.
+        bool hasFanoutBottleneck = upperBoundResult.ContinuousCounts.Any(kv =>
+            !pairs[kv.Key].Recipe.IsExtractionRecipe && kv.Value >= 2.0 - 1e-6);
+        bool requiresRoundRobinFanout = hasFanoutBottleneck && rOpt.TransportPieces is { Count: > 0 } rPieces &&
+            upperBoundResult.ContinuousCounts.Any(kv =>
+            {
+                var pair = pairs[kv.Key];
+                if (pair.Recipe.IsExtractionRecipe || kv.Value < 1.0 - 1e-6) return false;
+                return pair.Recipe.Outputs.Keys.Any(outItem =>
+                {
+                    string chId = catalog.Items.TryGetValue(outItem, out var itemDef)
+                        ? itemDef.ChannelId
+                        : FlowChannel.Solid.ToString().ToLowerInvariant();
+                    return RoundRobinFanoutGuide.DetectRequiredRoundRobinArity(rPieces, chId) >= 2;
+                });
+            });
+        bool canRunModularFirst = !InResidualPass.Value && pOpt.UseRepeatableModules && requiresRoundRobinFanout &&
+            !request.InventoryOnly && buildSpace.FixedAnchors.Count > 0 &&
+            buildSpace.FixedAnchors.All(a => a.IsAutoPlaced && a.Kind == FixedAnchorKind.SellZone);
+
+        PhysicalSearchResult winner = new(null, 0, Array.Empty<UpgradeRecommendation>());
+        int evaluatedCount = 0;
+
+        if (canRunModularFirst)
+        {
+            var primaryCompactRequest = request.FocusItemId is not null
+                ? request
+                : (upperBoundResult.SoldItems.Length == 1 ? request.WithFocus(upperBoundResult.SoldItems[0]) : request);
+            var primaryCompact = SearchPhysicalLayouts(
+                catalog, primaryCompactRequest, buildSpace, ruleset, pOpt, rOpt, effectivePhysics,
+                buildableArea, buildableVolume, pairs, upperBoundResult.ContinuousCounts,
+                upperBoundResult.ProfitPerSecond, trace, compactAlternative: true);
+            evaluatedCount += primaryCompact.Trials;
+            if (primaryCompact.BestCandidate is { } pc && pc.IsBetterThan(winner.BestCandidate))
+                winner = primaryCompact;
+        }
+
+        if (winner.BestCandidate is null || winner.BestCandidate.NetProfitPerSecond < upperBoundResult.ProfitPerSecond * 0.96)
+        {
+            var mono = Search(upperBoundResult.ContinuousCounts, upperBoundResult.ProfitPerSecond, request, winner.BestCandidate);
+            evaluatedCount += mono.Trials;
+            if (mono.BestCandidate is { } mc && mc.IsBetterThan(winner.BestCandidate))
+                winner = mono;
+        }
+
+        // Caso ainda não tenha rodado a busca modular compacta (cenário sem gargalo RoundRobin inicial),
+        // aciona tiling compacto somente se nenhum layout válido foi encontrado ou no modo livre/multi-módulo
+        // quando o resultado monolítico ficou abaixo de 55% do teto LP (evita desperdiçar tempo em cenários
+        // focados com teto de máquinas ou já bem atendidos pela busca monolítica).
+        if (!canRunModularFirst && !InResidualPass.Value && pOpt.UseRepeatableModules &&
+            (winner.BestCandidate is null ||
+             (request.FocusItemId is null && upperBoundResult.SoldItems.Length == 1 &&
+              winner.BestCandidate.NetProfitPerSecond < upperBoundResult.ProfitPerSecond * 0.55)))
+        {
+            var primaryCompactRequest = request.FocusItemId is not null
+                ? request
+                : (upperBoundResult.SoldItems.Length == 1 ? request.WithFocus(upperBoundResult.SoldItems[0]) : request);
+            var primaryCompact = SearchPhysicalLayouts(
+                catalog, primaryCompactRequest, buildSpace, ruleset, pOpt, rOpt, effectivePhysics,
+                buildableArea, buildableVolume, pairs, upperBoundResult.ContinuousCounts,
+                upperBoundResult.ProfitPerSecond, trace, compactAlternative: true, initialIncumbent: winner.BestCandidate);
+            evaluatedCount += primaryCompact.Trials;
+            if (primaryCompact.BestCandidate is { } pc && pc.IsBetterThan(winner.BestCandidate))
+                winner = primaryCompact;
+        }
 
         if (request.FocusItemId is null &&
             upperBoundResult.ProfitPerSecond > (winner.BestCandidate?.NetProfitPerSecond ?? 0.0) + 1e-6)
@@ -187,16 +252,6 @@ OptimizationRunContext.ThrowIfCancellationRequested();
                 .ThenBy(x => x.Request.FocusItemId, StringComparer.OrdinalIgnoreCase)
                 .Take(InResidualPass.Value ? 12 : 3);
 
-            if (!InResidualPass.Value && upperBoundResult.SoldItems.Length == 1 &&
-                (winner.BestCandidate is null || winner.BestCandidate.NetProfitPerSecond < upperBoundResult.ProfitPerSecond * 0.55))
-            {
-                var primaryFocus = request.WithFocus(upperBoundResult.SoldItems[0]);
-                var primaryCompact = Search(upperBoundResult.ContinuousCounts, upperBoundResult.ProfitPerSecond, primaryFocus);
-                evaluatedCount += primaryCompact.Trials;
-                if (primaryCompact.BestCandidate is { } pc && pc.IsBetterThan(winner.BestCandidate))
-                    winner = primaryCompact;
-            }
-
             foreach (var alternative in alternatives)
             {
                 if (InResidualPass.Value && IsResidualTimedOut())
@@ -211,10 +266,11 @@ OptimizationRunContext.ThrowIfCancellationRequested();
             }
         }
 
-        PhysicalSearchResult Search(Dictionary<int, double> counts, double bound, PlotProfitRequest objective) =>
+        PhysicalSearchResult Search(Dictionary<int, double> counts, double bound, PlotProfitRequest objective, EvaluatedCandidate? incumbent = null) =>
             SearchPhysicalLayouts(catalog, objective, buildSpace, ruleset, pOpt, rOpt, effectivePhysics,
                 buildableArea, buildableVolume, pairs, counts, bound, trace,
-                compactAlternative: InResidualPass.Value || (request.FocusItemId is null && objective.FocusItemId is not null));
+                compactAlternative: InResidualPass.Value || (request.FocusItemId is null && objective.FocusItemId is not null),
+                initialIncumbent: incumbent);
 
         if (winner.BestCandidate is not { } bestCandidate)
         {
@@ -270,7 +326,8 @@ OptimizationRunContext.ThrowIfCancellationRequested();
         FactoryCatalog catalog, PlotProfitRequest request, BuildSpace buildSpace, GameRuleset ruleset,
         PlacementOptions pOpt, RoutingOptions rOpt, PhysicsConfig effectivePhysics,
         double buildableArea, double buildableVolume, List<RecipeMachinePair> pairs,
-        Dictionary<int, double> continuousCounts, double profitBoundPerSecond, List<string> trace, bool compactAlternative)
+        Dictionary<int, double> continuousCounts, double profitBoundPerSecond, List<string> trace, bool compactAlternative,
+        EvaluatedCandidate? initialIncumbent = null)
     {
         var activePairs = continuousCounts
             .Select(kv => (Pair: pairs[kv.Key], ContinuousCount: kv.Value))
@@ -283,7 +340,7 @@ OptimizationRunContext.ThrowIfCancellationRequested();
         int evaluatedCount = 0;
         var evaluatedKeys = new HashSet<string>(StringComparer.Ordinal);
 
-        EvaluatedCandidate? bestCandidate = null;
+        EvaluatedCandidate? bestCandidate = initialIncumbent;
         void Consider(EvaluatedCandidate? cand, IReadOnlyDictionary<string, string>? diagOverride = null)
         {
             if (cand is null) { var rej = _lastRejectReason ?? "cand=null(throughput=0 ou budget)"; trace.Add(rej); OptimizationRunContext.Log(rej); _lastRejectReason = null; return; }
@@ -360,14 +417,65 @@ OptimizationRunContext.ThrowIfCancellationRequested();
                     break;
                 if (shallow && (!ruleset.SupportsFreefall || ruleset is Voxel3DRuleset { RequireGroundOrSupport: true }))
                     continue;
-                var compactBatch = BuildCompactCounts(activePairs, pairs, unitCounts, residualOnly: InResidualPass.Value, includeSharedDouble: !shallow)
+                if (shallow && bestCandidate is not null && bestCandidate.NetProfitPerSecond >= profitBoundPerSecond * 0.30)
+                    break;
+                var allCompactCounts = BuildCompactCounts(activePairs, pairs, unitCounts, residualOnly: InResidualPass.Value, includeSharedDouble: !shallow)
                     .Where(counts => IsWithinInventoryAndBudget(catalog, request, counts))
-                    .Select(counts => (counts, 1, 1)).ToList();
-                if (compactBatch.Count == 0) continue;
-                foreach (var compactSpace in GetCompactModuleSpaces(buildSpace, ruleset, shallow))
+                    .ToList();
+                if (allCompactCounts.Count == 0) continue;
+                var compactSpaces = GetCompactModuleSpaces(buildSpace, ruleset, shallow).ToList();
+                var testedCompactOnSmaller = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var compactSpace in compactSpaces)
                 {
                     if (InResidualPass.Value && IsResidualTimedOut())
                         break;
+                    if (!InResidualPass.Value && bestCandidate is not null && bestCandidate.NetProfitPerSecond >= profitBoundPerSecond * 0.78)
+                        break;
+                    long spaceFloor = compactSpace.OverallBounds.FootprintArea;
+                    long spaceVol = compactSpace.OverallBounds.Volume;
+                    long fullFloor = buildSpace.OverallBounds.FootprintArea;
+                    long fullVol = buildSpace.OverallBounds.Volume;
+                    // Limite superior geométrico de cópias deste sub-bloco dentro da plot inteira
+                    int maxBoxCopies = shallow
+                        ? (int)System.Math.Max(1, fullVol / System.Math.Max(1, spaceVol))
+                        : (int)System.Math.Max(1, fullFloor / System.Math.Max(1, spaceFloor));
+                    // Se o espaço é a fração assimétrica 0.75x0.58 (só cabe 1-2 cópias) e já temos qualquer incumbent razoável, pula.
+                    bool isAsymmetricSingle = spaceFloor * 2 > fullFloor * 0.75 &&
+                                              compactSpace.OverallBounds.Size.X < buildSpace.OverallBounds.Size.X &&
+                                              compactSpace.OverallBounds.Size.Z < buildSpace.OverallBounds.Size.Z;
+                    if (isAsymmetricSingle && bestCandidate is not null && bestCandidate.NetProfitPerSecond >= profitBoundPerSecond * 0.30)
+                        continue;
+                    var compactBatch = new List<(Dictionary<RecipeMachinePair, int> Counts, int ModuleCopies, int ProbeValue)>();
+                    foreach (var counts in allCompactCounts)
+                    {
+                        // Filtra por densidade física plausível para o sub-bloco: módulos muito grandes para a caixa
+                        // (piso de processadores > 78% ou volume total > 80%) falham no roteamento sem chance de caber;
+                        // módulos pequenos já validados em caixa menor ou cujo lucro máximo multiplicado por maxBoxCopies
+                        // não supera a incumbente atual (com margem para eventual preenchimento residual) são podados.
+                        long procFloor = counts.Where(kv => !kv.Key.Recipe.IsExtractionRecipe)
+                            .Sum(kv => (long)kv.Value * kv.Key.Machine.Size.X * kv.Key.Machine.Size.Z);
+                        long totalVol = counts.Sum(kv => (long)kv.Value * kv.Key.Machine.Size.X * kv.Key.Machine.Size.Y * kv.Key.Machine.Size.Z);
+                        if (procFloor > spaceFloor * 0.78 || totalVol > spaceVol * 0.80)
+                            continue;
+                        string cKey = BuildCountsKey(counts);
+                        if (testedCompactOnSmaller.Contains(cKey) && procFloor * 2.5 < spaceFloor)
+                            continue;
+                        if (!InResidualPass.Value && bestCandidate is not null)
+                        {
+                            var tpBound = SolveFixedMachineThroughputLp(catalog, request, counts, compactSpace);
+                            if (!tpBound.Success || tpBound.NetProfitPerSecond <= Eps)
+                                continue;
+                            // Permite empate (>= 99%) quando o sub-bloco deixa faixa livre para residual (maxBoxCopies * spaceFloor < fullFloor * 0.85)
+                            bool leavesResidualMargin = !shallow && (long)maxBoxCopies * spaceFloor < fullFloor * 0.85;
+                            double threshold = leavesResidualMargin
+                                ? bestCandidate.NetProfitPerSecond * 0.99
+                                : bestCandidate.NetProfitPerSecond * 1.001;
+                            if (tpBound.NetProfitPerSecond * maxBoxCopies < threshold)
+                                continue;
+                        }
+                        compactBatch.Add((counts, 1, 1));
+                    }
+                    if (compactBatch.Count == 0) continue;
                 evaluatedCount += compactBatch.Count;
                 foreach (var trial in EvaluateCountsBatchParallel(compactBatch, catalog, request, compactSpace, ruleset,
                     WithOpenCorridors(pOpt) with { UseShallowSourceDeck = shallow }, rOpt, effectivePhysics, activeRunCtrl))
@@ -377,6 +485,7 @@ OptimizationRunContext.ThrowIfCancellationRequested();
                         Consider(trial.Candidate, trial.RoutingDiag);
                         continue;
                     }
+                    testedCompactOnSmaller.Add(BuildCountsKey(trial.Counts));
 
                     var layout = candidate.Report.Layout!;
                     layout.UpdateSpace(buildSpace.WithReplacedAnchors(layout.Space.FixedAnchors));
@@ -419,6 +528,17 @@ OptimizationRunContext.ThrowIfCancellationRequested();
         {
             int lo = 1;
             int hi = maxAffordableK;
+
+            // Poda pela incumbente já obtida (ex.: busca modular prévia): evita testar cópias K cujo lucro máximo <= bestCandidate.
+            if (bestCandidate is not null)
+            {
+                var unitTp = SolveFixedMachineThroughputLp(catalog, request, unitCounts, buildSpace);
+                if (unitTp.Success && unitTp.NetProfitPerSecond > Eps)
+                {
+                    int minNeededK = (int)System.Math.Floor(bestCandidate.NetProfitPerSecond / unitTp.NetProfitPerSecond + 1e-6) + 1;
+                    lo = System.Math.Max(lo, minNeededK);
+                }
+            }
 
             while (lo <= hi)
             {
@@ -496,12 +616,17 @@ OptimizationRunContext.ThrowIfCancellationRequested();
                 .FirstOrDefault(a => string.Equals(a.RecipeId, anchorEntry.Key.RecipeId, StringComparison.OrdinalIgnoreCase))
                 ?.RoundedMachines ?? 0;
 
+            var transportPieces = rOpt.TransportPieces ?? Array.Empty<TransportPieceDef>();
+
             Dictionary<RecipeMachinePair, int> BuildScaledCounts(int anchorCount)
             {
-                // Escala a vazão antes de arredondar, para compartilhar processadores que ainda têm capacidade.
-                return activePairs.ToDictionary(x => x.Pair, x => x.Pair == anchorEntry.Key
+                // Escala a vazão antes de arredondar, para compartilhar processadores que ainda têm capacidade,
+                // e garante divisões em potências exatas da aridade RoundRobin quando não há splitter de 1 célula.
+                var counts = activePairs.ToDictionary(x => x.Pair, x => x.Pair == anchorEntry.Key
                     ? anchorCount
                     : System.Math.Max(1, (int)System.Math.Ceiling(x.ContinuousCount / lpAnchorCont * anchorCount - 1e-6)));
+                ApplyBalancedRoundRobinCounts(counts, catalog, transportPieces, maxGroupSize: 4);
+                return counts;
             }
 
             bool IsSameScaledComposition(Dictionary<RecipeMachinePair, int> counts, int anchorCount) =>
@@ -716,10 +841,20 @@ OptimizationRunContext.ThrowIfCancellationRequested();
         }
 
         // 4B. Busca Inteira Branch-and-Bound (MILP) sobre todo o catalogo sob orcamento/inventario/setup fracionario
+        // Em catálogos que exigem árvores RoundRobin, evita disparar MILP não-balanceado quando já temos
+        // incumbent válido sem restrição de orçamento/inventário (Fase 3B já cobriu as escalas balanceadas).
+        bool catalogNeedsRoundRobin = rOpt.TransportPieces is { Count: > 0 } rrPiecesCheck &&
+            activePairs.Any(x => !x.Pair.Recipe.IsExtractionRecipe && x.Pair.Recipe.Outputs.Keys.Any(outItem =>
+            {
+                string chId = catalog.Items.TryGetValue(outItem, out var iDef)
+                    ? iDef.ChannelId
+                    : FlowChannel.Solid.ToString().ToLowerInvariant();
+                return RoundRobinFanoutGuide.DetectRequiredRoundRobinArity(rrPiecesCheck, chId) >= 2;
+            }));
         bool shouldRunMilp = request.CashBudget.HasValue
             || request.InventoryOnly
-            || activePairs.Any(x => x.ContinuousCount < 1.0 - 1e-5)
-            || bestCandidate is null;
+            || bestCandidate is null
+            || (!catalogNeedsRoundRobin && activePairs.Any(x => x.ContinuousCount < 1.0 - 1e-5));
 
         if (shouldRunMilp)
         {
@@ -986,6 +1121,7 @@ OptimizationRunContext.ThrowIfCancellationRequested();
                 var counts = allocations.ToDictionary(
                     a => pairsByAllocation[(a.RecipeId, a.MachineId)],
                     a => System.Math.Max(1, (int)System.Math.Ceiling(a.ExactMachines * scale - 1e-6)));
+                ApplyBalancedRoundRobinCounts(counts, catalog, rOpt.TransportPieces ?? Array.Empty<TransportPieceDef>(), maxGroupSize: 4);
                 if (IsIntegerCandidateEconomicallyFeasible(catalog, request, counts, ruleset, buildableArea, buildableVolume, request.CashBudget) &&
                     compactKeys.Add(BuildCountsKey(counts)))
                     batch.Add((counts, 1, scale));
@@ -1735,12 +1871,12 @@ private sealed record ParallelProbeOutcome(
             }
         }
 
-        if (sellNetHasIssue && notes.Count == 0 && !PathFinder3DRouter.LastRunHadStaticPortFailure() && routing.FailedNetIds.Count <= 4 && (!routing.CongestionResolved || routing.FailedNetIds.Count > 0)
+        if (sellNetHasIssue && notes.Count == 0 && !PathFinder3DRouter.LastRunHadStaticPortFailure() && routing.FailedNetIds.Count <= 2 && (!routing.CongestionResolved || routing.FailedNetIds.Count > 0)
             && buildSpace.HasAutoPlacedAnchors
             && buildSpace.FixedAnchors.Any(a => a.IsAutoPlaced && a.Kind == FixedAnchorKind.SellZone))
         {
             int currentAutoSells = finalSpace.FixedAnchors.Count(a => a.IsAutoPlaced && a.Kind == FixedAnchorKind.SellZone);
-            if (currentAutoSells < 4)
+            if (currentAutoSells < 8)
             {
                 var retrySpace = AnchorAutoPlacer.PlaceAutoAnchors(
                     catalog, plan, placement.Layout, buildSpace, placement.InstancesByRecipe, routingOptions,
@@ -1767,6 +1903,23 @@ private sealed record ParallelProbeOutcome(
                         placement.Layout.UpdateSpace(finalSpace);
                     }
                 }
+            }
+        }
+
+        // Loop fechado de reparo posicionamento <-> roteamento para quase-acertos e portas encurraladas
+        if (notes.Count > 0 || !routing.CongestionResolved || routing.FailedNetIds.Count > 0)
+        {
+            var repaired = PlacementConflictRepairer.TryRepair(
+                catalog, plan, buildSpace, finalSpace, placement, routing, notes,
+                routingOptions, _routingSolver, _validationPipeline,
+                includeSurplus: false, abortOnUnpairedNotes: true,
+                maxAttempts: 2, maxElapsedMs: 1800);
+            if (repaired.Improved)
+            {
+                placement = repaired.Placement;
+                routing = repaired.Routing;
+                notes = repaired.Notes;
+                finalSpace = repaired.FinalSpace;
             }
         }
 
@@ -2363,6 +2516,129 @@ private sealed record ParallelProbeOutcome(
         double approxArea = space.AllowedRegions.Sum(r => (double)r.FootprintArea);
         double approxVol = space.AllowedRegions.Sum(r => (double)r.Volume);
         return (approxArea, ruleset.Is3D ? approxVol : approxArea);
+    }
+
+    /// <summary>
+    /// Ajusta contagens de processadores <c>FirstCompatible</c> quando o catálogo do canal exige divisores
+    /// <c>RoundRobin</c> (sem splitter de 1 célula), garantindo que:
+    /// 1) a vazão agregada por produtor não exceda o teto de esteira solta do canal quando houver fanout;
+    /// 2) todo fanout produtor→consumidor admita partição em potências exatas da aridade (ex.: 11 → [4,4,2,1]).
+    /// </summary>
+    private static void ApplyBalancedRoundRobinCounts(
+        Dictionary<RecipeMachinePair, int> counts,
+        FactoryCatalog catalog,
+        IReadOnlyList<TransportPieceDef> transportPieces,
+        int maxGroupSize)
+    {
+        if (transportPieces.Count == 0 || counts.Count < 2) return;
+        var entries = counts.Keys.ToList();
+        var arityByChannel = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var looseCapByChannel = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+
+        string ResolveChannel(string itemId) =>
+            catalog.Items.TryGetValue(itemId, out var itemDef)
+                ? itemDef.ChannelId
+                : FlowChannel.Solid.ToString().ToLowerInvariant();
+
+        int GetChannelArity(string itemId)
+        {
+            string chId = ResolveChannel(itemId);
+            if (!arityByChannel.TryGetValue(chId, out int arity))
+            {
+                arity = RoundRobinFanoutGuide.DetectRequiredRoundRobinArity(transportPieces, chId);
+                arityByChannel[chId] = arity;
+            }
+            return arity;
+        }
+
+        double GetChannelMaxLooseBeltRate(string itemId)
+        {
+            string chId = ResolveChannel(itemId);
+            if (!looseCapByChannel.TryGetValue(chId, out double cap))
+            {
+                cap = transportPieces
+                    .Where(p => string.Equals(p.ChannelId, chId, StringComparison.OrdinalIgnoreCase) &&
+                        !p.IsTeleporter && p.StackSize <= 1 && p.IsFlatHorizontal &&
+                        p.MaxRatePerSecond > 0.0)
+                    .Select(p => p.MaxRatePerSecond)
+                    .DefaultIfEmpty(0.0)
+                    .Max();
+                looseCapByChannel[chId] = cap;
+            }
+            return cap;
+        }
+
+        // Estima a taxa efetiva de cada consumidor respeitando o gargalo das etapas de extração
+        double extractionLimitRate = double.PositiveInfinity;
+        foreach (var ext in entries.Where(e => e.Recipe.IsExtractionRecipe))
+        {
+            foreach (var (item, qty) in ext.Recipe.Outputs)
+            {
+                double r = counts[ext] * ext.CyclesPerSec * qty;
+                if (r > 0 && r < extractionLimitRate)
+                    extractionLimitRate = r;
+            }
+        }
+
+        for (int pass = 0; pass < entries.Count; pass++)
+        {
+            bool changed = false;
+            foreach (var producer in entries)
+            {
+                if (producer.Recipe.IsExtractionRecipe) continue;
+                if (producer.Machine.OutputDistribution != OutputDistribution.FirstCompatible) continue;
+                int prodCount = counts[producer];
+                int neededMinProducers = prodCount;
+
+                foreach (var outItem in producer.Recipe.Outputs.Keys)
+                {
+                    int rrArity = GetChannelArity(outItem);
+                    if (rrArity < 2) continue;
+
+                    int totalConsumers = 0;
+                    double rawConsumerDemand = 0.0;
+                    foreach (var consumer in entries)
+                    {
+                        if (ReferenceEquals(consumer, producer)) continue;
+                        if (consumer.Recipe.Inputs.TryGetValue(outItem, out double inQty))
+                        {
+                            totalConsumers += counts[consumer];
+                            rawConsumerDemand += counts[consumer] * consumer.CyclesPerSec * inQty;
+                        }
+                    }
+
+                    // 1) Evita que 1 produtor precise escoar vazão solta acima do limite das esteiras do canal
+                    double maxLooseRate = GetChannelMaxLooseBeltRate(outItem);
+                    double effectiveDemand = double.IsFinite(extractionLimitRate)
+                        ? System.Math.Min(rawConsumerDemand, extractionLimitRate)
+                        : rawConsumerDemand;
+                    if (maxLooseRate > 1e-6 && effectiveDemand > maxLooseRate * neededMinProducers + 1e-6)
+                    {
+                        int byRate = (int)System.Math.Ceiling(effectiveDemand / maxLooseRate - 1e-6);
+                        if (byRate > neededMinProducers)
+                            neededMinProducers = byRate;
+                    }
+
+                    // 2) Garante partição em potências exatas da aridade RoundRobin (ex.: 11 → [4,4,2,1])
+                    if (totalConsumers <= neededMinProducers) continue;
+                    if (RoundRobinFanoutGuide.PartitionConsumersIntoPowerOfArityGroups(
+                            neededMinProducers, totalConsumers, rrArity, maxGroupSize) is null)
+                    {
+                        int minGroups = RoundRobinFanoutGuide.ComputeMinimumPowerGroups(totalConsumers, rrArity, maxGroupSize);
+                        if (minGroups > neededMinProducers)
+                            neededMinProducers = minGroups;
+                    }
+                }
+
+                if (neededMinProducers > prodCount)
+                {
+                    counts[producer] = neededMinProducers;
+                    changed = true;
+                }
+            }
+
+            if (!changed) break;
+        }
     }
 
     private static int ComputeGcd(int a, int b)

@@ -9,10 +9,30 @@ namespace FactoryOptimizer.Core.Optimization;
 public sealed partial class PlotProfitOptimizer
 {
     private sealed record SourceOutlet(MachineInstance Machine, TransportRoute Route, TransportCell[] Prefix,
-        TransportCell[] Drop);
+        TransportCell[] Drop, GridCoord3D Shift);
 
+    /// <summary>
+    /// Eleva iterativamente extratores adicionais diretamente acima dos extratores já roteados do módulo
+    /// (reaproveitando os mesmos poços verticais de queda livre) até saturar a capacidade das processadoras
+    /// ou o teto da plot, mantendo equilíbrio exato de vazão e validação de simulação.
+    /// </summary>
     private EvaluatedCandidate? TryAddElevatedSources(FactoryCatalog catalog, PlotProfitRequest request,
         RoutingOptions options, List<RecipeMachinePair> pairs, EvaluatedCandidate candidate, ref int evaluatedCount)
+    {
+        var current = candidate;
+        const int maxElevationSteps = 12;
+        for (int step = 1; step <= maxElevationSteps; step++)
+        {
+            OptimizationRunContext.ThrowIfCancellationRequested();
+            var next = TryAddElevatedSourcesStep(catalog, request, options, pairs, current, step, ref evaluatedCount);
+            if (next is null) break;
+            current = next;
+        }
+        return ReferenceEquals(current, candidate) ? null : current;
+    }
+
+    private EvaluatedCandidate? TryAddElevatedSourcesStep(FactoryCatalog catalog, PlotProfitRequest request,
+        RoutingOptions options, List<RecipeMachinePair> pairs, EvaluatedCandidate candidate, int step, ref int evaluatedCount)
     {
         var unit = candidate.Report.Layout!;
         var production = candidate.Report.Production;
@@ -35,6 +55,10 @@ public sealed partial class PlotProfitOptimizer
             return null;
 
         var allMachines = unit.Placeables.Values.OfType<MachineInstance>().ToArray();
+        var occupiedPlaceables = unit.EnumeratePlaceableOccupancy().Select(kv => kv.Key).ToHashSet();
+        foreach (var anc in unit.Space.FixedAnchors.Cast<IPlaceable>())
+            occupiedPlaceables.UnionWith(anc.GetOccupiedWorldVoxels());
+
         var sourceOutlets = new SourceOutlet[sources.Length][];
         var sourceVariants = new RecipeMachinePair[sources.Length][];
         for (int i = 0; i < sources.Length; i++)
@@ -50,13 +74,43 @@ public sealed partial class PlotProfitOptimizer
                 if (routes.Length != 1 || !pair.Recipe.Outputs.ContainsKey(routes[0].ItemId)) continue;
                 var route = routes[0];
                 var prefix = route.Cells.TakeWhile(c => c.Kind != TransportSegmentKind.FreefallDrop).ToArray();
-                var drop = route.Cells.Skip(prefix.Length).ToArray();
-                if (prefix.Length == 0 || drop.Length == 0 || prefix.Any(c =>
-                    c.Kind != TransportSegmentKind.BeltOrPipe || c.Cell.Y != route.SourcePort.WorldCell.Y) ||
-                    drop.Any(c => c.Kind != TransportSegmentKind.FreefallDrop ||
-                        c.Cell.X != drop[0].Cell.X || c.Cell.Z != drop[0].Cell.Z))
+                var afterPrefix = route.Cells.Skip(prefix.Length).ToArray();
+                var dropOnly = afterPrefix.TakeWhile(c => c.Kind == TransportSegmentKind.FreefallDrop).ToArray();
+                var tail = afterPrefix.Skip(dropOnly.Length).ToArray();
+                if (prefix.Length == 0 || dropOnly.Length == 0 ||
+                    prefix.Any(c => c.Kind != TransportSegmentKind.BeltOrPipe || c.Cell.Y != route.SourcePort.WorldCell.Y) ||
+                    dropOnly.Any(c => c.Cell.X != dropOnly[0].Cell.X || c.Cell.Z != dropOnly[0].Cell.Z) ||
+                    tail.Any(c => c.Kind is TransportSegmentKind.MachineBypass or TransportSegmentKind.TeleportJump || c.Cell.Y >= route.SourcePort.WorldCell.Y))
                     continue;
-                outlets.Add(new SourceOutlet(machine, route, prefix, drop));
+                var drop = afterPrefix;
+
+                // Encontra o menor andar livre múltiplo da altura da mineradora acima desta instância.
+                int sy = machine.Bounds.Size.Y;
+                for (int dy = sy; machine.Origin.Y + dy + sy <= unit.Space.OverallBounds.MaxExclusive.Y; dy += sy)
+                {
+                    var shift = new GridCoord3D(0, dy, 0);
+                    var shiftedBounds = new BoundingBox3D(machine.Origin + shift, machine.Bounds.Size);
+                    if (!unit.Space.Contains(shiftedBounds)) break;
+                    bool blocked = false;
+                    for (int vx = shiftedBounds.Min.X; vx < shiftedBounds.MaxExclusive.X && !blocked; vx++)
+                        for (int vy = shiftedBounds.Min.Y; vy < shiftedBounds.MaxExclusive.Y && !blocked; vy++)
+                            for (int vz = shiftedBounds.Min.Z; vz < shiftedBounds.MaxExclusive.Z && !blocked; vz++)
+                                if (occupiedPlaceables.Contains(new GridCoord3D(vx, vy, vz)))
+                                    blocked = true;
+                    if (!blocked)
+                    {
+                        foreach (var pc in prefix)
+                        {
+                            var sc = pc.Cell + shift;
+                            if (!unit.Space.Contains(sc) || occupiedPlaceables.Contains(sc)) { blocked = true; break; }
+                        }
+                    }
+                    if (!blocked)
+                    {
+                        outlets.Add(new SourceOutlet(machine, route, prefix, drop, shift));
+                        break;
+                    }
+                }
             }
             if (outlets.Count == 0) return null;
             sourceOutlets[i] = outlets.ToArray();
@@ -77,18 +131,30 @@ public sealed partial class PlotProfitOptimizer
             var throughput = SolveFixedMachineThroughputLp(catalog, request, proposed, unit.Space);
             if (!throughput.Success || throughput.RawRates.Count > 0 || throughput.SurplusRates.Count > 0 ||
                 throughput.NetProfitPerSecond <= candidate.NetProfitPerSecond + Eps ||
-                throughput.SoldRates.Count != candidate.SoldRates.Count ||
-                candidate.SoldRates.Any(p => System.Math.Abs(throughput.SoldRates.GetValueOrDefault(p.Key) - p.Value * scale) > Eps))
+                throughput.SoldRates.Count != candidate.SoldRates.Count)
+                continue;
+
+            // Permite também o último passo de elevação que satura 100% os consumidores downstream
+            // (ex.: 5->6 minas para 2 montadoras com teto 5,333; ou 10->11 minas para 4 montadoras com teto 10,667),
+            // escalando as rotas downstream pela razão real de ganho (actualScale <= scale).
+            double actualScale = candidate.NetProfitPerSecond > Eps
+                ? throughput.NetProfitPerSecond / candidate.NetProfitPerSecond
+                : 0.0;
+            bool saturatesDownstream = actualScale < scale - 1e-4;
+            if (actualScale <= 1.0 + 1e-5 || actualScale > scale + 1e-4 ||
+                candidate.SoldRates.Any(p => System.Math.Abs(throughput.SoldRates.GetValueOrDefault(p.Key) - p.Value * actualScale) > Eps))
                 continue;
 
             var plan = BuildProductionPlanFromThroughput(proposed, throughput);
             if (plan.Allocations.GroupBy(a => a.RecipeId).Any(g => System.Math.Abs(g.Sum(a => a.CyclesPerSecond) -
-                scale * production.Allocations.Where(a => a.RecipeId == g.Key).Sum(a => a.CyclesPerSecond)) > Eps) ||
-                proposed.Any(p => p.Key.Recipe.IsExtractionRecipe &&
+                actualScale * production.Allocations.Where(a => a.RecipeId == g.Key).Sum(a => a.CyclesPerSecond)) > Eps))
+                continue;
+            if (!saturatesDownstream && proposed.Any(p => p.Key.Recipe.IsExtractionRecipe &&
                     System.Math.Abs(throughput.ActiveMachines.GetValueOrDefault(p.Key) - p.Value) > Eps))
                 continue;
 
-            // shortcut: reutiliza apenas quedas retas e testa até 16 posições; outras geometrias precisam de novo roteamento.
+            // shortcut: reutiliza apenas quedas retas e testa até 16 combinações livres; outras geometrias precisam de novo roteamento.
+            string suffix = $"-acima-{step}";
             for (int attempt = 0; attempt < 16; attempt++)
             {
                 OptimizationRunContext.ThrowIfCancellationRequested();
@@ -108,8 +174,10 @@ public sealed partial class PlotProfitOptimizer
                 {
                     var outlet = picked[i];
                     var pair = added[i]!;
-                    var shift = new GridCoord3D(0, outlet.Machine.Bounds.Size.Y, 0);
-                    var source = new MachineInstance(outlet.Machine.InstanceId + "-acima", pair.Machine,
+                    var shift = outlet.Shift;
+                    string newMachineId = outlet.Machine.InstanceId + suffix;
+                    while (layout.Placeables.ContainsKey(newMachineId)) newMachineId += "x";
+                    var source = new MachineInstance(newMachineId, pair.Machine,
                         outlet.Machine.Origin + shift, outlet.Machine.RotationQuarterTurns, pair.RecipeId);
                     var from = source.GetExternalPorts().FirstOrDefault(p => p.Definition.Id == outlet.Route.SourcePort.Definition.Id);
                     if (from.Definition is null || from.WorldCell != outlet.Route.SourcePort.WorldCell + shift ||
@@ -125,16 +193,35 @@ public sealed partial class PlotProfitOptimizer
                         .Concat(Enumerable.Range(1, shift.Y).Reverse().Select(y => outlet.Drop[0] with
                             { Cell = outlet.Drop[0].Cell.Step(Direction3D.Up, y) }))
                         .Concat(outlet.Drop).ToArray();
-                    double rate = pair.CyclesPerSec * pair.Recipe.Outputs[outlet.Route.ItemId];
-                    layout.SetRoute(new TransportRoute(outlet.Route.NetId + "-acima", outlet.Route.ItemId, outlet.Route.Channel,
+                    double activeFactor = proposed[pair] > 0
+                        ? System.Math.Min(1.0, throughput.ActiveMachines.GetValueOrDefault(pair) / proposed[pair])
+                        : 1.0;
+                    double rate = pair.CyclesPerSec * pair.Recipe.Outputs[outlet.Route.ItemId] * activeFactor;
+                    string newNetId = outlet.Route.NetId + suffix;
+                    while (unit.Routes.ContainsKey(newNetId) || layout.Routes.ContainsKey(newNetId)) newNetId += "x";
+                    layout.SetRoute(new TransportRoute(newNetId, outlet.Route.ItemId, outlet.Route.Channel,
                         rate, from, outlet.Route.TargetPort, cells, outlet.Route.TotalCost, customChannelId: outlet.Route.CustomChannelId));
                 }
                 if (!routed) continue;
 
                 foreach (var route in unit.Routes.Values)
-                    layout.SetRoute(extracted.Contains(route.ItemId) ? route : new TransportRoute(route.NetId, route.ItemId,
-                        route.Channel, route.RequiredRatePerSecond * scale, route.SourcePort, route.TargetPort, route.Cells,
-                        route.TotalCost, route.IsDirectCoupling, route.CustomChannelId, route.PlacedObjectCount, route.Package));
+                {
+                    if (extracted.Contains(route.ItemId))
+                    {
+                        // Quando o último degrau satura downstream, reduz proporcionalmente a taxa efetiva de cada extrator
+                        double extRate = saturatesDownstream ? route.RequiredRatePerSecond * (actualScale / scale) : route.RequiredRatePerSecond;
+                        layout.SetRoute(saturatesDownstream
+                            ? new TransportRoute(route.NetId, route.ItemId, route.Channel, extRate, route.SourcePort, route.TargetPort,
+                                route.Cells, route.TotalCost, route.IsDirectCoupling, route.CustomChannelId, route.PlacedObjectCount, route.Package)
+                            : route);
+                    }
+                    else
+                    {
+                        layout.SetRoute(new TransportRoute(route.NetId, route.ItemId,
+                            route.Channel, route.RequiredRatePerSecond * actualScale, route.SourcePort, route.TargetPort, route.Cells,
+                            route.TotalCost, route.IsDirectCoupling, route.CustomChannelId, route.PlacedObjectCount, route.Package));
+                    }
+                }
 
                 evaluatedCount++;
                 var validation = _validationPipeline.Validate(layout, options.TransportPieces, catalog);
@@ -154,7 +241,7 @@ public sealed partial class PlotProfitOptimizer
                 int initialWaiting = warmup.Machines.Sum(m => m.WaitingOutside);
                 int finalWaiting = simulation.Machines.Sum(m => m.WaitingOutside);
                 if (sales.Length == 0 || warmup.Truncated || simulation.Truncated || simulation.Machines.Any(m => m.WrongItemAtFront) ||
-                    finalWaiting > initialWaiting + 1 ||
+                    (!saturatesDownstream && finalWaiting > initialWaiting + 1) ||
                     sales.Any(r => delivered.GetValueOrDefault(r.NetId) - initial.GetValueOrDefault(r.NetId) <
                         r.RequiredRatePerSecond * sampleSeconds - 1))
                 {

@@ -217,13 +217,64 @@ public static class FlowPortMatcher
             var pairs = new List<(OwnedPort Src, OwnedPort Dst)>();
 
             // Fase 1: pareamento 1-para-1 priorizando ativar TODAS as máquinas distintas (evita sobrecarregar a máquina #1)
+            var distinctProducers = candidateOutputs.Select(o => o.OwnerId).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
             var distinctConsumers = candidateInputs.Select(i => i.OwnerId).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-            bool useGroupedDropColumns = layout?.Ruleset.SupportsFreefall == true
+            int requiredRrArity = !isRawFlow && !isTargetFlow && distinctProducers.Count >= 2 && distinctConsumers.Count > distinctProducers.Count
+                ? RoundRobinFanoutGuide.DetectRequiredRoundRobinArity(catalog.TransportPieces.Values, channelId)
+                : 0;
+            var powerGroups = requiredRrArity >= 2
+                ? RoundRobinFanoutGuide.PartitionConsumersIntoPowerOfArityGroups(distinctProducers.Count, distinctConsumers.Count, requiredRrArity)
+                : null;
+
+            bool useGroupedDropColumns = powerGroups is null
+                && layout?.Ruleset.SupportsFreefall == true
                 && !isRawFlow && !isTargetFlow
                 && desiredOutputs > desiredInputs
                 && distinctConsumers.Count >= 2;
 
-            if (useGroupedDropColumns)
+            if (powerGroups is not null)
+            {
+                // Particiona consumidores entre múltiplos produtores em tamanhos que sejam potências exatas da
+                // aridade RoundRobin (ex.: 11 em 4 produtores → 4+4+2+1; 11 em 3 → 8+2+1), garantindo árvores
+                // balanceadas válidas para cada produtor.
+                var outsByProd = candidateOutputs.ToLookup(o => o.OwnerId, StringComparer.OrdinalIgnoreCase);
+                var insByCons = candidateInputs.ToLookup(i => i.OwnerId, StringComparer.OrdinalIgnoreCase);
+
+                double spanX = distinctConsumers.Max(cid => insByCons[cid].Average(p => p.Port.WorldCell.X))
+                    - distinctConsumers.Min(cid => insByCons[cid].Average(p => p.Port.WorldCell.X));
+                double spanZ = distinctConsumers.Max(cid => insByCons[cid].Average(p => p.Port.WorldCell.Z))
+                    - distinctConsumers.Min(cid => insByCons[cid].Average(p => p.Port.WorldCell.Z));
+                bool splitByZ = spanZ >= spanX;
+
+                var orderedProds = distinctProducers
+                    .OrderBy(pid => splitByZ ? outsByProd[pid].Average(p => p.Port.WorldCell.Z) : outsByProd[pid].Average(p => p.Port.WorldCell.X))
+                    .ThenBy(pid => splitByZ ? outsByProd[pid].Average(p => p.Port.WorldCell.X) : outsByProd[pid].Average(p => p.Port.WorldCell.Z))
+                    .ToList();
+                var orderedCons = distinctConsumers
+                    .OrderBy(cid => splitByZ ? insByCons[cid].Average(p => p.Port.WorldCell.Z) : insByCons[cid].Average(p => p.Port.WorldCell.X))
+                    .ThenBy(cid => splitByZ ? insByCons[cid].Average(p => p.Port.WorldCell.X) : insByCons[cid].Average(p => p.Port.WorldCell.Z))
+                    .ToList();
+
+                int consCursor = 0;
+                for (int pi = 0; pi < orderedProds.Count && consCursor < orderedCons.Count; pi++)
+                {
+                    var pPorts = outsByProd[orderedProds[pi]].ToList();
+                    int take = System.Math.Min(powerGroups[pi], orderedCons.Count - consCursor);
+                    for (int k = 0; k < take; k++)
+                    {
+                        var cPorts = insByCons[orderedCons[consCursor++]].ToList();
+                        if (!TryFindBalancedClosestPair(pPorts, cPorts, layout, sourcePriorities,
+                            outLoadByOwner, inLoadByOwner, preferUnusedOwners: false, out int bi, out int bj, out var resolvedSrc))
+                            continue;
+                        var src = new OwnedPort(resolvedSrc, pPorts[bi].OwnerId);
+                        var dst = cPorts[bj];
+                        pairs.Add((src, dst));
+                        outLoadByOwner[src.OwnerId] = outLoadByOwner.GetValueOrDefault(src.OwnerId) + 1;
+                        inLoadByOwner[dst.OwnerId] = inLoadByOwner.GetValueOrDefault(dst.OwnerId) + 1;
+                    }
+                }
+            }
+            else if (useGroupedDropColumns)
             {
                 var portsByConsumer = candidateInputs.ToLookup(i => i.OwnerId, StringComparer.OrdinalIgnoreCase);
                 double spanX = distinctConsumers.Max(cid => portsByConsumer[cid].Average(p => p.Port.WorldCell.X))
@@ -332,17 +383,24 @@ public static class FlowPortMatcher
                 {
                     int minOutLoad = usedOutsInFlow.Min(o => outLoadByOwner.GetValueOrDefault(o.OwnerId));
                     var balancedOuts = usedOutsInFlow.Where(o => outLoadByOwner.GetValueOrDefault(o.OwnerId) == minOutLoad).ToList();
-                    if (!TryFindBalancedClosestPair(balancedOuts, remainingIns, layout, sourcePriorities,
+                    // Em fluxos máquina→máquina com múltiplas consumidoras, exige cobrir consumidoras ainda sem
+                    // entrada antes de duplicar entradas na mesma máquina (evita mascarar máquina isolada sem suprimento).
+                    var poolIns = !isTargetFlow && distinctConsumers.Count > 1 &&
+                        inLoadByOwner.Count < System.Math.Min(distinctConsumers.Count, neededInputs)
+                        ? remainingIns.Where(i => inLoadByOwner.GetValueOrDefault(i.OwnerId) == 0).ToList()
+                        : remainingIns;
+                    if (poolIns.Count == 0) break;
+                    if (!TryFindBalancedClosestPair(balancedOuts, poolIns, layout, sourcePriorities,
                         outLoadByOwner, inLoadByOwner, preferUnusedOwners: true, out int bi, out int bj, out var resolvedSrc))
                         break;
 
                     var src = new OwnedPort(resolvedSrc, balancedOuts[bi].OwnerId);
-                    var dst = remainingIns[bj];
+                    var dst = poolIns[bj];
                     pairs.Add((src, dst));
                     usedInsInFlow.Add(dst);
                     outLoadByOwner[src.OwnerId] = outLoadByOwner.GetValueOrDefault(src.OwnerId) + 1;
                     inLoadByOwner[dst.OwnerId] = inLoadByOwner.GetValueOrDefault(dst.OwnerId) + 1;
-                    remainingIns.RemoveAt(bj);
+                    remainingIns.Remove(dst);
                 }
 
                 var activeConsumerIds = usedInsInFlow.Select(i => i.OwnerId).ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -363,6 +421,19 @@ public static class FlowPortMatcher
                     outLoadByOwner[src.OwnerId] = outLoadByOwner.GetValueOrDefault(src.OwnerId) + 1;
                     inLoadByOwner[dst.OwnerId] = inLoadByOwner.GetValueOrDefault(dst.OwnerId) + 1;
                     remainingOuts.RemoveAt(bi);
+                }
+            }
+
+            if (!isTargetFlow && !isRawFlow)
+            {
+                int reqDistinctCons = System.Math.Min(distinctConsumers.Count, neededInputs);
+                var pairedCons = pairs.Select(p => p.Dst.OwnerId).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                if (pairedCons.Count < reqDistinctCons)
+                {
+                    var missing = distinctConsumers.Where(id => !pairedCons.Contains(id)).Take(3).ToArray();
+                    OptimizationRunContext.Log($"PAIR_FAIL_CONSUMER item={flow.ItemId} {flow.SourceId}->{flow.TargetId} buf={position?.BufferId ?? "-"} covered={pairedCons.Count}/{reqDistinctCons} missing=[{string.Join(",", missing)}]");
+                    notes.Add($"Fluxo '{flow.ItemId}' ({flow.SourceId} -> {flow.TargetId}) sem entrada alcançável em [{string.Join(", ", missing)}].");
+                    continue;
                 }
             }
 

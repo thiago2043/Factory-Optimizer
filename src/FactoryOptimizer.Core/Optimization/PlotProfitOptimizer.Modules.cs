@@ -28,10 +28,7 @@ public sealed partial class PlotProfitOptimizer
         int height = shallow ? bounds.Size.Y / 2 : bounds.Size.Y;
         if (height < 1) yield break;
 
-        var candidates = new List<(int X, int Z)>
-        {
-            ((int)(bounds.Size.X * 0.75), (int)(bounds.Size.Z * 0.58))
-        };
+        var candidates = new List<(int X, int Z)>();
 
         if (shallow)
         {
@@ -39,13 +36,32 @@ public sealed partial class PlotProfitOptimizer
                 candidates.Add((bounds.Size.X / 3, bounds.Size.Z));
             if (bounds.Size.X >= 16 && bounds.Size.X / 2 >= 8)
                 candidates.Add((bounds.Size.X / 2, bounds.Size.Z));
+            candidates.Add(((int)(bounds.Size.X * 0.75), (int)(bounds.Size.Z * 0.58)));
         }
         else
         {
+            // Prioriza submúltiplos exatos distintos da plot:
+            // 1) quadrante W/2 x Z/2 (4 cópias), 2) faixa longa W x Z/2 (2 cópias),
+            // 3) faixa larga W/2 x Z (2 cópias), 4) faixa longa W x Z/3 (3 cópias),
+            // e fallback assimétrico 0.75W x 0.58Z caso nenhuma opção anterior tenha produzido incumbent forte.
             if (bounds.Size.X >= 18 && bounds.Size.Z >= 18)
                 candidates.Add((bounds.Size.X / 2, bounds.Size.Z / 2));
+            if (bounds.Size.X >= 16 && bounds.Size.X / 2 >= 8)
+            {
+                if (bounds.Size.Z >= 16 && bounds.Size.Z / 2 >= 8)
+                    candidates.Add((bounds.Size.X, bounds.Size.Z / 2));
+                candidates.Add((bounds.Size.X / 2, bounds.Size.Z));
+            }
             if (bounds.Size.X >= 24 && bounds.Size.Z >= 24)
-                candidates.Add((bounds.Size.X, bounds.Size.Z / 3));
+            {
+                if (bounds.Size.Z / 3 >= 8)
+                    candidates.Add((bounds.Size.X, bounds.Size.Z / 3));
+                // Sub-bloco 1/2 x 2/3 (ex.: 15x20 em 30x30): permite 2 cópias de módulos médios
+                // deixando uma faixa contígua livre (ex.: 30x10) para preenchimento residual.
+                if (bounds.Size.X / 2 >= 10 && (bounds.Size.Z * 2) / 3 >= 12)
+                    candidates.Add((bounds.Size.X / 2, (bounds.Size.Z * 2) / 3));
+            }
+            candidates.Add(((int)(bounds.Size.X * 0.75), (int)(bounds.Size.Z * 0.58)));
         }
 
         var seen = new HashSet<(int X, int Z)>();
@@ -74,10 +90,19 @@ public sealed partial class PlotProfitOptimizer
         var baseList = new List<Dictionary<RecipeMachinePair, int>> { compactCounts };
         if (residualOnly)
         {
-            if (balancedCompact.Values.Sum() <= 8)
+            if (balancedCompact.Values.Sum() <= 10)
                 baseList.Add(balancedCompact);
-            if (ceilCompact.Values.Sum() <= 8)
+            if (ceilCompact.Values.Sum() <= 10)
                 baseList.Add(ceilCompact);
+            if (includeSharedDouble && anchor >= 2.0 - 1e-6)
+            {
+                var sharedDouble = activePairs.ToDictionary(x => x.Pair, x =>
+                    x.Pair.Recipe.IsExtractionRecipe
+                        ? System.Math.Max(1, (int)System.Math.Floor(x.ContinuousCount * 2.0 / anchor + 1e-6))
+                        : System.Math.Max(1, (int)System.Math.Ceiling(x.ContinuousCount * 2.0 / anchor - 1e-6)));
+                if (sharedDouble.Values.Sum() <= 16 && sharedDouble.Values.Sum() < ceilCompact.Values.Sum() * 2)
+                    baseList.Add(sharedDouble);
+            }
         }
         else
         {
@@ -87,19 +112,42 @@ public sealed partial class PlotProfitOptimizer
             baseList.Add(unitCounts);
             if (includeSharedDouble && anchor >= 2.0 - 1e-6)
             {
-                var sharedDoubleLight = activePairs.ToDictionary(x => x.Pair, x =>
-                    x.Pair.Recipe.IsExtractionRecipe
-                        ? System.Math.Max(1, (int)System.Math.Floor(x.ContinuousCount / anchor + 1e-6) * 2)
-                        : System.Math.Max(1, (int)System.Math.Ceiling(x.ContinuousCount * 2.0 / anchor - 1e-6)));
-                if (sharedDoubleLight.Values.Sum() <= 15 && sharedDoubleLight.Values.Sum() < compactCounts.Values.Sum() * 2)
-                    baseList.Add(sharedDoubleLight);
-
                 var sharedDouble = activePairs.ToDictionary(x => x.Pair, x =>
                     x.Pair.Recipe.IsExtractionRecipe
                         ? System.Math.Max(1, (int)System.Math.Floor(x.ContinuousCount * 2.0 / anchor + 1e-6))
                         : System.Math.Max(1, (int)System.Math.Ceiling(x.ContinuousCount * 2.0 / anchor - 1e-6)));
-                if (sharedDouble.Values.Sum() <= 15 && sharedDouble.Values.Sum() < compactCounts.Values.Sum() * 2)
+                if (sharedDouble.Values.Sum() <= 20 && sharedDouble.Values.Sum() < compactCounts.Values.Sum() * 2)
                     baseList.Add(sharedDouble);
+
+                var sharedDoubleFull = activePairs.ToDictionary(x => x.Pair, x =>
+                    System.Math.Max(1, (int)System.Math.Ceiling(x.ContinuousCount * 2.0 / anchor - 1e-6)));
+                if (sharedDoubleFull.Values.Sum() <= 20 && sharedDoubleFull.Values.Sum() < ceilCompact.Values.Sum() * 2)
+                    baseList.Add(sharedDoubleFull);
+            }
+
+            // Módulos 4x compartilhados: amortizam processadores rápidos em árvores binárias 1→4
+            // (ex.: 1 processador alimentando 4 montadoras); o degrau floor/leve facilita o roteamento e
+            // pode ser ampliado por TryAddElevatedSources até a saturação completa.
+            if (includeSharedDouble && anchor >= 4.0 - 1e-6)
+            {
+                var sharedQuadLight = activePairs.ToDictionary(x => x.Pair, x =>
+                    x.Pair.Recipe.IsExtractionRecipe
+                        ? System.Math.Max(1, (int)System.Math.Floor(x.ContinuousCount / anchor + 1e-6) * 4)
+                        : System.Math.Max(1, (int)System.Math.Ceiling(x.ContinuousCount * 4.0 / anchor - 1e-6)));
+                if (sharedQuadLight.Values.Sum() <= 32 && sharedQuadLight.Values.Sum() < compactCounts.Values.Sum() * 4)
+                    baseList.Add(sharedQuadLight);
+
+                var sharedQuad = activePairs.ToDictionary(x => x.Pair, x =>
+                    x.Pair.Recipe.IsExtractionRecipe
+                        ? System.Math.Max(1, (int)System.Math.Floor(x.ContinuousCount * 4.0 / anchor + 1e-6))
+                        : System.Math.Max(1, (int)System.Math.Ceiling(x.ContinuousCount * 4.0 / anchor - 1e-6)));
+                if (sharedQuad.Values.Sum() <= 32 && sharedQuad.Values.Sum() < compactCounts.Values.Sum() * 4)
+                    baseList.Add(sharedQuad);
+
+                var sharedQuadFull = activePairs.ToDictionary(x => x.Pair, x =>
+                    System.Math.Max(1, (int)System.Math.Ceiling(x.ContinuousCount * 4.0 / anchor - 1e-6)));
+                if (sharedQuadFull.Values.Sum() <= 32 && sharedQuadFull.Values.Sum() < compactCounts.Values.Sum() * 4)
+                    baseList.Add(sharedQuadFull);
             }
         }
 
@@ -108,6 +156,9 @@ public sealed partial class PlotProfitOptimizer
         {
             if (seen.Add(BuildCountsKey(counts))) yield return counts;
 
+            // Variações de portas trocadas para módulos compactos pequenos (<= 14 máquinas) — evita dobrar
+            // o número de avaliações pesadas em módulos 2x/4x onde o reparo de conflitos já testa rotações.
+            if (counts.Values.Sum() > 14) continue;
             var adjustedPorts = new Dictionary<RecipeMachinePair, int>(counts);
             foreach (var (pair, count) in counts)
             {
