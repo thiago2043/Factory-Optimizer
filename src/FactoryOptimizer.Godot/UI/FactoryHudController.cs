@@ -20,6 +20,7 @@ namespace FactoryOptimizer.Godot.UI;
 public partial class FactoryHudController : CanvasLayer
 {
     private const string PreferencesPath = "user://workspace.cfg";
+    private const string LastOptimizeLogPath = "user://last_optimize.log";
     private const string LocalProjectsPath = "user://projects";
     private enum WorkspacePage { Planner, Project, Items, Machines, Recipes, Transport, Plot, Inspection, Result, View, FactoryRules, RecipeTree }
     private readonly ConfigFile _preferences = new();
@@ -65,6 +66,7 @@ public partial class FactoryHudController : CanvasLayer
     private OptionButton _objectiveOption = null!;
 
     private OptionButton _profitFocusItemOption = null!;
+    private TextEdit _minimumMachinesEdit = null!;
     private LineEdit _budgetEdit = null!;
     private CheckBox _inventoryOnlyCheck = null!;
     private TextEdit _inventoryTextEdit = null!;
@@ -79,6 +81,8 @@ public partial class FactoryHudController : CanvasLayer
 
     private RichTextLabel _inspectorText = null!;
     private RichTextLabel _reportText = null!;
+    private BuildGuidePanel _buildGuidePanel = null!;
+    private CameraCompassWidget _compassWidget = null!;
 
     private OptionButton _manualMachineOpt = null!;
     private OptionButton _manualTransportOpt = null!;
@@ -101,6 +105,7 @@ public partial class FactoryHudController : CanvasLayer
     private FileDialog _saveProjectDialog = null!;
     private FileDialog _loadProjectDialog = null!;
     private global::Godot.Timer _autoSaveTimer = null!;
+    private global::Godot.Timer _plannerPreferencesTimer = null!;
     private global::Godot.Timer _optimizeUiTimer = null!;
     private readonly System.Diagnostics.Stopwatch _optimizeStopwatch = new();
     private Label _optimizeTimerLabel = null!;
@@ -126,10 +131,15 @@ public partial class FactoryHudController : CanvasLayer
 
     public event Action<bool>? ViewMode2DToggled;
     public event Action? RefocusCameraRequested;
+    public event Action<Vector3, float>? FocusBoundsCameraRequested;
+    public event Action<float, float>? SnapCameraOrientationRequested;
+    public event Action? FrameSelectionRequested;
     public event Action<ViewportRenderSettings>? RenderSettingsChanged;
-    public event Action<float>? MapCenterOffsetChanged;
+    public event Action<Rect2>? MapViewportRectChanged;
+    public event Action? ResetFlySpeedRequested;
 
     public ViewportRenderSettings CurrentRenderSettings => _renderSettings;
+    public BoundingBox3D? ActiveBuildGuideStepBounds => _buildGuidePanel?.CurrentStepBounds;
 
     public void Initialize(FactorySession session)
     {
@@ -144,11 +154,19 @@ public partial class FactoryHudController : CanvasLayer
         _autoSaveTimer = new global::Godot.Timer { Name = "ProjectAutoSave", WaitTime = 1, OneShot = true };
         _autoSaveTimer.Timeout += () => TryAutoSave();
         AddChild(_autoSaveTimer);
+        _plannerPreferencesTimer = new global::Godot.Timer { WaitTime = 0.4, OneShot = true };
+        _plannerPreferencesTimer.Timeout += SavePlannerPreferences;
+        AddChild(_plannerPreferencesTimer);
         _optimizeUiTimer = new global::Godot.Timer { Name = "OptimizeElapsedTimer", WaitTime = 0.1, OneShot = false };
         _optimizeUiTimer.Timeout += UpdateOptimizeElapsedDisplay;
         AddChild(_optimizeUiTimer);
         GetTree().AutoAcceptQuit = false;
-        GetWindow().CloseRequested += () => { SavePlannerPreferences(); ContinueAfterSaving(() => GetTree().Quit()); };
+        GetWindow().CloseRequested += () =>
+        {
+            SavePlannerPreferences();
+            SavePersistedOptimizeLog(_activeOptimizeRun?.BuildLogText() ?? _lastOptimizeLogText);
+            ContinueAfterSaving(() => GetTree().Quit());
+        };
         UpdateWorkspaceLayout();
         GetViewport().SizeChanged += UpdateWorkspaceLayout;
 
@@ -172,6 +190,7 @@ public partial class FactoryHudController : CanvasLayer
         }
         LoadPlannerPreferences();
         HookPlannerPreferencePersistence();
+        LoadPersistedOptimizeLog();
     }
 
     public override void _Notification(int what)
@@ -179,6 +198,7 @@ public partial class FactoryHudController : CanvasLayer
         if (what == NotificationApplicationPaused && _autoSaveTimer is not null)
         {
             SavePlannerPreferences();
+            SavePersistedOptimizeLog(_activeOptimizeRun?.BuildLogText() ?? _lastOptimizeLogText);
             TryAutoSave();
         }
     }
@@ -191,13 +211,19 @@ public partial class FactoryHudController : CanvasLayer
 
     private void UpdateWorkspaceLayout()
     {
-        float width = GetViewport().GetVisibleRect().Size.X;
+        var vpSize = GetViewport().GetVisibleRect().Size;
+        float width = vpSize.X;
         bool compact = width < 820f;
         _appTitle.Visible = !compact;
         _sidePanel.OffsetRight = compact ? width - 8f : 440f;
         _btnToggleMenu.Text = _sidePanel.Visible ? (compact ? "Mapa" : "Ocultar painel") : "Abrir painel";
-        // No desktop, o centro útil do mapa começa na borda do painel lateral.
-        MapCenterOffsetChanged?.Invoke(_sidePanel.Visible && !compact ? _sidePanel.OffsetRight * 0.5f : 0f);
+
+        // No desktop, o SubViewport 3D ocupa apenas a área livre à direita do painel lateral.
+        float left = (_sidePanel.Visible && !compact) ? (_sidePanel.OffsetRight + 8f) : 0f;
+        float top = 56f;
+        float right = Mathf.Max(left + 64f, width);
+        float bottom = Mathf.Max(top + 64f, vpSize.Y - 54f);
+        MapViewportRectChanged?.Invoke(new Rect2(left, top, right - left, bottom - top));
     }
 
     private void BuildUiTree()
@@ -230,7 +256,8 @@ public partial class FactoryHudController : CanvasLayer
         _btnToggle2D3D = MakeTopButton("Vista 3D", ToggleViewMode, "Alterna entre perspectiva 3D e vista 2D de cima.");
         topBar.AddChild(_btnToggle2D3D);
         topBar.AddChild(MakeTopButton("Focar", () => RefocusCameraRequested?.Invoke(), "Centraliza a câmera na fábrica."));
-        var more = new MenuButton { Text = "Mais", Flat = false, FocusMode = Control.FocusModeEnum.All };
+        var more = new MenuButton { Text = "Mais", Flat = false, FocusMode = Control.FocusModeEnum.All,
+            TooltipText = "Abre os controles de exibição, o histórico de edição e a ajuda." };
         topBar.AddChild(more);
         _viewMenu = more.GetPopup();
         _viewMenu.AddCheckItem("Nomes das máquinas", 0);
@@ -242,6 +269,12 @@ public partial class FactoryHudController : CanvasLayer
         _viewMenu.AddItem("Desfazer", 3);
         _viewMenu.AddItem("Refazer", 4);
         _viewMenu.AddItem("Ajuda", 5);
+        _viewMenu.SetItemTooltip(_viewMenu.GetItemIndex(0), "Mostra ou oculta os nomes acima das máquinas no mapa.");
+        _viewMenu.SetItemTooltip(_viewMenu.GetItemIndex(1), "Mostra ou oculta as setas na posição das saídas de transporte.");
+        _viewMenu.SetItemTooltip(_viewMenu.GetItemIndex(2), "Abre os controles para isolar ou destacar um andar.");
+        _viewMenu.SetItemTooltip(_viewMenu.GetItemIndex(3), "Desfaz a última edição registrada no mapa.");
+        _viewMenu.SetItemTooltip(_viewMenu.GetItemIndex(4), "Refaz a edição de mapa que acabou de ser desfeita.");
+        _viewMenu.SetItemTooltip(_viewMenu.GetItemIndex(5), "Abre o guia do projeto, do catálogo e da otimização.");
         _viewMenu.IdPressed += OnViewMenuAction;
 
         var statusBg = new PanelContainer
@@ -304,20 +337,33 @@ public partial class FactoryHudController : CanvasLayer
         };
         panelRootVBox.AddChild(_tabs);
 
-        AddPage("Planejar produção", BuildOptimizeTab());
-        AddPage("Projeto e arquivos", BuildProjectTab());
-        AddPage("Itens", _catalogTabs.BuildItemsTab());
-        AddPage("Máquinas", _catalogTabs.BuildMachinesTab());
-        AddPage("Receitas", _catalogTabs.BuildRecipesTab());
-        AddPage("Peças de transporte", _transportTab.BuildTab());
-        AddPage("Terreno e física", _plotTab.BuildTab());
-        AddPage("Inspecionar e editar mapa", BuildInspectionTab());
-        AddPage("Resultado da otimização", BuildResultTab());
-        AddPage("Exibição do mapa", BuildViewTab());
-        AddPage("Regras da fábrica", _factoryRulesTab.BuildTab());
+        AddPage("Planejar produção", BuildOptimizeTab(), "Define metas, orçamento, inventário e recursos para calcular a fábrica.");
+        AddPage("Projeto e arquivos", BuildProjectTab(), "Cria, abre, salva e renomeia projetos.");
+        AddPage("Itens", _catalogTabs.BuildItemsTab(), "Configura materiais, produtos, valores e canais do catálogo.");
+        AddPage("Máquinas", _catalogTabs.BuildMachinesTab(), "Configura o tamanho, as portas e o funcionamento de cada máquina.");
+        AddPage("Receitas", _catalogTabs.BuildRecipesTab(), "Vincula insumos, produtos e tempo de produção às máquinas.");
+        AddPage("Peças de transporte", _transportTab.BuildTab(), "Configura a geometria, os giros, as entradas e as saídas das peças.");
+        AddPage("Terreno e física", _plotTab.BuildTab(), "Configura regiões, obstáculos, plataformas, canais e zonas de venda.");
+        AddPage("Inspecionar e editar mapa", BuildInspectionTab(), "Mostra dados da seleção e permite colocar ou mover peças manualmente.");
+        AddPage("Resultado da otimização", BuildResultTab(), "Mostra o plano calculado, a validação e a simulação de fluxo.");
+        AddPage("Exibição do mapa", BuildViewTab(), "Controla os andares que aparecem no mapa.");
+        AddPage("Regras da fábrica", _factoryRulesTab.BuildTab(), "Define exceções de posicionamento, produção e transferência.");
         _recipeTree = new RecipeTreePanel();
         _recipeTree.SourceChanged += () => _ = RefreshRecipeTreeAsync();
-        AddPage("Árvore de receitas", _recipeTree);
+        AddPage("Árvore de receitas", _recipeTree, "Mostra quais materiais e receitas alimentam cada etapa da meta ou fábrica.");
+
+        _compassWidget = new CameraCompassWidget { Name = "CameraCompass" };
+        _compassWidget.SnapRequested += (yaw, pitch) =>
+        {
+            bool pureTopView = float.IsNaN(yaw) && pitch > 80f;
+            if (!pureTopView && _btnToggle2D3D.Text.Contains("2D"))
+                SetViewMode2D(false);
+            SnapCameraOrientationRequested?.Invoke(yaw, pitch);
+        };
+        _compassWidget.FrameRequested += () => FrameSelectionRequested?.Invoke();
+        _compassWidget.ResetSpeedRequested += () => ResetFlySpeedRequested?.Invoke();
+        workspace.AddChild(_compassWidget);
+
         _sectionOption.ItemSelected += index => _tabs.CurrentTab = (int)index;
         _tabs.TabChanged += index =>
         {
@@ -328,10 +374,11 @@ public partial class FactoryHudController : CanvasLayer
         BuildProjectDialogs();
     }
 
-    private void AddPage(string title, Control page)
+    private void AddPage(string title, Control page, string description)
     {
         _tabs.AddChild(page);
         _sectionOption.AddItem(title);
+        _sectionOption.GetPopup().SetItemTooltip(_sectionOption.ItemCount - 1, description);
         _tabs.SetTabTitle(_tabs.GetTabCount() - 1, title);
     }
 
@@ -377,6 +424,8 @@ public partial class FactoryHudController : CanvasLayer
             Callable.From(() => replace?.Invoke()).CallDeferred();
         };
         _discardDialog.Canceled += () => _replaceProject = null;
+        _discardDialog.GetOkButton().TooltipText = "Continua a ação pendente descartando as alterações que não puderam ser salvas.";
+        _discardDialog.GetCancelButton().TooltipText = "Volta ao projeto e mantém as alterações pendentes.";
         AddChild(_discardDialog);
 
         _newProjectDialog = new ConfirmationDialog
@@ -386,6 +435,8 @@ public partial class FactoryHudController : CanvasLayer
             CancelButtonText = "Cancelar",
         };
         _newProjectDialog.Confirmed += () => ContinueAfterSaving(ConfirmCreateNewProject);
+        _newProjectDialog.GetOkButton().TooltipText = "Cria o projeto com o nome, o tipo de grade e o catálogo escolhidos.";
+        _newProjectDialog.GetCancelButton().TooltipText = "Fecha este formulário e volta ao projeto aberto.";
 
         var newBox = new VBoxContainer();
         newBox.AddThemeConstantOverride("separation", 8);
@@ -395,6 +446,7 @@ public partial class FactoryHudController : CanvasLayer
         _newProjectNameEdit = new LineEdit
         {
             PlaceholderText = "Ex.: Fábrica de componentes",
+            TooltipText = "Nome exibido para o projeto e usado para sugerir o nome do arquivo.",
             Text = "Meu Projeto",
             SizeFlagsHorizontal = Control.SizeFlags.ExpandFill
         };
@@ -405,6 +457,8 @@ public partial class FactoryHudController : CanvasLayer
         _newProjectModeOpt = MakeOptionButton("Escolha uma grade plana ou com altura. A queda de itens é configurada em Terreno e física.");
         _newProjectModeOpt.AddItem("Grade 2D");
         _newProjectModeOpt.AddItem("Grade 3D");
+        CatalogEditorTabs.DescribeOptions(_newProjectModeOpt, "Começa com uma fábrica plana de uma camada.",
+            "Começa com um ambiente que suporta andares e posicionamento em altura.");
         newBox.AddChild(_newProjectModeOpt);
 
         _newProjectCloneCheck = new CheckBox
@@ -422,13 +476,16 @@ public partial class FactoryHudController : CanvasLayer
             CancelButtonText = "Cancelar",
         };
         _renameProjectDialog.Confirmed += ConfirmRenameProject;
+        _renameProjectDialog.GetOkButton().TooltipText = "Aplica o novo nome ao projeto aberto.";
+        _renameProjectDialog.GetCancelButton().TooltipText = "Volta ao projeto sem aplicar o nome digitado.";
 
         var renBox = new VBoxContainer();
         renBox.AddThemeConstantOverride("separation", 6);
         _renameProjectDialog.AddChild(renBox);
 
         renBox.AddChild(new Label { Text = "Novo nome do projeto:" });
-        _renameProjectEdit = new LineEdit { PlaceholderText = "Digite o nome do projeto", SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+        _renameProjectEdit = new LineEdit { PlaceholderText = "Digite o nome do projeto", SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+            TooltipText = "Altera o nome exibido. Para escolher outro nome de arquivo, use Salvar arquivo." };
         _renameProjectEdit.TextSubmitted += _ => { ConfirmRenameProject(); _renameProjectDialog.Hide(); };
         renBox.AddChild(_renameProjectEdit);
         AddChild(_renameProjectDialog);
@@ -448,6 +505,7 @@ public partial class FactoryHudController : CanvasLayer
             SizeFlagsVertical = Control.SizeFlags.ExpandFill,
             Text = BuildHelpGuideBbcode()
         };
+        _helpDialog.GetOkButton().TooltipText = "Fecha o guia e volta ao painel.";
         _helpDialog.AddChild(helpRich);
         AddChild(_helpDialog);
 
@@ -468,7 +526,7 @@ public partial class FactoryHudController : CanvasLayer
             Access = FileDialog.AccessEnum.Filesystem,
             Filters = new[] { "*.fopt.json ; Projeto Factory Optimizer", "*.json ; JSON" }
         };
-        _loadProjectDialog.FileSelected += path => ContinueAfterSaving(() => TryLoadProject(path));
+        _loadProjectDialog.FileSelected += path => ContinueAfterSaving(() => TryLoadProject(path, rememberDirectory: true));
         AddChild(_loadProjectDialog);
     }
 
@@ -538,8 +596,9 @@ public partial class FactoryHudController : CanvasLayer
 [b][color=#8ad9dd]Regras da fábrica[/color][/b]
 • Escolha um alvo, uma condição e uma ação. Use essa área para bloquear transferências, proibir posições ou desativar receitas num tipo de grade.
 
-[b][color=#8ad9dd]Mapa[/color][/b]
-• No computador, arraste com o botão direito para girar e com o botão do meio para mover. Use a roda para aproximar e clique numa peça para selecioná-la.
+[b][color=#8ad9dd]Mapa e Atalhos[/color][/b]
+• No computador (3D): segure o botão direito para olhar/voar livremente com [b]WASD[/b] e [b]Q/E[/b] (gire a roda do mouse enquanto segura para ajustar a velocidade); [b]Alt + botão esquerdo[/b] orbita no alvo; [b]botão do meio[/b] move a câmera; [b]roda[/b] aproxima na direção do cursor.
+• Use [b]F[/b] para focar a seleção, o bloco do guia ou a fábrica inteira; clique em [b]N/S/L/O/T/B[/b] no gizmo para alinhar a vista; use [b][[/b] e [b]][/b] para avançar/voltar no guia de montagem; use [b]Ctrl+S[/b] para salvar o cadastro ativo.
 • Em telas sensíveis ao toque, arraste para girar, deslize com dois dedos para mover e use pinça para aproximar.
 • Selecione uma peça no mapa e abra [b]Inspecionar e editar mapa[/b]. Em [b]Mais[/b] você pode filtrar andares, desfazer ou refazer edições.";
 
@@ -563,7 +622,14 @@ public partial class FactoryHudController : CanvasLayer
         rootBox.AddChild(MakeSectionTitle("Modelos de exemplo"));
         _presetOption = MakeOptionButton("Mostra o projeto customizado ativo ou permite carregar um dos presets de exemplo.");
         _presetOption.AddItem("— Projeto Customizado —");
-        foreach (var preset in _presets) _presetOption.AddItem(preset.DisplayName);
+        _presetOption.GetPopup().SetItemTooltip(0, "Identifica o projeto próprio que está aberto.");
+        foreach (var preset in _presets)
+        {
+            _presetOption.AddItem(preset.DisplayName);
+            var area = preset.DefaultBuildArea.Size;
+            _presetOption.GetPopup().SetItemTooltip(_presetOption.ItemCount - 1,
+                $"Carrega um catálogo de exemplo com área {area.X}×{area.Y}×{area.Z} e meta inicial de {preset.DefaultTargetItemId}.");
+        }
         _presetOption.ItemSelected += OnPresetDropdownSelected;
         rootBox.AddChild(_presetOption);
 
@@ -572,6 +638,8 @@ public partial class FactoryHudController : CanvasLayer
         _rulesModeOption = MakeOptionButton("Em 2D a região principal tem uma camada. Em 3D a altura é configurável.");
         _rulesModeOption.AddItem("Grade 2D");
         _rulesModeOption.AddItem("Grade 3D");
+        CatalogEditorTabs.DescribeOptions(_rulesModeOption, "Usa uma região principal com uma camada.",
+            "Permite definir uma altura para a região principal e organizar a fábrica em vários andares.");
         _rulesModeOption.ItemSelected += _ => ApplyGradeDimension();
         rootBox.AddChild(_rulesModeOption);
 
@@ -603,6 +671,8 @@ public partial class FactoryHudController : CanvasLayer
         _plannerModeOption = MakeOptionButton("Meta Fixa: produz uma taxa exata (/s).\nEncher Plot: maximiza lucro ($/min) usando inventário, orçamento e espaço.");
         _plannerModeOption.AddItem("Atingir uma taxa de produção");
         _plannerModeOption.AddItem("Buscar o maior lucro");
+        CatalogEditorTabs.DescribeOptions(_plannerModeOption, "Calcula as receitas e máquinas para a taxa de produção informada.",
+            "Busca o plano mais lucrativo dentro do espaço, orçamento e estoque disponíveis.");
         _plannerModeOption.ItemSelected += idx => UpdatePlannerModeVisibility((int)idx);
         rootBox.AddChild(_plannerModeOption);
 
@@ -624,6 +694,10 @@ public partial class FactoryHudController : CanvasLayer
         _objectiveOption.AddItem("Menor área no chão");
         _objectiveOption.AddItem("Menor consumo de energia");
         _objectiveOption.AddItem("Menor custo de matéria-prima");
+        CatalogEditorTabs.DescribeOptions(_objectiveOption, "Dá prioridade à quantidade de máquinas necessárias.",
+            "Dá prioridade à soma das áreas das bases das máquinas.",
+            "Dá prioridade ao menor consumo de energia cadastrado.",
+            "Dá prioridade ao menor custo cadastrado dos insumos externos.");
         _fixedTargetBox.AddChild(_objectiveOption);
         _btnRecipeTree = MakeActionButton("Ver árvore da meta", () => OpenRecipeTree(false),
             "Calcula receitas, insumos e máquinas para a meta sem alterar o mapa.");
@@ -636,6 +710,18 @@ public partial class FactoryHudController : CanvasLayer
         _plotProfitBox.AddChild(MakeFieldLabel("Produto para vender"));
         _profitFocusItemOption = MakeOptionButton("Escolha um produto específico para maximizar ou deixe em Automático para o Simplex escolher o mais lucrativo.");
         _plotProfitBox.AddChild(_profitFocusItemOption);
+
+        _plotProfitBox.AddChild(MakeFieldLabel("Mínimo de máquinas em produção"));
+        _minimumMachinesEdit = new TextEdit
+        {
+            CustomMinimumSize = new Vector2(0, 62),
+            SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+            WrapMode = TextEdit.LineWrappingMode.Boundary,
+            PlaceholderText = "Nome da máquina: quantidade",
+            TooltipText = "Informe um tipo de máquina e a quantidade mínima em cada linha. A meta exige entregas de produção e é salva no projeto."
+        };
+        _minimumMachinesEdit.FocusExited += () => TrySaveMinimumMachineGoals();
+        _plotProfitBox.AddChild(_minimumMachinesEdit);
 
         _plotProfitBox.AddChild(MakeFieldLabel("Orçamento para compras (0 ou vazio = sem limite)"));
         _budgetEdit = new LineEdit
@@ -696,7 +782,8 @@ public partial class FactoryHudController : CanvasLayer
             CustomMinimumSize = new Vector2(0, 150),
             SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
             WrapMode = TextEdit.LineWrappingMode.Boundary,
-            PlaceholderText = "O progresso passo a passo do otimizador aparecerá aqui…"
+            PlaceholderText = "O progresso passo a passo do otimizador aparecerá aqui…",
+            TooltipText = "Mostra as tentativas de cálculo e os motivos de falhas ou interrupções."
         };
         _optimizeLogBox.AddChild(_optimizeLogText);
         rootBox.AddChild(_optimizeLogBox);
@@ -705,11 +792,16 @@ public partial class FactoryHudController : CanvasLayer
         resBox.AddChild(MakeFieldLabel("CPU & RAM (ajustável antes ou durante o cálculo)"));
 
         var cpuRow = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
-        _cpuModeOption = new OptionButton { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+        _cpuModeOption = MakeOptionButton("Controla quantas tarefas do cálculo rodam ao mesmo tempo e com qual prioridade.");
         _cpuModeOption.AddItem("CPU: Automático", (int)CpuScheduleMode.Auto);
         _cpuModeOption.AddItem("CPU: Econômico", (int)CpuScheduleMode.Eco);
         _cpuModeOption.AddItem("CPU: Balanceado", (int)CpuScheduleMode.Balanced);
         _cpuModeOption.AddItem("CPU: Máximo", (int)CpuScheduleMode.Max);
+        CatalogEditorTabs.DescribeOptions(_cpuModeOption,
+            "Ajusta o paralelismo e a prioridade de acordo com o foco da janela.",
+            "Usa uma tarefa de cálculo por vez, com prioridade de CPU baixa.",
+            "Usa até metade do limite de tarefas escolhido, com prioridade abaixo da normal.",
+            "Usa todo o limite de tarefas escolhido, com prioridade normal.");
         _cpuModeOption.ItemSelected += _ => ApplyResourceControlsToActiveRun();
         cpuRow.AddChild(_cpuModeOption);
 
@@ -727,12 +819,15 @@ public partial class FactoryHudController : CanvasLayer
         cpuRow.AddChild(_cpuThreadsSpin);
         resBox.AddChild(cpuRow);
 
-        _ramCapOption = new OptionButton { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+        _ramCapOption = MakeOptionButton("Escolha o limite manual de memória a partir do qual o otimizador tenta reduzir o consumo.");
         _ramCapOption.AddItem("RAM: Sem limite", 0);
         _ramCapOption.AddItem("RAM: 512 MB", 512);
         _ramCapOption.AddItem("RAM: 1024 MB", 1024);
         _ramCapOption.AddItem("RAM: 2048 MB", 2048);
         _ramCapOption.AddItem("RAM: 4096 MB", 4096);
+        _ramCapOption.GetPopup().SetItemTooltip(0, "Mantém o cálculo sem um limite manual de memória.");
+        for (int i = 1; i < _ramCapOption.ItemCount; i++)
+            _ramCapOption.GetPopup().SetItemTooltip(i, $"Ao atingir {_ramCapOption.GetItemId(i)} MB, o otimizador reduz o paralelismo e tenta liberar memória.");
         _ramCapOption.ItemSelected += _ => ApplyResourceControlsToActiveRun();
         resBox.AddChild(_ramCapOption);
 
@@ -749,7 +844,8 @@ public partial class FactoryHudController : CanvasLayer
         multiBtns.AddChild(MakeActionButton("Adicionar meta", AddCurrentToMultiTargets, "Adiciona à lista o produto e a taxa selecionados."));
         multiBtns.AddChild(MakeActionButton("Limpar metas", () => { _multiTargets.Clear(); RefreshMultiTargetsList(); }, "Volta a usar apenas a meta única."));
         multiBox.AddChild(multiBtns);
-        _multiTargetsList = new ItemList { CustomMinimumSize = new Vector2(0, 60) };
+        _multiTargetsList = new ItemList { CustomMinimumSize = new Vector2(0, 60),
+            TooltipText = "Mostra os itens e as taxas que foram adicionados como metas da fábrica." };
         multiBox.AddChild(_multiTargetsList);
 
         _useModulesCheck = new CheckBox
@@ -765,13 +861,20 @@ public partial class FactoryHudController : CanvasLayer
     private Control BuildInspectionTab()
     {
         var (scroll, rootBox) = CatalogEditorTabs.CreateScrollTab("Inspection");
+        _buildGuidePanel = new BuildGuidePanel { Name = "BuildGuidePanel" };
+        _buildGuidePanel.VisualStateChanged += SyncRenderSettingsFromGuide;
+        _buildGuidePanel.FocusBoundsRequested += FocusOnBoundingBox;
+        _buildGuidePanel.ProgressChanged += SaveBuildGuideProgress;
+        rootBox.AddChild(_buildGuidePanel);
+        rootBox.AddChild(new HSeparator());
+
         rootBox.AddChild(MakeSectionTitle("Seleção no mapa"));
         _inspectorText = new RichTextLabel
         {
             CustomMinimumSize = new Vector2(0, 92),
             SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
             BbcodeEnabled = true,
-            Text = "Clique/toque em uma máquina ou esteira/tubo para inspecionar."
+            Text = "Clique ou toque para selecionar uma peça. Use Ctrl e clique para adicionar ou retirar peças da seleção."
         };
         rootBox.AddChild(_inspectorText);
 
@@ -818,6 +921,9 @@ public partial class FactoryHudController : CanvasLayer
         _manualTransportHeadingOpt.AddItem("Direção: Sul (+Z)");
         _manualTransportHeadingOpt.AddItem("Direção: Oeste (-X)");
         _manualTransportHeadingOpt.AddItem("Direção: Norte (-Z)");
+        CatalogEditorTabs.DescribeOptions(_manualTransportHeadingOpt,
+            "Gira o eixo leste local da peça para +X do mapa.", "Gira o eixo leste local da peça para +Z do mapa.",
+            "Gira o eixo leste local da peça para −X do mapa.", "Gira o eixo leste local da peça para −Z do mapa.");
         rootBox.AddChild(_manualTransportHeadingOpt);
 
         var transportButtons = new GridContainer { Columns = 2, SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
@@ -833,8 +939,8 @@ public partial class FactoryHudController : CanvasLayer
         rootBox.AddChild(MakeSectionTitle("Relatório de produção e layout"));
         rootBox.AddChild(MakeActionButton("Ver árvore da fábrica", () => OpenRecipeTree(true),
             "Mostra os fluxos calculados e as ligações montadas no mapa."));
-        rootBox.AddChild(MakeActionButton("Simular fluxo por 30 s", ShowTransportTimeline,
-            "Conta volumes entregues, formação de pilhas e filas no layout atual."));
+        rootBox.AddChild(MakeActionButton("Simular fluxo", ShowTransportTimeline,
+            "Simula 30 s. Em linhas com retiradas laterais, mede 5 min após o enchimento das esteiras."));
         _reportText = new RichTextLabel
         {
             SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
@@ -856,13 +962,42 @@ public partial class FactoryHudController : CanvasLayer
             return;
         }
 
-        var result = TransportTimeline.Run(layout, _session.Catalog);
-        var lines = new List<string>
+        var lines = new List<string>();
+        foreach (var group in (_session.LatestValidation?.Errors ?? [])
+            .Where(e => e.Code is "BELT_INPUT_REQUIRED" or "OFFSET_EXIT_DISCONNECTED" or "OUTPUT_DROP_SIGHT_EXCEEDED").GroupBy(e => e.Code))
+            lines.Add($"Rotas sem conexão válida: {group.Select(e => e.EntityId).Distinct().Count()}. {group.First().Message}");
+        var conflicts = _session.LatestValidation?.Errors
+            .Where(e => e.Code is "MACHINE_OUTPUT_PRIORITY" or "TRANSPORT_OUTPUT_PRIORITY")
+            .ToArray();
+        if (conflicts is { Length: > 0 })
         {
-            $"Janela de {result.Seconds:0.#} s • pico de fila nas peças: {result.PeakTransportQueue} volumes",
-            $"Lotes esperando processamento: {result.PeakPackingQueue}",
-            "A produção de origem segue a vazão planejada."
-        };
+            int blockedRoutes = conflicts.Select(e => e.EntityId).Distinct().Count();
+            lines.Add($"Rotas bloqueadas pela prioridade de saída: {blockedRoutes}. Confira {conflicts[0].EntityId} em {conflicts[0].Location}.");
+        }
+        TransportTimelineResult result;
+        if (layout.Routes.Values.Any(r => r.IsSidePickup))
+        {
+            var (warmup, measured) = TransportTimeline.MeasureProduction(layout, _session.Catalog);
+            result = measured;
+            if (!warmup.Truncated && !result.Truncated)
+            {
+                lines.Add($"Medição de {result.Seconds / 60:0.#} min após {warmup.Seconds / 60:0.#} min de partida");
+                var sellers = layout.Space.FixedAnchors.Where(a => a.Kind == FixedAnchorKind.SellZone)
+                    .SelectMany(a => a.GetExternalPorts()).Select(p => p.Key).ToHashSet();
+                foreach (var group in result.Deliveries.Where(d => layout.Routes.TryGetValue(d.RouteId, out var r) &&
+                    sellers.Contains(r.TargetPort.Key)).GroupBy(d => d.ItemId))
+                {
+                    bool packed = _session.Catalog.Items.GetValueOrDefault(group.Key)?.Package is not null;
+                    double sold = group.Sum(d => packed ? d.Volumes : (double)d.Units);
+                    lines.Add($"{group.Key} · {sold * 60 / result.Seconds:N1}/min vendidos em {group.Count(d => d.Units > 0)} rotas");
+                }
+                lines.Add($"Volumes em espera nas entradas · início {warmup.Machines.Sum(m => m.WaitingOutside)} · fim {result.Machines.Sum(m => m.WaitingOutside)}");
+            }
+        }
+        else result = TransportTimeline.Run(layout, _session.Catalog);
+        lines.Add($"Janela de {result.Seconds:0.#} s • pico de fila nas peças: {result.PeakTransportQueue} volumes");
+        lines.Add($"Lotes esperando processamento: {result.PeakPackingQueue}");
+        lines.Add("A produção de origem segue a vazão planejada.");
         if (result.Truncated) lines.Add("O ensaio atingiu o limite de eventos.");
         if (result.MixedCapacityUnmeasured) lines.Add("Há trechos mistos sem um limite específico cadastrado.");
         foreach (var delivery in result.Deliveries.Take(16))
@@ -892,6 +1027,10 @@ public partial class FactoryHudController : CanvasLayer
         _layerModeOption.AddItem("Apenas o andar selecionado");
         _layerModeOption.AddItem("Até o andar selecionado");
         _layerModeOption.AddItem("Raio X do andar selecionado");
+        CatalogEditorTabs.DescribeOptions(_layerModeOption, "Mostra peças de todas as alturas.",
+            "Oculta as peças que não passam pelo andar Y escolhido.",
+            "Mostra o andar Y escolhido e tudo que fica abaixo dele.",
+            "Destaca o andar Y escolhido e mostra os demais andares de forma translúcida.");
         _layerModeOption.ItemSelected += _ => UpdateLayerFilterFromInputs();
         rootBox.AddChild(_layerModeOption);
         _layerYSpin = MakeSpinBox(0, 255, 1, 0, "Y", "Andar focado pelo filtro de camadas.");
@@ -949,15 +1088,31 @@ public partial class FactoryHudController : CanvasLayer
 
     private void OpenSaveProjectDialog()
     {
+        _saveProjectDialog.CurrentDir = ProjectDialogDirectory();
         _saveProjectDialog.CurrentFile = $"{ProjectFileStem()}.fopt.json";
         _saveProjectDialog.PopupCenteredClamped(new Vector2I(700, 440), 0.95f);
     }
 
     private void OpenLoadProjectDialog()
     {
-        string localDirectory = ProjectSettings.GlobalizePath(LocalProjectsPath);
-        if (Directory.Exists(localDirectory)) _loadProjectDialog.CurrentDir = localDirectory;
+        _loadProjectDialog.CurrentDir = ProjectDialogDirectory();
+        _loadProjectDialog.CurrentFile = "";
         _loadProjectDialog.PopupCenteredClamped(new Vector2I(700, 440), 0.95f);
+    }
+
+    private string ProjectDialogDirectory()
+    {
+        string last = _preferences.GetValue("workspace", "project_directory", "").AsString();
+        if (Directory.Exists(last)) return last;
+
+        string? current = Path.GetDirectoryName(_session.CurrentFilePath);
+        string local = Path.GetFullPath(ProjectSettings.GlobalizePath(LocalProjectsPath));
+        if (current is not null && Directory.Exists(current) &&
+            !string.Equals(Path.TrimEndingDirectorySeparator(current), Path.TrimEndingDirectorySeparator(local), StringComparison.OrdinalIgnoreCase))
+            return current;
+
+        string bundled = ProjectSettings.GlobalizePath("res://");
+        return Directory.Exists(bundled) ? bundled : Path.GetDirectoryName(OS.GetExecutablePath()) ?? local;
     }
 
     private string ProjectFileStem()
@@ -1076,6 +1231,7 @@ _plannerHint.Visible = !canPlan || (!profit && _multiTargets.Count > 0);
         for (int i = 0; i < machines.Count; i++)
         {
             _manualMachineOpt.AddItem(machines[i].DisplayName);
+            _manualMachineOpt.GetPopup().SetItemTooltip(i, $"Máquina {machines[i].Size} com {machines[i].Ports.Count} porta(s).");
             _manualMachineOpt.SetItemMetadata(i, machines[i].Id);
             if (!string.IsNullOrEmpty(prev) && string.Equals(machines[i].Id, prev, StringComparison.OrdinalIgnoreCase))
                 sel = i;
@@ -1099,6 +1255,8 @@ _plannerHint.Visible = !canPlan || (!profit && _multiTargets.Count > 0);
         for (int i = 0; i < pieces.Count; i++)
         {
             _manualTransportOpt.AddItem(pieces[i].DisplayName);
+            _manualTransportOpt.GetPopup().SetItemTooltip(i,
+                $"Peça do canal {pieces[i].ChannelId} com {pieces[i].SweptLocalCells.Count} célula(s) de hitbox.");
             _manualTransportOpt.SetItemMetadata(i, pieces[i].Id);
             if (!string.IsNullOrEmpty(prev) && string.Equals(pieces[i].Id, prev, StringComparison.OrdinalIgnoreCase))
                 sel = i;
@@ -1256,6 +1414,7 @@ _plannerHint.Visible = !canPlan || (!profit && _multiTargets.Count > 0);
         _targetItemOption.Clear();
         _profitFocusItemOption.Clear();
         _profitFocusItemOption.AddItem("Foco: Automático (Item Mais Lucrativo)");
+        _profitFocusItemOption.GetPopup().SetItemTooltip(0, "Deixa o otimizador escolher quais produtos finais priorizar pelo lucro.");
         _profitFocusItemOption.SetItemMetadata(0, "");
 
         var items = _session.Catalog.Items.Values.OrderBy(i => i.DisplayName, StringComparer.OrdinalIgnoreCase).ToList();
@@ -1265,9 +1424,11 @@ _plannerHint.Visible = !canPlan || (!profit && _multiTargets.Count > 0);
         for (int i = 0; i < items.Count; i++)
         {
             _targetItemOption.AddItem($"{items[i].DisplayName} ({items[i].Id})");
+            _targetItemOption.GetPopup().SetItemTooltip(i, $"Usa {items[i].DisplayName} como item final da meta. Canal {items[i].ChannelId}.");
             _targetItemOption.SetItemMetadata(i, items[i].Id);
 
             _profitFocusItemOption.AddItem($"Foco: {items[i].DisplayName} ({CompactNumberParser.FormatCostSummary(items[i].UnitValue, items[i].ResourceValues, showZeroMoney: true)})");
+            _profitFocusItemOption.GetPopup().SetItemTooltip(i + 1, $"Direciona a busca de lucro para a produção de {items[i].DisplayName}.");
             _profitFocusItemOption.SetItemMetadata(i + 1, items[i].Id);
 
             if (!string.IsNullOrEmpty(currentTarget) &&
@@ -1281,6 +1442,30 @@ _plannerHint.Visible = !canPlan || (!profit && _multiTargets.Count > 0);
 
         if (items.Count > 0) _targetItemOption.Selected = targetIdx;
         _profitFocusItemOption.Selected = profitIdx;
+        PopulateMinimumMachines();
+    }
+
+    private void PopulateMinimumMachines()
+    {
+        if (!_minimumMachinesEdit.HasFocus())
+            _minimumMachinesEdit.Text = string.Join("\n", _session.MinimumActiveMachines
+                .Select(entry => $"{entry.MachineId}: {entry.Count}"));
+    }
+
+    private bool TrySaveMinimumMachineGoals()
+    {
+        try
+        {
+            var counts = InventoryTextParser.ParseMachineInventory(_minimumMachinesEdit.Text, _session.Catalog,
+                requireRegisteredMachines: true);
+            _session.ConfigureMinimumActiveMachines(counts.Select(entry => new ActiveMachineMinimum(entry.Key, entry.Value)).ToArray());
+            return true;
+        }
+        catch (Exception ex) when (ex is FormatException or OverflowException)
+        {
+            _statusLabel.Text = ex is OverflowException ? "Quantidade mínima excede o limite de inteiro." : ex.Message;
+            return false;
+        }
     }
 
     private void RunOptimizationAsync(bool showResult)
@@ -1288,6 +1473,9 @@ _plannerHint.Visible = !canPlan || (!profit && _multiTargets.Count > 0);
         if (_btnOptimize.Disabled) return;
 
         bool isProfitMode = _plannerModeOption.Selected == 1;
+        if (isProfitMode && !TrySaveMinimumMachineGoals()) return;
+        var snapshot = _session.CreateOptimizationSnapshot(
+            includeExistingLayout: isProfitMode && _session.MinimumActiveMachines.Count > 0);
         var placementOpt = new PlacementOptions { UseRepeatableModules = _useModulesCheck.ButtonPressed };
 
         if (isProfitMode)
@@ -1318,7 +1506,7 @@ _plannerHint.Visible = !canPlan || (!profit && _multiTargets.Count > 0);
                         inventoryOnly: invOnly,
                         focusItemId: string.IsNullOrWhiteSpace(focusItem) ? null : focusItem);
 
-                    return _session.ComputePlotProfitSnapshot(profitReq, placementOpt);
+                    return snapshot.ComputePlotProfitSnapshot(profitReq, placementOpt);
                 },
                 _session.ApplyPlotProfitReport, showResult);
             return;
@@ -1328,7 +1516,7 @@ _plannerHint.Visible = !canPlan || (!profit && _multiTargets.Count > 0);
         var objective = ReadProductionObjective();
 
         _ = CalculateAndShowAsync(
-            () => _session.ComputeOptimizationSnapshot(targets, objective, placementOpt),
+            () => snapshot.ComputeOptimizationSnapshot(targets, objective, placementOpt),
             report => _session.ApplyOptimizationReport(report, markAsUnsaved: showResult), showResult);
     }
 
@@ -1441,6 +1629,58 @@ private void ApplyResourceControlsToActiveRun()
         _statusLabel.Text = $"Log da otimização copiado ({lines} linhas) para o Ctrl+V.";
     }
 
+    private static string ResolveOptimizeLogFilePath() =>
+        global::Godot.ProjectSettings.GlobalizePath(LastOptimizeLogPath);
+
+    private static (string Tail, int TotalLines) ExtractLogTail(string logText, int maxTailLines = 250)
+    {
+        if (string.IsNullOrEmpty(logText)) return (string.Empty, 0);
+        var lines = logText.Split('\n');
+        int total = lines.Length;
+        if (total > 0 && lines[^1].Length == 0) total--;
+        if (total <= maxTailLines)
+            return (logText, total);
+        return (string.Join('\n', lines, total - maxTailLines, maxTailLines), total);
+    }
+
+    private void SavePersistedOptimizeLog(string logText)
+    {
+        // Persiste o último log completo em disco para sobreviver a reinícios do app.
+        if (string.IsNullOrWhiteSpace(logText)) return;
+        try
+        {
+            string fullPath = ResolveOptimizeLogFilePath();
+            string? dir = Path.GetDirectoryName(fullPath);
+            if (!string.IsNullOrEmpty(dir))
+                Directory.CreateDirectory(dir);
+            File.WriteAllText(fullPath, logText, System.Text.Encoding.UTF8);
+        }
+        catch (Exception ex)
+        {
+            GD.PushWarning($"Não foi possível salvar o log da otimização: {ex.Message}");
+        }
+    }
+
+    private void LoadPersistedOptimizeLog()
+    {
+        try
+        {
+            string fullPath = ResolveOptimizeLogFilePath();
+            if (!File.Exists(fullPath)) return;
+            string text = File.ReadAllText(fullPath, System.Text.Encoding.UTF8);
+            if (string.IsNullOrWhiteSpace(text)) return;
+            _lastOptimizeLogText = text;
+            RefreshOptimizeLogUi(force: true);
+            if (_optimizeLogBox is not null)
+                _optimizeLogBox.Folded = true;
+            RefreshPlannerAction();
+        }
+        catch (Exception ex)
+        {
+            GD.PushWarning($"Não foi possível carregar o último log da otimização: {ex.Message}");
+        }
+    }
+
     private void RefreshOptimizeLogUi(bool force = false)
     {
         if (_optimizeLogText is null || _optimizeLogBox is null) return;
@@ -1462,6 +1702,13 @@ private void ApplyResourceControlsToActiveRun()
 
             if (wasNearBottom)
                 CallDeferred(nameof(ScrollOptimizeLogToBottom));
+        }
+        else if (force && !string.IsNullOrEmpty(_lastOptimizeLogText))
+        {
+            var (tail, totalLines) = ExtractLogTail(_lastOptimizeLogText, maxTailLines: 250);
+            _optimizeLogText.Text = tail;
+            _optimizeLogBox.Title = $"Log do otimizador ({totalLines})";
+            _optimizeLogBox.Visible = true;
         }
     }
 
@@ -1531,6 +1778,7 @@ private void ApplyResourceControlsToActiveRun()
             string finalTime = FormatElapsed(_optimizeStopwatch.Elapsed);
             run.Log($"DONE em {finalTime}");
             _lastOptimizeLogText = run.BuildLogText();
+            SavePersistedOptimizeLog(_lastOptimizeLogText);
             RefreshOptimizeLogUi(force: true);
             // O resultado pertence à revisão que iniciou o cálculo. A sessão pode mudar enquanto ele roda.
             if (_sessionRevision != revision)
@@ -1570,6 +1818,7 @@ private void ApplyResourceControlsToActiveRun()
             string finalTime = FormatElapsed(_optimizeStopwatch.Elapsed);
             run.Log($"CANCELLED após {finalTime}");
             _lastOptimizeLogText = run.BuildLogText();
+            SavePersistedOptimizeLog(_lastOptimizeLogText);
             RefreshOptimizeLogUi(force: true);
             if (_optimizeTimerLabel is not null)
             {
@@ -1586,6 +1835,7 @@ private void ApplyResourceControlsToActiveRun()
             string finalTime = FormatElapsed(_optimizeStopwatch.Elapsed);
             run.Log($"ERROR após {finalTime}: {ex.Message}");
             _lastOptimizeLogText = run.BuildLogText();
+            SavePersistedOptimizeLog(_lastOptimizeLogText);
             RefreshOptimizeLogUi(force: true);
             GD.PushError(ex.ToString());
             if (_optimizeTimerLabel is not null)
@@ -1613,7 +1863,7 @@ private void ApplyResourceControlsToActiveRun()
         {
             string finalPath = path.EndsWith(".json", StringComparison.OrdinalIgnoreCase) ? path : $"{path}.fopt.json";
             _session.SaveProjectToFile(finalPath);
-            RememberWorkspace(_session.CurrentFilePath);
+            RememberWorkspace(_session.CurrentFilePath, rememberDirectory: true);
         }
         catch (Exception ex) { _statusLabel.Text = $"Erro ao salvar: {ex.Message}"; }
     }
@@ -1643,7 +1893,7 @@ private void ApplyResourceControlsToActiveRun()
         }
     }
 
-    private bool TryLoadProject(string path)
+    private bool TryLoadProject(string path, bool rememberDirectory = false)
     {
         try
         {
@@ -1654,7 +1904,7 @@ private void ApplyResourceControlsToActiveRun()
             SyncControlsFromSession();
             RefreshInspectorText();
             RefocusCameraRequested?.Invoke();
-            RememberWorkspace(_session.CurrentFilePath);
+            RememberWorkspace(_session.CurrentFilePath, rememberDirectory: rememberDirectory);
             return true;
         }
         catch (Exception ex)
@@ -1664,10 +1914,12 @@ private void ApplyResourceControlsToActiveRun()
         }
     }
 
-    private void RememberWorkspace(string? projectFile, string? presetId = null)
+    private void RememberWorkspace(string? projectFile, string? presetId = null, bool rememberDirectory = false)
     {
         _preferences.SetValue("workspace", "project_file", projectFile ?? "");
         _preferences.SetValue("workspace", "preset_id", presetId ?? "");
+        if (rememberDirectory && Path.GetDirectoryName(projectFile) is { } directory)
+            _preferences.SetValue("workspace", "project_directory", directory);
         if (_preferences.Save(PreferencesPath) != Error.Ok)
             _statusLabel.Text = "O último projeto não pôde ser registrado para a próxima abertura.";
     }
@@ -1679,9 +1931,9 @@ private void ApplyResourceControlsToActiveRun()
         _targetRateSpin.ValueChanged += _ => SavePlannerPreferences();
         _objectiveOption.ItemSelected += _ => SavePlannerPreferences();
         _profitFocusItemOption.ItemSelected += _ => SavePlannerPreferences();
-        _budgetEdit.TextChanged += _ => SavePlannerPreferences();
+        _budgetEdit.TextChanged += _ => _plannerPreferencesTimer.Start();
         _inventoryOnlyCheck.Toggled += _ => SavePlannerPreferences();
-        _inventoryTextEdit.TextChanged += () => SavePlannerPreferences();
+        _inventoryTextEdit.TextChanged += () => _plannerPreferencesTimer.Start();
         _useModulesCheck.Toggled += _ => SavePlannerPreferences();
         _cpuModeOption.ItemSelected += _ => SavePlannerPreferences();
         _cpuThreadsSpin.ValueChanged += _ => SavePlannerPreferences();
@@ -1691,6 +1943,7 @@ private void ApplyResourceControlsToActiveRun()
     private void SavePlannerPreferences()
     {
         if (_restoringPlannerPrefs) return;
+        _plannerPreferencesTimer.Stop();
         string targetId = _targetItemOption.ItemCount > 0 && _targetItemOption.Selected >= 0
             ? _targetItemOption.GetItemMetadata(_targetItemOption.Selected).AsString()
             : "";
@@ -1814,11 +2067,12 @@ private void ApplyResourceControlsToActiveRun()
         }
     }
 
-    private void ToggleViewMode()
+    private void ToggleViewMode() => SetViewMode2D(_btnToggle2D3D.Text.Contains("3D"));
+
+    private void SetViewMode2D(bool enable2D)
     {
-        bool switchTo2D = _btnToggle2D3D.Text.Contains("3D");
-        _btnToggle2D3D.Text = switchTo2D ? "Vista 2D" : "Vista 3D";
-        ViewMode2DToggled?.Invoke(switchTo2D);
+        _btnToggle2D3D.Text = enable2D ? "Vista 2D" : "Vista 3D";
+        ViewMode2DToggled?.Invoke(enable2D);
     }
 
     private void RefreshFromSession()
@@ -1841,14 +2095,98 @@ private void ApplyResourceControlsToActiveRun()
         _plotTab.RefreshFromSession();
         _factoryRulesTab.Refresh();
         PopulateManualMachineDropdown();
+        SyncBuildGuideFromSession();
         RefreshInspectorText();
         _reportText.Text = BuildFormattedReport();
+    }
+
+    public void SyncCameraCompass(Basis cameraBasis, bool is2D, float flySpeed) =>
+        _compassWidget?.SyncCamera(cameraBasis, is2D, flySpeed);
+
+    public void UpdateHoverCoordinate(GridCoord3D? hoveredCell, GridCoord3D? referenceCell) =>
+        _compassWidget?.UpdateHoverCoordinate(hoveredCell, referenceCell);
+
+    public bool TryStepBuildGuide(int delta) => _buildGuidePanel?.StepDelta(delta) ?? false;
+
+    public bool TrySaveActiveCatalogForm() => (WorkspacePage)_tabs.CurrentTab switch
+    {
+        WorkspacePage.Items => _catalogTabs.TrySaveItem(),
+        WorkspacePage.Machines => _catalogTabs.TrySaveMachine(),
+        WorkspacePage.Recipes => _catalogTabs.TrySaveRecipe(),
+        WorkspacePage.Transport => _transportTab.TrySaveTransport(),
+        _ => false
+    };
+
+    private void SyncRenderSettingsFromGuide()
+    {
+        _renderSettings = _renderSettings with
+        {
+            BuildGuide = _buildGuidePanel?.CurrentRenderState,
+            HighlightItemId = _buildGuidePanel?.HighlightItemId
+        };
+        RenderSettingsChanged?.Invoke(_renderSettings);
+    }
+
+    private void FocusOnBoundingBox(BoundingBox3D bounds)
+    {
+        var center = new Vector3(
+            bounds.Min.X + bounds.Size.X * 0.5f,
+            bounds.Min.Y + bounds.Size.Y * 0.5f,
+            bounds.Min.Z + bounds.Size.Z * 0.5f);
+        float diag = Mathf.Sqrt(
+            bounds.Size.X * bounds.Size.X +
+            bounds.Size.Y * bounds.Size.Y +
+            bounds.Size.Z * bounds.Size.Z);
+        float radius = Mathf.Max(6.0f, diag * 0.68f);
+        FocusBoundsCameraRequested?.Invoke(center, radius);
+    }
+
+    private string BuildGuideProjectKey()
+    {
+        string raw = string.IsNullOrWhiteSpace(_session.CurrentFilePath)
+            ? $"name:{_session.ActiveProfileName}"
+            : _session.CurrentFilePath;
+        return Regex.Replace(raw.ToLowerInvariant(), @"[^a-z0-9_]+", "_").Trim('_');
+    }
+
+    private void SaveBuildGuideProgress(string signature, int stepIndex, bool active)
+    {
+        _preferences.SetValue("build_guide", BuildGuideProjectKey(), $"{signature}|{stepIndex}|{(active ? 1 : 0)}");
+        _preferences.Save(PreferencesPath);
+    }
+
+    private (string Signature, int StepIndex, bool Active)? LoadBuildGuideProgress()
+    {
+        string key = BuildGuideProjectKey();
+        if (!_preferences.HasSectionKey("build_guide", key)) return null;
+        string raw = _preferences.GetValue("build_guide", key, "").AsString();
+        var parts = raw.Split('|');
+        if (parts.Length != 3 || !int.TryParse(parts[1], out int stepIdx)) return null;
+        return (parts[0], stepIdx, parts[2] == "1");
+    }
+
+    private void SyncBuildGuideFromSession()
+    {
+        if (_buildGuidePanel is null) return;
+        _buildGuidePanel.SyncLayout(_session.ActiveLayout, _session.Catalog, LoadBuildGuideProgress());
+        _renderSettings = _renderSettings with
+        {
+            BuildGuide = _buildGuidePanel.CurrentRenderState,
+            HighlightItemId = _buildGuidePanel.HighlightItemId
+        };
+        RenderSettingsChanged?.Invoke(_renderSettings);
     }
 
     private void RefreshInspectorText()
     {
         var sb = new StringBuilder();
         var layout = _session.ActiveLayout;
+        if (_session.SelectedMapEntities.Count > 1)
+        {
+            _inspectorText.Text = $"[b]{_session.SelectedMapEntities.Count} peças selecionadas[/b]\n" +
+                string.Join("\n", _session.SelectedMapEntities);
+            return;
+        }
 
         if (!string.IsNullOrEmpty(_session.SelectedEntityId) &&
             layout is not null &&
@@ -1863,6 +2201,13 @@ private void ApplyResourceControlsToActiveRun()
                     sb.AppendLine($"Receita(s): [b]{string.Join(" + ", mi.AssignedRecipeIds)}[/b]");
 
                 var ports = mi.GetExternalPorts();
+                if (mi.Definition.OutputPriority.Count > 1)
+                {
+                    string mode = mi.Definition.OutputDistribution == OutputDistribution.RoundRobin ? "Alternância" : "Prioridade";
+                    var order = TransportTopology.OrderMachineOutputs(layout, mi, ports);
+                    sb.AppendLine($"{mode} · " + string.Join(" → ", order.Select(p =>
+                        $"{p.Definition.Id} {p.WorldCell} {TransportEditorTab.FaceName(p.WorldFace)}")));
+                }
                 sb.AppendLine($"Portas ({ports.Count}): " + string.Join(", ", ports.Select(p => $"{p.Definition.Id}({p.Definition.Direction}/{p.WorldFace}/{p.Definition.ChannelId})")));
             }
             _inspectorText.Text = sb.ToString();
@@ -1897,6 +2242,7 @@ if (!string.IsNullOrEmpty(_session.SelectedEntityId) && layout is not null)
             var routes = (routeIds.Count > 0 ? routeIds : _currentPick.RouteNetIds)
                 .Where(id => layout.Routes.ContainsKey(id))
                 .Select(id => layout.Routes[id])
+                .Where(route => route.Cells.Any(segment => segment.Cell == cell))
                 .ToList();
 
             if (routes.Count > 0)
@@ -1911,18 +2257,28 @@ if (!string.IsNullOrEmpty(_session.SelectedEntityId) && layout is not null)
                 double totalUnits = routes.Sum(route => route.UnitsPerSecond);
                 string pieceTag = string.IsNullOrEmpty(seg.PieceId) ? "" : $" · Peça: [b]{seg.PieceId}[/b]";
                 sb.AppendLine($"[b][color=#38bdf8]Transporte em {cell}[/color][/b] · {kindLabel}");
-                sb.AppendLine($"Item: [b]{first.ItemId}[/b] ({first.ChannelId}) · Planejado: {totalVolumes:0.##} vol/s · {totalUnits:0.##} un/s");
+                var items = string.Join(", ", routes.Select(route => route.ItemId).Distinct(StringComparer.OrdinalIgnoreCase));
+                sb.AppendLine($"Itens: [b]{items}[/b] ({first.ChannelId}) · Planejado: {totalVolumes:0.##} vol/s · {totalUnits:0.##} un/s");
                 if (seg.OutputIndex.HasValue && seg.PieceId is { } pieceId &&
                     _session.Catalog.TransportPieces.TryGetValue(pieceId, out var piece))
                 {
+                    if (piece.Connections is { Outputs.Count: > 1 } connections &&
+                        seg.PieceHeading is { } heading && seg.PieceOrigin is { } origin)
+                    {
+                        string mode = connections.Distribution == OutputDistribution.RoundRobin ? "Alternância" : "Prioridade";
+                        var order = TransportTopology.OrderTransportOutputs(layout, piece, heading)
+                            .Select(i => connections.Outputs[i]);
+                        sb.AppendLine($"{mode} · " + string.Join(" → ", order.Select(p =>
+                            $"{origin + TransportPieceDef.OrientOffset(p.ExitCell, heading)} {TransportEditorTab.FaceName(TransportPieceDef.OrientFace(p.Face, heading))}")));
+                    }
                     var ports = new HashSet<string>();
                     foreach (var route in routes)
                     {
                         var segment = route.Cells.FirstOrDefault(c => c.Cell == cell);
                         if (segment.PieceEntryCell == cell && segment.PieceEntryDirection is { } incoming)
                             ports.Add($"Entrada {TransportEditorTab.FaceName(incoming.Opposite())}");
-                        if (piece.GetUsedOutput(segment) is { } output)
-                            ports.Add($"Saída {TransportEditorTab.FaceName(output.Face)}");
+                        if (piece.GetUsedOutput(_session.LatestValidation?.ResolveExit(route.NetId, segment) ?? segment) is { } output)
+                            ports.Add($"Saída {TransportEditorTab.FaceName(output.Face)} em {output.Cell}");
                     }
                     sb.AppendLine($"{(ports.Count > 0 ? string.Join(" · ", ports) : "Sem porta usada nesta célula")}{pieceTag} · Rotas: {routes.Count}");
                 }
@@ -1960,6 +2316,9 @@ if (!string.IsNullOrEmpty(_session.SelectedEntityId) && layout is not null)
 
             if (pr.IsFeasible)
             {
+                if (pr.VerifiedActiveMachines.Count > 0)
+                    sb.AppendLine("• Em produção confirmada: [b]" + string.Join(", ", pr.VerifiedActiveMachines.Select(active =>
+                        $"{active.Count} × {_session.Catalog.Machines.GetValueOrDefault(active.MachineId)?.DisplayName ?? active.MachineId}")) + "[/b]");
                 sb.AppendLine($"• Módulos: {pr.ModuleCopiesPlaced}x | Uso da Plot: {pr.SpaceUtilizationPercent:F1}%");
                 string rem = pr.RemainingBudget.HasValue ? $" | Sobra: ${CompactNumberParser.FormatCompact(pr.RemainingBudget.Value)}" : "";
                 string pb = pr.PaybackMinutes > 0 ? $" | Payback: {pr.PaybackMinutes:F2} min" : "";

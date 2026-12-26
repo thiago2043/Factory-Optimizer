@@ -145,7 +145,7 @@ public sealed partial class PlotProfitOptimizer
                 candidate.SoldRates.Any(p => System.Math.Abs(throughput.SoldRates.GetValueOrDefault(p.Key) - p.Value * actualScale) > Eps))
                 continue;
 
-            var plan = BuildProductionPlanFromThroughput(proposed, throughput);
+            var plan = BuildProductionPlanFromThroughput(catalog, proposed, throughput);
             if (plan.Allocations.GroupBy(a => a.RecipeId).Any(g => System.Math.Abs(g.Sum(a => a.CyclesPerSecond) -
                 actualScale * production.Allocations.Where(a => a.RecipeId == g.Key).Sum(a => a.CyclesPerSecond)) > Eps))
                 continue;

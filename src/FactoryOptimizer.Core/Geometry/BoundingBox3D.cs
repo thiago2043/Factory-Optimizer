@@ -1,8 +1,8 @@
 namespace FactoryOptimizer.Core.Geometry;
 
 /// <summary>
-/// Value Object imutÃ¡vel que representa um volume alinhado aos eixos (AABB inteiro).
-/// O intervalo ocupado Ã© [Min, MaxExclusive), ou seja, Min incluso e MaxExclusive excluso.
+/// Value Object imutável que representa um volume alinhado aos eixos (AABB inteiro).
+/// O intervalo ocupado é [Min, MaxExclusive), ou seja, Min incluso e MaxExclusive excluso.
 /// </summary>
 public readonly record struct BoundingBox3D
 {
@@ -12,22 +12,22 @@ public readonly record struct BoundingBox3D
     /// <summary>Limite superior exclusivo da caixa (Min + Size).</summary>
     public GridCoord3D MaxExclusive => Min + Size;
 
-    /// <summary>Ãrea da projeÃ§Ã£o no chÃ£o (plano XZ).</summary>
+    /// <summary>Área da projeção no chão (plano XZ).</summary>
     public long FootprintArea => (long)Size.X * Size.Z;
 
-    /// <summary>Volume total em cÃ©lulas (voxels).</summary>
+    /// <summary>Volume total em células (voxels).</summary>
     public long Volume => (long)Size.X * Size.Y * Size.Z;
 
     public BoundingBox3D(GridCoord3D min, GridCoord3D size)
     {
         if (size.X <= 0 || size.Y <= 0 || size.Z <= 0)
-            throw new ArgumentOutOfRangeException(nameof(size), "As dimensÃµes de uma BoundingBox3D devem ser positivas.");
+            throw new ArgumentOutOfRangeException(nameof(size), "As dimensões de uma BoundingBox3D devem ser positivas.");
 
         Min = min;
         Size = size;
     }
 
-    /// <summary>Verifica se uma cÃ©lula pertence a este volume.</summary>
+    /// <summary>Verifica se uma célula pertence a este volume.</summary>
     public bool Contains(GridCoord3D cell)
     {
         var max = MaxExclusive;
@@ -47,8 +47,8 @@ public readonly record struct BoundingBox3D
     }
 
     /// <summary>
-    /// Verifica sobreposiÃ§Ã£o volumÃ©trica real.
-    /// Caixas apenas encostadas face-a-face NÃƒO colidem (permite acoplamento direto entre mÃ¡quinas).
+    /// Verifica sobreposição volumétrica real.
+    /// Caixas apenas encostadas face-a-face NÃO colidem (permite acoplamento direto entre máquinas).
     /// </summary>
     public bool Intersects(BoundingBox3D other)
     {

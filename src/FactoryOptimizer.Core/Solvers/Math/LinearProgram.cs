@@ -1,13 +1,13 @@
 namespace FactoryOptimizer.Core.Solvers.Math;
 
-/// <summary>Sentido da funÃ§Ã£o objetivo de um Programa Linear.</summary>
+/// <summary>Sentido da função objetivo de um Programa Linear.</summary>
 public enum OptimizationSense
 {
     Minimize = 0,
     Maximize = 1
 }
 
-/// <summary>Tipo de restriÃ§Ã£o linear: <=, == ou >=.</summary>
+/// <summary>Tipo de restrição linear: <=, == ou >=.</summary>
 public enum ConstraintSense
 {
     LessOrEqual    = 0,
@@ -15,7 +15,7 @@ public enum ConstraintSense
     GreaterOrEqual = 2
 }
 
-/// <summary>Estado matemÃ¡tico retornado pelo solver LP.</summary>
+/// <summary>Estado matemático retornado pelo solver LP.</summary>
 public enum SimplexStatus
 {
     Optimal               = 0,
@@ -24,7 +24,7 @@ public enum SimplexStatus
     IterationLimitReached = 3
 }
 
-/// <summary>Representa uma restriÃ§Ã£o linear do tipo: sum(coef_j * x_j) [<=, ==, >=] RightHandSide.</summary>
+/// <summary>Representa uma restrição linear do tipo: sum(coef_j * x_j) [<=, ==, >=] RightHandSide.</summary>
 public sealed class LinearConstraint
 {
     private readonly Dictionary<int, double> _coefficients;
@@ -55,8 +55,8 @@ public sealed class LinearConstraint
 }
 
 /// <summary>
-/// Modelo orientado a objetos de um Programa Linear padrÃ£o (com variÃ¡veis x_j >= 0).
-/// Encapsula variÃ¡veis, funÃ§Ã£o objetivo e restriÃ§Ãµes de forma limpa e tipada.
+/// Modelo orientado a objetos de um Programa Linear padrão (com variáveis x_j >= 0).
+/// Encapsula variáveis, função objetivo e restrições de forma limpa e tipada.
 /// </summary>
 public sealed class LinearProgram
 {
@@ -75,7 +75,7 @@ public sealed class LinearProgram
         Sense = sense;
     }
 
-    /// <summary>Adiciona uma variÃ¡vel contÃ­nua nÃ£o-negativa (x >= 0) e retorna seu Ã­ndice.</summary>
+    /// <summary>Adiciona uma variável contínua não-negativa (x >= 0) e retorna seu índice.</summary>
     public int AddVariable(string name, double objectiveCoefficient = 0.0)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
@@ -88,20 +88,20 @@ public sealed class LinearProgram
         return index;
     }
 
-    /// <summary>Adiciona uma restriÃ§Ã£o linear validando os Ã­ndices de variÃ¡veis.</summary>
+    /// <summary>Adiciona uma restrição linear validando os índices de variáveis.</summary>
     public void AddConstraint(string name, IReadOnlyDictionary<int, double> coefficients, ConstraintSense sense, double rightHandSide)
     {
         foreach (var varIndex in coefficients.Keys)
         {
             if (varIndex < 0 || varIndex >= _variableNames.Count)
-                throw new ArgumentOutOfRangeException(nameof(coefficients), $"Ãndice de variÃ¡vel invÃ¡lido: {varIndex}.");
+                throw new ArgumentOutOfRangeException(nameof(coefficients), $"Índice de variável inválido: {varIndex}.");
         }
 
         _constraints.Add(new LinearConstraint(name, coefficients, sense, rightHandSide));
     }
 }
 
-/// <summary>Resultado imutÃ¡vel retornado por um solver de ProgramaÃ§Ã£o Linear.</summary>
+/// <summary>Resultado imutável retornado por um solver de Programação Linear.</summary>
 public sealed class SimplexResult
 {
     public SimplexStatus Status { get; }
@@ -119,8 +119,8 @@ public sealed class SimplexResult
 }
 
 /// <summary>
-/// Contrato (PadrÃ£o Strategy) para qualquer solver de ProgramaÃ§Ã£o Linear.
-/// Permite trocar facilmente o Simplex em C# por um solver externo no futuro sem alterar o domÃ­nio.
+/// Contrato (Padrão Strategy) para qualquer solver de Programação Linear.
+/// Permite trocar facilmente o Simplex em C# por um solver externo no futuro sem alterar o domínio.
 /// </summary>
 public interface ILinearProgramSolver
 {

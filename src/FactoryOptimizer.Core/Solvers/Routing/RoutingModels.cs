@@ -16,7 +16,8 @@ public sealed record RouteNetRequest(
     TagSet? ItemTags = null,
     PackageContents? Package = null,
     IReadOnlyList<WorldPort>? SourcePortOptions = null,
-    IReadOnlyList<WorldPort>? TargetPortOptions = null)
+    IReadOnlyList<WorldPort>? TargetPortOptions = null,
+    bool PreferPackedDelivery = false)
 {
     public int SourceUnitsPerVolume => Package?.Quantity ?? 1;
     public double VolumeRate(int unitsPerVolume) => RequiredRatePerSecond * SourceUnitsPerVolume / unitsPerVolume;
@@ -29,6 +30,7 @@ public sealed record RoutingOptions
 {
     public int MaxNegotiationIterations { get; init; } = 40;
     public int MaxNodeExpansionsPerNet { get; init; } = 45_000;
+    public bool AllowIntermediateRoutingLayers { get; init; }
 
     public double StepCost { get; init; } = 1.0;
     public double TurnPenalty { get; init; } = 0.6;
@@ -63,6 +65,24 @@ public sealed record RoutingOptions
     public double BeltSpeedCellsPerSecond { get; init; } = 4.0;
     public double ObjectCapPenaltyWeight { get; init; } = 0.25;
     public double InTransitItemPenaltyWeight { get; init; } = 0.04;
+
+    /// <summary>
+    /// IDs de máquinas cuja travessia interna (MachineBypass) está proibida nesta rodada de roteamento,
+    /// mantendo suas portas visíveis para checagens de prioridade e colisão.
+    /// </summary>
+    public IReadOnlySet<string>? ForbiddenBypassMachineIds { get; init; }
+
+    /// <summary>
+    /// Células reservadas para rotas de transporte futuras ou já comprometidas, consideradas na checagem
+    /// de prioridade FirstCompatible para impedir desvios em saídas secundárias.
+    /// </summary>
+    public IReadOnlySet<GridCoord3D>? ReservedFutureTransportCells { get; init; }
+
+    /// <summary>
+    /// Desativa o aborto precoce por tempo/conflitos moderados na negociação (útil em zonas isoladas
+    /// onde 1 iteração adicional já resolve os conflitos residuais do passo 1).
+    /// </summary>
+    public bool DisableNegotiationFastFail { get; init; }
 
     public static RoutingOptions FromPhysics(PhysicsConfig physics) => new()
     {

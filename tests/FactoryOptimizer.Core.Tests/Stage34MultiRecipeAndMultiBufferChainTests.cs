@@ -13,6 +13,7 @@ namespace FactoryOptimizer.Core.Tests;
 public sealed class Stage34MultiRecipeAndMultiBufferChainTests
 {
     [Fact]
+    [Trait("Category", "Integration")]
     public void SharedFurnaceAndDualBufferAssembler_KeepBothBuffersReachableOnGround_AndNoMissingIntermediates()
     {
         var catalog = new FactoryCatalog();

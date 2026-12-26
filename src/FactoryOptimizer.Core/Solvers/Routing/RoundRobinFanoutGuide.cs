@@ -1,6 +1,7 @@
 using FactoryOptimizer.Core.Domain;
 using FactoryOptimizer.Core.Geometry;
 using FactoryOptimizer.Core.Layout;
+using FactoryOptimizer.Core.Rules;
 
 namespace FactoryOptimizer.Core.Solvers.Routing;
 
@@ -234,11 +235,12 @@ internal static class RoundRobinFanoutGuide
         var neighbors = new GridCoord3D[conn.Outputs.Count];
         var faces = new Direction3D[conn.Outputs.Count];
         var sights = new int?[conn.Outputs.Count];
+        bool needsBelt = FactoryRuleEvaluator.RequiresBeltInput(layout, piece.Id, heading, piece.Tags);
 
         for (int oi = 0; oi < conn.Outputs.Count; oi++)
         {
             var o = conn.Outputs[oi];
-            var outCell = origin + TransportPieceDef.OrientOffset(o.Cell, heading);
+            var outCell = origin + TransportPieceDef.OrientOffset(o.ExitCell, heading);
             var outFace = TransportPieceDef.OrientFace(o.Face, heading);
             var neighbor = outCell.Step(outFace);
             neighbors[oi] = neighbor;
@@ -251,7 +253,7 @@ internal static class RoundRobinFanoutGuide
                 continue;
             if (allowDirectTargetOnActiveOutput &&
                 portLookup.TryGetValue((neighbor, outFace.Opposite()), out var ports) &&
-                ports.Any(p => p.Definition.Direction != PortDirection.Output))
+                ports.Any(p => p.Definition.Direction != PortDirection.Output && (!needsBelt || p.Definition.IsBeltInput)))
             {
                 if (activeOutputIndex == oi)
                     continue;

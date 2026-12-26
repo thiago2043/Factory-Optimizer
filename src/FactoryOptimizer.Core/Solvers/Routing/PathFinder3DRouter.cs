@@ -17,6 +17,7 @@ public sealed class PathFinder3DRouter : IRoutingSolver
     private static readonly AsyncLocal<Dictionary<(string OwnerId, string ItemId), (double TotalRate, int TargetCount)>?> ActiveFanoutGroups = new();
     private static readonly AsyncLocal<Dictionary<string, RoundRobinFanoutGuide.NetSplitPlan>?> ActiveSplitPlans = new();
     private static readonly AsyncLocal<HashSet<string>?> ActiveRoundRobinPieceIds = new();
+    private static readonly AsyncLocal<HashSet<string>?> ActivePackCollectors = new();
     private static volatile IReadOnlyDictionary<string, string> _lastGlobalDiag = new Dictionary<string, string>();
     public static IReadOnlyDictionary<string, string> LastNetDiagnostics =>
         LastDiagStore.Value ?? _lastGlobalDiag;
@@ -33,11 +34,21 @@ public sealed class PathFinder3DRouter : IRoutingSolver
         GridCoord3D Cell, Direction3D IncomingDir, bool CanTurn = false, bool MustTurn = false, bool HorizontalTurnsOnly = false,
         int UnitsPerVolume = 1,
         int? MaxDropSightHeight = null,
-        int SplitterDepth = 0)
+        int SplitterDepth = 0, bool RequiresBelt = false,
+        FactoryRuleEvaluator.DropSightRules? DropRules = null, int Fallen = 0,
+        int MaxHorizontalSight = 1, bool IsHorizontalAirGap = false)
     {
         public bool CanExitTowards(Direction3D direction) => direction == IncomingDir
             ? !MustTurn
-            : CanTurn && direction != IncomingDir.Opposite() && (!HorizontalTurnsOnly || !direction.IsVertical());
+            : !IsHorizontalAirGap && CanTurn && direction != IncomingDir.Opposite() && (!HorizontalTurnsOnly || !direction.IsVertical());
+
+        public bool AllowsDrop(int remaining, string? receiverId, TagSet? receiverTags = null, int dropReceiveBonus = 0)
+        {
+            int? limit = DropRules is null
+                ? (MaxDropSightHeight is int h ? h + dropReceiveBonus : null)
+                : DropRules.ForReceiver(receiverId, receiverTags, dropReceiveBonus);
+            return limit is null || remaining + Fallen <= limit;
+        }
     }
 
     private readonly record struct TransitionStep(
@@ -123,29 +134,41 @@ public sealed class PathFinder3DRouter : IRoutingSolver
         Direction3D OutputDir,
         GridCoord3D OutputRel,
         int? MaxDropSightHeight,
-        GridCoord3D[] StepRel);
+        bool RequiresBelt,
+        FactoryRuleEvaluator.DropSightRules? DropRules,
+        GridCoord3D[] StepRel,
+        int MaxHorizontalSight = 1);
 
     private sealed class PreparedInputEntry
     {
         public readonly TransportPieceDef Piece;
         public readonly Direction3D Heading;
         public readonly GridCoord3D InputRel;
+        public readonly GridCoord3D ContactRel;
+        public readonly bool BeltInput;
         public readonly GridCoord3D[] SweptRel;
         public readonly PreparedOutput[] Outputs;
         public readonly bool IsFirstCompat;
         public readonly bool HorizTurnsOnly;
         public readonly bool IsAirSegment;
         public readonly int StackSize;
+        public readonly int InputHorizontalSight;
+        public readonly int DropReceiveBonus;
+        public readonly int ContactDepth;
 
         public PreparedInputEntry(
-            TransportPieceDef piece, Direction3D heading, GridCoord3D inputRel,
+            TransportPieceDef piece, Direction3D heading, GridCoord3D inputRel, GridCoord3D contactRel, bool beltInput,
             GridCoord3D[] sweptRel, PreparedOutput[] outputs,
-            bool isFirstCompat, bool horizTurnsOnly, bool isAirSegment, int stackSize)
+            bool isFirstCompat, bool horizTurnsOnly, bool isAirSegment, int stackSize,
+            int inputHorizontalSight = 1, int dropReceiveBonus = 0, int contactDepth = 0)
         {
-            Piece = piece; Heading = heading; InputRel = inputRel;
+            Piece = piece; Heading = heading; InputRel = inputRel; ContactRel = contactRel; BeltInput = beltInput;
             SweptRel = sweptRel; Outputs = outputs;
             IsFirstCompat = isFirstCompat; HorizTurnsOnly = horizTurnsOnly;
             IsAirSegment = isAirSegment; StackSize = stackSize;
+            InputHorizontalSight = inputHorizontalSight;
+            DropReceiveBonus = dropReceiveBonus;
+            ContactDepth = contactDepth;
         }
     }
 
@@ -171,8 +194,48 @@ public sealed class PathFinder3DRouter : IRoutingSolver
         _ => -1
     };
 
+    private readonly record struct PieceHeadingRules(bool RequiresBelt, int[] OrderedOutputs);
+
+    private static Dictionary<(string PieceId, Direction3D Heading), PieceHeadingRules> BuildPieceRuleCache(
+        FactoryLayout layout, IReadOnlyList<TransportPieceDef> catalog)
+    {
+        var cache = new Dictionary<(string PieceId, Direction3D Heading), PieceHeadingRules>(catalog.Count * 4);
+        for (int i = 0; i < catalog.Count; i++)
+        {
+            var piece = catalog[i];
+            var headings = piece.AllowedHeadings.Count > 0 ? piece.AllowedHeadings : HorizontalHeadings;
+            for (int h = 0; h < headings.Count; h++)
+            {
+                var heading = headings[h];
+                var key = (piece.Id, heading);
+                if (cache.ContainsKey(key)) continue;
+                bool reqBelt = FactoryRuleEvaluator.RequiresBeltInput(layout, piece.Id, heading, piece.Tags);
+                int[] ordered = piece.Connections is not null
+                    ? TransportTopology.OrderTransportOutputs(layout, piece, heading).ToArray()
+                    : Array.Empty<int>();
+                cache[key] = new PieceHeadingRules(reqBelt, ordered);
+            }
+        }
+        return cache;
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    private static PieceHeadingRules GetPieceHeadingRules(
+        FactoryLayout layout, TransportPieceDef piece, Direction3D heading,
+        Dictionary<(string PieceId, Direction3D Heading), PieceHeadingRules>? cache)
+    {
+        if (cache is not null && cache.TryGetValue((piece.Id, heading), out var rules))
+            return rules;
+        bool reqBelt = FactoryRuleEvaluator.RequiresBeltInput(layout, piece.Id, heading, piece.Tags);
+        int[] ordered = piece.Connections is not null
+            ? TransportTopology.OrderTransportOutputs(layout, piece, heading).ToArray()
+            : Array.Empty<int>();
+        return new PieceHeadingRules(reqBelt, ordered);
+    }
+
     private static List<PreparedInputEntry>?[] BuildPreparedConfiguredPieces(
-        FactoryLayout layout, List<TransportPieceDef> activePieces)
+        FactoryLayout layout, List<TransportPieceDef> activePieces,
+        Dictionary<(string PieceId, Direction3D Heading), PieceHeadingRules>? pieceRuleCache)
     {
         var allowedDirections = layout.Ruleset.GetAllowedTransportDirections();
         var byDir = new List<PreparedInputEntry>?[6];
@@ -188,7 +251,9 @@ public sealed class PathFinder3DRouter : IRoutingSolver
             foreach (var heading in headings)
             {
                 var sweptRel = piece.ProjectSweptCells(GridCoord3D.Zero, heading).ToArray();
-                var orderedOutIdx = TransportTopology.OrderTransportOutputs(layout, piece, heading).ToArray();
+                var pRules = GetPieceHeadingRules(layout, piece, heading, pieceRuleCache);
+                bool needsBelt = pRules.RequiresBelt;
+                var orderedOutIdx = pRules.OrderedOutputs;
                 var outList = new List<PreparedOutput>(orderedOutIdx.Length);
                 for (int rank = 0; rank < orderedOutIdx.Length; rank++)
                 {
@@ -196,12 +261,18 @@ public sealed class PathFinder3DRouter : IRoutingSolver
                     var port = settings.Outputs[index];
                     var outDir = TransportPieceDef.OrientFace(port.Face, heading);
                     if (!allowedDirections.Contains(outDir)) continue;
-                    var outRel = TransportPieceDef.OrientOffset(port.Cell, heading);
-                    var stepRelList = new List<GridCoord3D>(sweptRel.Length + 1);
+                    var outRel = TransportPieceDef.OrientOffset(port.ExitCell, heading);
+                    // A face de apoio continua sendo o último bloco da peça. A emissão
+                    // pode ocorrer dentro de uma parede sem criar um bloco de transporte.
+                    var anchor = TransportPieceDef.OrientOffset(port.Cell, heading);
+                    var stepRelList = new List<GridCoord3D>(sweptRel.Length);
                     for (int si = 0; si < sweptRel.Length; si++)
-                        if (sweptRel[si] != outRel) stepRelList.Add(sweptRel[si]);
-                    stepRelList.Add(outRel);
-                    outList.Add(new PreparedOutput(rank, index, outDir, outRel, port.MaxDropSightHeight, stepRelList.ToArray()));
+                        if (sweptRel[si] != anchor) stepRelList.Add(sweptRel[si]);
+                    stepRelList.Add(anchor);
+                    var dropRules = FactoryRuleEvaluator.GetDropSightRules(layout, piece.Id, outDir, port.MaxDropSightHeight, piece.Tags);
+                    outList.Add(new PreparedOutput(rank, index, outDir, outRel,
+                        dropRules is null ? port.MaxDropSightHeight : dropRules.SearchHeight, needsBelt, dropRules, stepRelList.ToArray(),
+                        port.MaxHorizontalSight ?? 1));
                 }
                 if (outList.Count == 0) continue;
                 var outputsArr = outList.ToArray();
@@ -219,8 +290,13 @@ public sealed class PathFinder3DRouter : IRoutingSolver
                         bucket = new List<PreparedInputEntry>(16);
                         byDir[dIdx] = bucket;
                     }
-                    bucket.Add(new PreparedInputEntry(piece, heading, inputRel, sweptRel, outputsArr,
-                        isFirstCompat, horizTurnsOnly, isAirSegment, piece.StackSize));
+                    bool isBelt = piece.IsBeltInputPort(input);
+                    int inHoriz = input.MaxHorizontalSight ?? 1;
+                    for (var contact = input.Cell; piece.OccupiesLocalCell(contact); contact = contact.Step(input.Face))
+                        bucket.Add(new PreparedInputEntry(piece, heading, inputRel, TransportPieceDef.OrientOffset(contact, heading),
+                            isBelt, sweptRel, outputsArr,
+                            isFirstCompat, horizTurnsOnly, isAirSegment, piece.StackSize,
+                            inHoriz, input.DropReceiveBonus, input.Cell.ManhattanDistanceTo(contact)));
                 }
             }
         }
@@ -261,7 +337,6 @@ public sealed class PathFinder3DRouter : IRoutingSolver
 
         var diag = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         LastDiagStore.Value = diag;
-        _lastGlobalDiag = diag;
 
         OptimizationRunContext.ThrowIfCancellationRequested();
         var swRoute = System.Diagnostics.Stopwatch.StartNew();
@@ -269,7 +344,8 @@ public sealed class PathFinder3DRouter : IRoutingSolver
         ActiveSourceNeighbors.Value = null;
         if (nets.Count == 0)
             return new RoutingResult(0, 0, Array.Empty<TransportRoute>(), Array.Empty<string>());
-        ActiveNavGrid.Value = TryCreateNavGrid(layout);
+        var navGrid = TryCreateNavGrid(layout);
+        ActiveNavGrid.Value = navGrid;
         try
         {
         OptimizationRunContext.SetPhase($"Roteando {nets.Count} conexões...");
@@ -353,6 +429,7 @@ public sealed class PathFinder3DRouter : IRoutingSolver
         var fanoutMap = new Dictionary<(string OwnerId, string ItemId), (double TotalRate, int TargetCount)>();
         var splitPlans = new Dictionary<string, RoundRobinFanoutGuide.NetSplitPlan>(StringComparer.OrdinalIgnoreCase);
         var transportCatalogAll = opt.TransportPieces ?? Array.Empty<TransportPieceDef>();
+        var pieceRuleCache = BuildPieceRuleCache(layout, transportCatalogAll);
         foreach (var grp in orderedNets
             .Select(n => (Net: n, OwnerId: layout.GetPlaceableIdsAt(n.SourcePort.WorldCell).FirstOrDefault()))
             .Where(x => x.OwnerId is not null)
@@ -420,6 +497,199 @@ public sealed class PathFinder3DRouter : IRoutingSolver
                 .ToList();
         }
         orderedNets = GroupSplitSiblings(orderedNets);
+        var collectorNets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var group in orderedNets.Where(net => net.PreferPackedDelivery && net.Package is null)
+            .GroupBy(net => (Owner: layout.GetPlaceableIdsAt(net.TargetPort.WorldCell).FirstOrDefault(),
+                net.ItemId, net.EffectiveChannelId)))
+        {
+            if (group.Key.Owner is null || group.Count() < 2) continue;
+            var matching = pieceLookup.Values.Where(piece => piece.ChannelId == group.Key.EffectiveChannelId).ToArray();
+            double looseCapacity = matching.Where(piece => piece.IsFlatHorizontal && piece.StackSize == 1)
+                .Select(piece => piece.MaxRatePerSecond).DefaultIfEmpty(0).Max();
+            double rate = group.Sum(net => net.RequiredRatePerSecond);
+            if (rate <= looseCapacity || !matching.Any(piece => piece.StackSize > 1 && piece.SupportsRates(0, rate / piece.StackSize)))
+                continue;
+            collectorNets.UnionWith(group.Select(net => net.NetId));
+        }
+        ActivePackCollectors.Value = collectorNets;
+
+        static bool SharesCollectorCorridor(RouteNetRequest a, RouteNetRequest b, FactoryLayout layoutRef)
+        {
+            if (!string.Equals(a.ItemId, b.ItemId, StringComparison.OrdinalIgnoreCase))
+                return false;
+            string? targetA = layoutRef.GetPlaceableIdsAt(a.TargetPort.WorldCell).FirstOrDefault();
+            string? targetB = layoutRef.GetPlaceableIdsAt(b.TargetPort.WorldCell).FirstOrDefault();
+            if (targetA is null || !string.Equals(targetA, targetB, StringComparison.OrdinalIgnoreCase))
+                return false;
+            var extA = a.SourcePort.ExternalNeighborCell;
+            var extB = b.SourcePort.ExternalNeighborCell;
+            if (extA.Y != extB.Y)
+                return false;
+            var faceA = a.SourcePort.WorldFace;
+            var faceB = b.SourcePort.WorldFace;
+            if (faceA != faceB && faceA != faceB.Opposite())
+                return false;
+            if (faceA is Direction3D.East or Direction3D.West)
+                return System.Math.Abs(extA.X - extB.X) <= 2;
+            if (faceA is Direction3D.North or Direction3D.South)
+                return System.Math.Abs(extA.Z - extB.Z) <= 2;
+            return extA.ManhattanDistanceTo(extB) <= 4;
+        }
+
+        // Agrupa redes coletoras por corredor físico para projetar a vazão total futura de cada ramo
+        // e incentivar o empilhamento antes que dois corredores saturem uma esteira solta.
+        Dictionary<string, (int CorridorId, double CorridorRate)>? collectorCorridors = null;
+        if (collectorNets.Count > 0)
+        {
+            var corrNets = orderedNets.Where(n => collectorNets.Contains(n.NetId)).ToList();
+            var groups = new List<List<RouteNetRequest>>();
+            foreach (var cn in corrNets)
+            {
+                List<RouteNetRequest>? match = null;
+                for (int gi = 0; gi < groups.Count; gi++)
+                {
+                    if (SharesCollectorCorridor(groups[gi][0], cn, layout))
+                    {
+                        match = groups[gi];
+                        break;
+                    }
+                }
+                if (match is null) groups.Add([cn]);
+                else match.Add(cn);
+            }
+            collectorCorridors = new Dictionary<string, (int, double)>(corrNets.Count, StringComparer.OrdinalIgnoreCase);
+            for (int gi = 0; gi < groups.Count; gi++)
+            {
+                double rateSum = 0.0;
+                foreach (var gn in groups[gi]) rateSum += gn.RequiredRatePerSecond;
+                foreach (var gn in groups[gi]) collectorCorridors[gn.NetId] = (gi, rateSum);
+            }
+        }
+
+        // Pré-roteamento paralelo determinístico por agrupamentos espaciais (sementes afastadas) no Pass 1:
+        // mantém múltiplos workers ativos em lotes sem árvores RoundRobin, descartando qualquer semente que
+        // colida, falhe em regras de transferência ou cujo ponto de saída já foi absorvido por tronco anterior.
+        if (orderedNets.Count >= 6 && splitPlans.Count == 0 && runCtrl is not null && runCtrl.GetEffectiveWorkerTarget() > 1)
+        {
+            var seeds = new List<int> { 0 };
+            int maxSeeds = System.Math.Min(6, System.Math.Min(runCtrl.GetEffectiveWorkerTarget(), orderedNets.Count / 2));
+            for (int i = 1; i < orderedNets.Count && seeds.Count < maxSeeds; i++)
+            {
+                var cand = orderedNets[i];
+                bool farEnough = true;
+                for (int j = 0; j < seeds.Count; j++)
+                {
+                    var prev = orderedNets[seeds[j]];
+                    if (SharesCollectorCorridor(prev, cand, layout))
+                    {
+                        farEnough = false;
+                        break;
+                    }
+                    int minDist = string.Equals(prev.ItemId, cand.ItemId, StringComparison.OrdinalIgnoreCase) ? 12 : 6;
+                    if (cand.SourcePort.WorldCell.ManhattanDistanceTo(prev.SourcePort.WorldCell) < minDist)
+                    {
+                        farEnough = false;
+                        break;
+                    }
+                }
+                if (farEnough) seeds.Add(i);
+            }
+
+            if (seeds.Count >= 2)
+            {
+                int seedExtraSlots = runCtrl.AcquireExtraWorkerSlots(seeds.Count - 1);
+                if (seedExtraSlots > 0)
+                {
+                    var seedRoutes = new TransportRoute?[seeds.Count];
+                    var seedDiags = new Dictionary<string, string>[seeds.Count];
+                    try
+                    {
+                        System.Threading.Tasks.Parallel.For(0, seeds.Count,
+                            new System.Threading.Tasks.ParallelOptions { MaxDegreeOfParallelism = 1 + seedExtraSlots, CancellationToken = runCtrl.Token },
+                            si =>
+                            {
+                                using var _ = OptimizationRunContext.Enter(runCtrl);
+                                runCtrl.EnforceResourceGuard(allowGc: false);
+                                var localOcc = new Dictionary<GridCoord3D, Dictionary<string, NetOccupancyEntry>>();
+                                var localHist = new Dictionary<GridCoord3D, double>();
+                                var localDiag = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                                seedRoutes[si] = RouteSingleNet(layout, orderedNets[seeds[si]], opt, localOcc, localHist, presentFactor,
+                                    portLookup, pieceLookup, machinePriorityGuards, localDiag, routedContext: null,
+                                    navGrid: navGrid, sourceNeighborMap: sourceNeighborMap, splitPlans: splitPlans, pieceRuleCache: pieceRuleCache,
+                                    collectorCorridors: collectorCorridors);
+                                seedDiags[si] = localDiag;
+                            });
+                    }
+                    finally
+                    {
+                        runCtrl.ReleaseExtraWorkerSlots(seedExtraSlots);
+                    }
+
+                    var committedSeedRoutes = new List<TransportRoute>(seeds.Count);
+                    var committedSeedNets = new List<RouteNetRequest>(seeds.Count);
+                    for (int si = 0; si < seeds.Count; si++)
+                    {
+                        var route = seedRoutes[si];
+                        if (route is null) continue;
+                        var candNet = orderedNets[seeds[si]];
+
+                        if (si > 0)
+                        {
+                            if (cellOccupancy.TryGetValue(candNet.SourcePort.ExternalNeighborCell, out var exitUsers) &&
+                                exitUsers.Values.Any(u => string.Equals(u.ItemId, route.ItemId, StringComparison.OrdinalIgnoreCase)))
+                                continue;
+                            if (WouldRouteIntroduceConflict(route, cellOccupancy, opt))
+                                continue;
+
+                            if (collectorCorridors is not null && collectorCorridors.TryGetValue(candNet.NetId, out var seedCorr))
+                            {
+                                bool corridorMergeRisk = false;
+                                for (int ci = 0; ci < route.Cells.Count && !corridorMergeRisk; ci++)
+                                {
+                                    var rc = route.Cells[ci];
+                                    if ((rc.UnitsPerVolume ?? candNet.SourceUnitsPerVolume) != 1 || rc.PieceId is null)
+                                        continue;
+                                    if (!pieceLookup.TryGetValue(rc.PieceId, out var sp) || sp.StackSize > 1)
+                                        continue;
+                                    if (!cellOccupancy.TryGetValue(rc.Cell, out var occUsers))
+                                        continue;
+                                    foreach (var ou in occUsers.Values)
+                                    {
+                                        if (!ou.Packed && collectorCorridors.TryGetValue(ou.NetId, out var otherCorr) &&
+                                            otherCorr.CorridorId != seedCorr.CorridorId &&
+                                            seedCorr.CorridorRate + otherCorr.CorridorRate > sp.MaxRatePerSecond + 1e-9)
+                                        {
+                                            corridorMergeRisk = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if (corridorMergeRisk)
+                                    continue;
+                            }
+
+                            var tempFailed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                            var tempDiag = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                            var trialRoutes = new List<TransportRoute>(committedSeedRoutes.Count + 1);
+                            trialRoutes.AddRange(committedSeedRoutes);
+                            trialRoutes.Add(route);
+                            var trialNets = new List<RouteNetRequest>(committedSeedNets.Count + 1);
+                            trialNets.AddRange(committedSeedNets);
+                            trialNets.Add(candNet);
+                            ValidateConfiguredTransfers(layout, trialNets, opt, trialRoutes, tempFailed, portLookup, pieceLookup, tempDiag);
+                            if (tempFailed.Count > 0)
+                                continue;
+                        }
+
+                        diag.Remove(candNet.NetId);
+                        routedMap[candNet.NetId] = route;
+                        RegisterRouteOccupancy(route, cellOccupancy);
+                        committedSeedRoutes.Add(route);
+                        committedSeedNets.Add(candNet);
+                    }
+                }
+            }
+        }
 
         // Pass 1 sequencial com aborto imediato em falha estatica ou congestao irreversivel
         int pass1ConflictCap = System.Math.Max(36, orderedNets.Count);
@@ -429,12 +699,15 @@ public sealed class PathFinder3DRouter : IRoutingSolver
         {
             OptimizationRunContext.EnforceResourceGuard(allowGc: false);
             var net = orderedNets[ni];
-            var route = RouteSingleNet(layout, net, opt, cellOccupancy, historyPenalty, presentFactor, portLookup, pieceLookup, machinePriorityGuards, diag, routedContext: routedMap);
+            if (routedMap.ContainsKey(net.NetId)) continue;
+            var route = RouteSingleNet(layout, net, opt, cellOccupancy, historyPenalty, presentFactor, portLookup, pieceLookup, machinePriorityGuards, diag, routedContext: routedMap,
+                navGrid: navGrid, sourceNeighborMap: sourceNeighborMap, splitPlans: splitPlans, pieceRuleCache: pieceRuleCache,
+                collectorCorridors: collectorCorridors);
             if (route is null)
             {
                 failedIds.Add(net.NetId);
                 bool staticNow = diag.TryGetValue(net.NetId, out var dNow) && IsStaticUnroutableDiag(dNow);
-                if (staticNow || failedIds.Count > pass1FailCap)
+                if (staticNow || (!opt.DisableNegotiationFastFail && failedIds.Count > pass1FailCap))
                 {
                     for (int ri = ni + 1; ri < orderedNets.Count; ri++)
                         failedIds.Add(orderedNets[ri].NetId);
@@ -450,7 +723,7 @@ public sealed class PathFinder3DRouter : IRoutingSolver
                 if (orderedNets.Count >= 16 && ((ni & 3) == 3 || failedIds.Count > 0))
                 {
                     int curConf = CountCongestedCells(cellOccupancy, opt);
-                    if (curConf > pass1ConflictCap || (failedIds.Count > 0 && curConf > pass1FailedConflictCap))
+                    if (!opt.DisableNegotiationFastFail && (curConf > pass1ConflictCap || (failedIds.Count > 0 && curConf > pass1FailedConflictCap)))
                     {
                         for (int ri = ni + 1; ri < orderedNets.Count; ri++)
                             failedIds.Add(orderedNets[ri].NetId);
@@ -521,7 +794,9 @@ public sealed class PathFinder3DRouter : IRoutingSolver
 
                     foreach (var net in portfolioOrders[idx])
                     {
-                        var route = RouteSingleNet(layout, net, opt, rOcc, rHist, presentFactor, portLookup, pieceLookup, machinePriorityGuards, rDiag, routedContext: rRouted);
+                        var route = RouteSingleNet(layout, net, opt, rOcc, rHist, presentFactor, portLookup, pieceLookup, machinePriorityGuards, rDiag, routedContext: rRouted,
+                            navGrid: navGrid, sourceNeighborMap: sourceNeighborMap, splitPlans: splitPlans, pieceRuleCache: pieceRuleCache,
+                            collectorCorridors: collectorCorridors);
                         if (route is null) rFailed.Add(net.NetId);
                         else { rDiag.Remove(net.NetId); rRouted[net.NetId] = route; RegisterRouteOccupancy(route, rOcc); }
                     }
@@ -580,10 +855,11 @@ public sealed class PathFinder3DRouter : IRoutingSolver
         var bestDiagSnap = new Dictionary<string, string>(diag, StringComparer.OrdinalIgnoreCase);
 
         bool hasStaticUnroutable = failedIds.Any(id => diag.TryGetValue(id, out var d) && IsStaticUnroutableDiag(d));
-        bool hasExcessivePass1Failures = failedIds.Count > pass1FailCap
+        bool hasExcessivePass1Failures = !opt.DisableNegotiationFastFail && (
+            failedIds.Count > pass1FailCap
             || conflicts > pass1ConflictCap
             || (failedIds.Count > 0 && conflicts > pass1FailedConflictCap)
-            || (swRoute.ElapsedMilliseconds > 12000 && (failedIds.Count > 1 || conflicts > 8));
+            || (swRoute.ElapsedMilliseconds > 12000 && (failedIds.Count > 1 || conflicts > 8)));
         if (hasStaticUnroutable || hasExcessivePass1Failures)
             OptimizationRunContext.Log($"ROUTE_FASTFAIL static={hasStaticUnroutable} pass1Fail={failedIds.Count}/{orderedNets.Count} pass1Conf={conflicts} ({swRoute.ElapsedMilliseconds}ms)");
 
@@ -755,7 +1031,9 @@ public sealed class PathFinder3DRouter : IRoutingSolver
                     routedMap.Remove(net.NetId);
                 }
 
-                var newRoute = RouteSingleNet(layout, net, opt, cellOccupancy, historyPenalty, presentFactor, portLookup, pieceLookup, machinePriorityGuards, diag, routedContext: routedMap);
+                var newRoute = RouteSingleNet(layout, net, opt, cellOccupancy, historyPenalty, presentFactor, portLookup, pieceLookup, machinePriorityGuards, diag, routedContext: routedMap,
+                    navGrid: navGrid, sourceNeighborMap: sourceNeighborMap, splitPlans: splitPlans, pieceRuleCache: pieceRuleCache,
+                    collectorCorridors: collectorCorridors);
                 if (newRoute is null)
                 {
                     routedMap.Remove(net.NetId);
@@ -784,7 +1062,7 @@ public sealed class PathFinder3DRouter : IRoutingSolver
                 bestDiagSnap = new Dictionary<string, string>(diag, StringComparer.OrdinalIgnoreCase);
             }
             else if (++stagnantIterations >= (bestConflicts <= 4 ? 6 : 3) ||
-                (stagnantIterations >= 2 && swRoute.ElapsedMilliseconds > 12000) ||
+                (stagnantIterations >= (failedIds.Count == 0 && bestConflicts <= 2 ? 4 : 2) && swRoute.ElapsedMilliseconds > 12000) ||
                 (conflicts == 0 && failedIds.Count > 0 && stagnantIterations >= 2 &&
                  failedIds.All(id => diag.TryGetValue(id, out var d) && (IsStaticUnroutableDiag(d) || IsSmallDeadEndDiag(d)))))
             {
@@ -932,7 +1210,9 @@ public sealed class PathFinder3DRouter : IRoutingSolver
                     .ThenBy(id => splitPlans.TryGetValue(id, out var sp) ? sp.NetIndexInGroup : 0))
                 {
                     var net = netByIdRepair[netId];
-                    var repaired = RouteSingleNet(layout, net, opt, cellOccupancy, historyPenalty, presentFactor, portLookup, pieceLookup, machinePriorityGuards, diag, forbiddenInstances, routedContext: routedMap);
+                    var repaired = RouteSingleNet(layout, net, opt, cellOccupancy, historyPenalty, presentFactor, portLookup, pieceLookup, machinePriorityGuards, diag, forbiddenInstances, routedContext: routedMap,
+                        navGrid: navGrid, sourceNeighborMap: sourceNeighborMap, splitPlans: splitPlans, pieceRuleCache: pieceRuleCache,
+                        collectorCorridors: collectorCorridors);
                     if (repaired is null)
                     {
                         failedIds.Add(netId);
@@ -963,10 +1243,12 @@ public sealed class PathFinder3DRouter : IRoutingSolver
         }
         finally
         {
+            _lastGlobalDiag = new Dictionary<string, string>(diag, StringComparer.OrdinalIgnoreCase);
             ActiveNavGrid.Value = null;
             ActiveFanoutGroups.Value = null;
             ActiveSplitPlans.Value = null;
             ActiveRoundRobinPieceIds.Value = null;
+            ActivePackCollectors.Value = null;
             ActiveSourceNeighbors.Value = null;
         }
     }
@@ -980,19 +1262,24 @@ public sealed class PathFinder3DRouter : IRoutingSolver
         Dictionary<GridCoord3D, List<(WorldPort TopOut, WorldPort[] SecondaryOuts, WorldPort[] AllPorts)>> machinePriorityGuards,
         Dictionary<string, string> diag,
         HashSet<(string PieceId, GridCoord3D Origin, Direction3D Heading)>? forbiddenInstances = null,
-        IReadOnlyDictionary<string, TransportRoute>? routedContext = null)
+        IReadOnlyDictionary<string, TransportRoute>? routedContext = null,
+        NavGrid? navGrid = null,
+        Dictionary<GridCoord3D, List<(string NetId, string ItemId, string ChannelId)>>? sourceNeighborMap = null,
+        Dictionary<string, RoundRobinFanoutGuide.NetSplitPlan>? splitPlans = null,
+        Dictionary<(string PieceId, Direction3D Heading), PieceHeadingRules>? pieceRuleCache = null,
+        Dictionary<string, (int CorridorId, double CorridorRate)>? collectorCorridors = null)
     {
         OptimizationRunContext.ThrowIfCancellationRequested();
         OptimizationRunContext.SetPhase($"Roteando {net.NetId} ({net.ItemId})...");
         if (net.SourcePortOptions is not { Count: > 0 } ports)
-            return FindRouteFromSource(layout, net, opt, cellOccupancy, historyPenalty, presentFactor, portLookup, pieceLookup, machinePriorityGuards, diag, forbiddenInstances, routedContext);
+            return FindRouteFromSource(layout, net, opt, cellOccupancy, historyPenalty, presentFactor, portLookup, pieceLookup, machinePriorityGuards, diag, forbiddenInstances, routedContext, navGrid, sourceNeighborMap, splitPlans, pieceRuleCache, collectorCorridors);
 
         var catalog = opt.TransportPieces ?? Array.Empty<TransportPieceDef>();
         var selected = TransportTopology.FirstConnectedOutput(layout, ports, net, catalog, cell =>
             cellOccupancy.TryGetValue(cell, out var entries) ? entries.Values.Select(entry => entry.Segment) : [], portLookup, pieceLookup);
         foreach (var source in selected.HasValue ? [selected.Value] : ports)
         {
-            var route = FindRouteFromSource(layout, net with { SourcePort = source }, opt, cellOccupancy, historyPenalty, presentFactor, portLookup, pieceLookup, machinePriorityGuards, diag, forbiddenInstances, routedContext);
+            var route = FindRouteFromSource(layout, net with { SourcePort = source }, opt, cellOccupancy, historyPenalty, presentFactor, portLookup, pieceLookup, machinePriorityGuards, diag, forbiddenInstances, routedContext, navGrid, sourceNeighborMap, splitPlans, pieceRuleCache, collectorCorridors);
             if (route is not null) return route;
         }
         return null;
@@ -1010,8 +1297,16 @@ public sealed class PathFinder3DRouter : IRoutingSolver
         Dictionary<GridCoord3D, List<(WorldPort TopOut, WorldPort[] SecondaryOuts, WorldPort[] AllPorts)>> machinePriorityGuards,
         Dictionary<string, string> diag,
         HashSet<(string PieceId, GridCoord3D Origin, Direction3D Heading)>? forbiddenInstances = null,
-        IReadOnlyDictionary<string, TransportRoute>? routedContext = null)
+        IReadOnlyDictionary<string, TransportRoute>? routedContext = null,
+        NavGrid? navGrid = null,
+        Dictionary<GridCoord3D, List<(string NetId, string ItemId, string ChannelId)>>? sourceNeighborMap = null,
+        Dictionary<string, RoundRobinFanoutGuide.NetSplitPlan>? splitPlans = null,
+        Dictionary<(string PieceId, Direction3D Heading), PieceHeadingRules>? pieceRuleCache = null,
+        Dictionary<string, (int CorridorId, double CorridorRate)>? collectorCorridors = null)
     {
+        navGrid ??= ActiveNavGrid.Value;
+        sourceNeighborMap ??= ActiveSourceNeighbors.Value;
+        splitPlans ??= ActiveSplitPlans.Value;
         var tags = net.ItemTags ?? TagSet.Empty;
         if (!net.SourcePort.Definition.AllowsItem(PortDirection.Output, net.EffectiveChannelId, net.ItemId, tags) ||
             net.RequiredRatePerSecond > net.SourcePort.Definition.MaxRatePerSecond + 1e-9)
@@ -1020,13 +1315,16 @@ public sealed class PathFinder3DRouter : IRoutingSolver
             return null;
         }
         if (TransportTopology.IsSourceBlocked(layout, net.SourcePort, cell => cellOccupancy.TryGetValue(cell, out var users)
-            ? users.Values.Select(entry => entry.Segment) : Array.Empty<TransportCell>(), evaluatingCandidate: true))
+            ? users.Values.Select(entry => entry.Segment) : Array.Empty<TransportCell>(), evaluatingCandidate: true, pieces: pieceLookup))
         {
             diag[net.NetId] = $"SOURCE_BLOCKED_BY_RULE({net.SourcePort.WorldCell})";
             return null;
         }
 
         bool sourceRequiresAdjacentInput = FactoryRuleEvaluator.SourceRequiresAdjacentInput(layout, net.SourcePort);
+        bool sourceRequiresBelt = FactoryRuleEvaluator.SourceRequiresBeltInput(layout, net.SourcePort);
+        var sourceDropRules = FactoryRuleEvaluator.GetDropSightRules(layout, net.SourcePort);
+        int? sourceSight = sourceDropRules is null ? net.SourcePort.Definition.MaxDropSightHeight : sourceDropRules.SearchHeight;
 
         var candidateTargets = (net.TargetPortOptions is { Count: > 0 } ? net.TargetPortOptions : [net.TargetPort])
             .Where(tp => tp.Definition.AllowsItem(PortDirection.Input, net.EffectiveChannelId, net.ItemId, tags))
@@ -1042,7 +1340,18 @@ public sealed class PathFinder3DRouter : IRoutingSolver
         {
             foreach (var tp in candidateTargets)
             {
-                if (net.SourcePort.IsDirectlyConnectedTo(tp) && net.RequiredRatePerSecond <= tp.Definition.MaxRatePerSecond + 1e-9)
+                if (sourceRequiresBelt && !tp.Definition.IsBeltInput) continue;
+                var contact = TransportTopology.InputContact(layout, tp);
+                var neighbor = net.SourcePort.ExternalNeighborCell;
+                bool direct = contact == neighbor && net.SourcePort.WorldFace.Opposite() == tp.WorldFace;
+                bool coveredDrop = contact == neighbor && contact != tp.WorldCell && tp.WorldFace == Direction3D.Up &&
+                    !net.SourcePort.WorldFace.IsVertical() && !sourceRequiresAdjacentInput && opt.AllowBackboardFreefall &&
+                    layout.Ruleset.SupportsFreefall;
+                if (!direct && !coveredDrop) continue;
+                var (receiver, receiverTags) = FactoryRuleEvaluator.ElementAt(layout, tp.WorldCell);
+                int? sight = sourceDropRules is null ? sourceSight : sourceDropRules.ForReceiver(receiver, receiverTags);
+                if ((sight is null || neighbor.Y - tp.WorldCell.Y <= sight) &&
+                    net.RequiredRatePerSecond <= tp.Definition.MaxRatePerSecond + 1e-9)
                 {
                     return new TransportRoute(
                         net.NetId, net.ItemId, net.Channel, net.RequiredRatePerSecond,
@@ -1058,7 +1367,8 @@ public sealed class PathFinder3DRouter : IRoutingSolver
 
         var transportCatalog = opt.TransportPieces ?? Array.Empty<TransportPieceDef>();
         var passages = TransportTopology.MachinePassages(layout)
-            .Where(passage => passage.AcceptsItem(net.EffectiveChannelId, net.ItemId, tags))
+            .Where(passage => (opt.ForbiddenBypassMachineIds is null || !opt.ForbiddenBypassMachineIds.Contains(passage.MachineId)) &&
+                passage.AcceptsItem(net.EffectiveChannelId, net.ItemId, tags))
             .GroupBy(passage => passage.Input)
             .SelectMany(group =>
             {
@@ -1068,17 +1378,34 @@ public sealed class PathFinder3DRouter : IRoutingSolver
                     : null;
                 return group.Where(passage => !selected.HasValue || passage.Output == selected.Value);
             })
-            .ToLookup(passage => passage.Input.ExternalNeighborCell);
+            .ToLookup(passage => TransportTopology.InputContact(layout, passage.Input).Step(passage.Input.WorldFace));
+        var passageDropRules = layout.Physics.FactoryRules?.Any(r => r.Effect == FactoryRuleEffect.SetDropSightHeight) == true
+            ? passages.SelectMany(group => group).Select(p => p.Output).Distinct()
+                .ToDictionary(p => p, p => FactoryRuleEvaluator.GetDropSightRules(layout, p))
+            : null;
 
         var validGoals = new List<GoalTarget>();
+        bool hasOffsetExit = transportCatalog.Any(p => p.Connections?.Outputs.Any(o => o.ExitOffset is not null) == true);
         foreach (var tp in candidateTargets)
         {
-            var gCell = tp.ExternalNeighborCell;
+            var gCell = TransportTopology.InputContact(layout, tp).Step(tp.WorldFace);
             var gDir = tp.WorldFace.Opposite();
-            bool navigable = IsCellNavigable(layout, gCell) || (opt.AllowDirectCoupling &&
+            bool navigable = IsCellNavigable(layout, gCell) || (hasOffsetExit && layout.Space.OverallBounds.Contains(gCell)) ||
+                (opt.AllowDirectCoupling &&
                 passages.SelectMany(g => g).Any(p => p.Output.WorldCell == gCell && p.Output.WorldFace == gDir));
             if (navigable)
                 validGoals.Add(new GoalTarget(tp, gCell, gDir));
+        }
+
+        if (!sourceRequiresAdjacentInput && !sourceRequiresBelt &&
+            opt.ChannelCatalog?.GetValueOrDefault(net.EffectiveChannelId)?.IsWireless == true)
+        {
+            foreach (var target in candidateTargets)
+            {
+                if (net.RequiredRatePerSecond > target.Definition.MaxRatePerSecond + 1e-9) continue;
+                return new TransportRoute(net.NetId, net.ItemId, net.Channel, net.RequiredRatePerSecond,
+                    net.SourcePort, target, [], 0, customChannelId: net.CustomChannelId, package: net.Package);
+            }
         }
 
         if (validGoals.Count == 0)
@@ -1101,6 +1428,7 @@ public sealed class PathFinder3DRouter : IRoutingSolver
         bool canUseFreefall = layout.Ruleset.SupportsFreefall && channelAllowsGravity;
 
         var channelMatches = transportCatalog.Where(p => p.ChannelId == net.EffectiveChannelId).ToList();
+        bool channelHasFilter = channelMatches.Any(p => p.IsFilter);
         if (!channelMatches.Any(piece => piece.StackSize > 1))
             channelMatches.RemoveAll(piece => !piece.SupportsRates(net.Package is null ? net.RequiredRatePerSecond : 0,
                 net.Package is null ? 0 : net.RequiredRatePerSecond));
@@ -1186,6 +1514,12 @@ public sealed class PathFinder3DRouter : IRoutingSolver
             return null;
         }
 
+        if (ActivePackCollectors.Value?.Contains(net.NetId) == true)
+        {
+            var packed = RunAStar(allActivePieces, requireDepth: 0, requirePacked: true);
+            if (packed is not null) return packed;
+        }
+
         bool triedUsableSimple = false;
         TransportRoute? conflictedSimpleRoute = null;
         if (!needsUpward && net.SourceUnitsPerVolume == 1 && (hasHeavyContainer || hasBulkyRamp))
@@ -1233,26 +1567,22 @@ public sealed class PathFinder3DRouter : IRoutingSolver
                 }
                 if (conflictedSimpleRoute is not null)
                     return conflictedSimpleRoute;
-                if (triedUsableSimple && !needsUpward)
-                    return null;
             }
         }
 
         if (conflictedSimpleRoute is not null)
             return conflictedSimpleRoute;
 
-        if (triedUsableSimple && !needsUpward && !requireRoundRobinSplit)
-            return null;
+        return RunAStar(allActivePieces, requireDepth: 0, complexFallback: triedUsableSimple);
 
-        return RunAStar(allActivePieces, requireDepth: 0);
-
-        TransportRoute? RunAStar(List<TransportPieceDef> activePieces, int requireDepth)
+        TransportRoute? RunAStar(List<TransportPieceDef> activePieces, int requireDepth,
+            bool requirePacked = false, bool complexFallback = false)
         {
         bool requireSplit = requireDepth > 0;
         bool hasUpwardPiece = activePieces.Any(p =>
             p.ExitLocalOffset.Y > 0 ||
             p.SweptLocalCells.Any(c => c.Y > 0) ||
-            (p.Connections is { } pc && pc.Outputs.Any(o => o.Cell.Y > 0 || o.Face == Direction3D.Up)));
+            (p.Connections is { } pc && pc.Outputs.Any(o => o.ExitCell.Y > 0 || o.Face == Direction3D.Up)));
         if (needsUpward && !hasUpwardPiece && teleporterPieces.Count == 0 && passages.Count == 0)
         {
             diag[net.NetId] = $"GOAL_ABOVE_WITHOUT_UPWARD(srcY={startCell.Y}->minGoalY={goalCells.Min(g => g.Y)})";
@@ -1261,7 +1591,8 @@ public sealed class PathFinder3DRouter : IRoutingSolver
         // Quando há rampas ou árvores multi-nível de contêineres RoundRobin ativas, libera também
         // as camadas Y alcançáveis no topo de cada nível de elevação para esteiras de interligação.
         HashSet<int>? allowedFlatLayers = null;
-        if (canUseFreefall && (!hasUpwardPiece || !needsUpward) && activePieces.Any(p => p.Connections is not null))
+        if (!opt.AllowIntermediateRoutingLayers && canUseFreefall &&
+            (!hasUpwardPiece || !needsUpward) && activePieces.Any(p => p.Connections is not null))
         {
             allowedFlatLayers = new HashSet<int>((needsUpward ? goalCells : goalCells.Where(g => g.Y <= startCell.Y))
                 .Select(g => g.Y)
@@ -1286,7 +1617,7 @@ public sealed class PathFinder3DRouter : IRoutingSolver
                 {
                     if (!IsBulkyRampPiece(p)) continue;
                     int rise = p.Connections is { Outputs.Count: > 0 } rc
-                        ? rc.Outputs.Max(o => o.Cell.Y)
+                        ? rc.Outputs.Max(o => o.ExitCell.Y)
                         : p.ExitLocalOffset.Y;
                     if (rise > 0)
                     {
@@ -1308,6 +1639,20 @@ public sealed class PathFinder3DRouter : IRoutingSolver
         }
 
         bool hasMultiCellConfigured = activePieces.Any(p => p.Connections is not null && p.SweptLocalCells.Count >= 4);
+        int minGoalY = startCell.Y;
+        int maxGoalY = startCell.Y;
+        bool hasGoalYBounds = goalCells.Length > 0;
+        if (hasGoalYBounds)
+        {
+            minGoalY = goalCells[0].Y;
+            maxGoalY = goalCells[0].Y;
+            for (int gi = 1; gi < goalCells.Length; gi++)
+            {
+                int gy = goalCells[gi].Y;
+                if (gy < minGoalY) minGoalY = gy;
+                if (gy > maxGoalY) maxGoalY = gy;
+            }
+        }
         var (hHoriz, hUp, hDown) = ComputeAdmissibleHeuristicWeights(opt, activePieces, canUseFreefall);
         double hScale = presentFactor > opt.BaseCongestionPenalty + 1e-6
             ? (hasMultiCellConfigured ? 2.6 : 1.6)
@@ -1320,12 +1665,11 @@ public sealed class PathFinder3DRouter : IRoutingSolver
         }
         double teleCapH = teleporterPieces.Count > 0 ? teleporterPieces.Min(tp => tp.RoutingCost + tp.ObjectCount * opt.ObjectCapPenaltyWeight) : double.PositiveInfinity;
 
-        HashSet<GridCoord3D>? verticalFirstCompatGuards = null;
+        HashSet<(GridCoord3D Cell, bool RequiresBelt)>? verticalFirstCompatGuards = null;
         if (layout.Ruleset.SupportsFreefall && cellOccupancy.Count > 0)
         {
             foreach (var (occCell, occUsers) in cellOccupancy)
             {
-                if (occCell.Y <= layout.Space.OverallBounds.Min.Y) continue;
                 foreach (var u in occUsers.Values)
                 {
                     if (!u.Segment.OutputIndex.HasValue || u.Segment.PieceId is null || !u.Segment.PieceOrigin.HasValue || !u.Segment.PieceHeading.HasValue)
@@ -1334,26 +1678,27 @@ public sealed class PathFinder3DRouter : IRoutingSolver
                         adjPiece.Connections is not { Distribution: OutputDistribution.FirstCompatible } adjConn)
                         continue;
 
-                    foreach (int hiIdx in TransportTopology.OrderTransportOutputs(layout, adjPiece, u.Segment.PieceHeading.Value))
+                    foreach (int hiIdx in GetPieceHeadingRules(layout, adjPiece, u.Segment.PieceHeading.Value, pieceRuleCache).OrderedOutputs)
                     {
                         if (hiIdx == u.Segment.OutputIndex.Value) break;
                         var hiOut = adjConn.Outputs[hiIdx];
                         if (hiOut.MaxDropSightHeight is not int hiSight || hiSight <= 0) continue;
-                        var hiCell = u.Segment.PieceOrigin.Value + TransportPieceDef.OrientOffset(hiOut.Cell, u.Segment.PieceHeading.Value);
-                        if (hiCell != occCell) continue;
+                        if (u.Segment.PieceOrigin.Value + TransportPieceDef.OrientOffset(hiOut.Cell, u.Segment.PieceHeading.Value) != occCell) continue;
+                        var hiCell = u.Segment.PieceOrigin.Value + TransportPieceDef.OrientOffset(hiOut.ExitCell, u.Segment.PieceHeading.Value);
                         var hiFace = TransportPieceDef.OrientFace(hiOut.Face, u.Segment.PieceHeading.Value);
                         if (hiFace == Direction3D.Up) continue;
                         var airCell = hiCell.Step(hiFace);
-                        if (!IsCellNavigable(layout, airCell)) continue;
+                        if (!IsCellNavigable(layout, airCell, navGrid)) continue;
                         if (cellOccupancy.TryGetValue(airCell, out var au0) && au0.Values.Any(x => x.Segment.PieceId is not null))
                             continue;
 
+                        bool adjRequiresBelt = GetPieceHeadingRules(layout, adjPiece, u.Segment.PieceHeading.Value, pieceRuleCache).RequiresBelt;
                         for (int dy = 1; dy <= hiSight; dy++)
                         {
                             var dropCell = new GridCoord3D(airCell.X, airCell.Y - dy, airCell.Z);
-                            if (!IsCellNavigable(layout, dropCell)) break;
-                            verticalFirstCompatGuards ??= new HashSet<GridCoord3D>();
-                            verticalFirstCompatGuards.Add(dropCell);
+                            if (!IsCellNavigable(layout, dropCell, navGrid)) break;
+                            verticalFirstCompatGuards ??= [];
+                            verticalFirstCompatGuards.Add((dropCell, adjRequiresBelt));
                             if (cellOccupancy.TryGetValue(dropCell, out var du) && du.Values.Any(x => x.Segment.PieceId is not null))
                                 break;
                         }
@@ -1364,9 +1709,8 @@ public sealed class PathFinder3DRouter : IRoutingSolver
 
         bool hasBlockTransferRules = layout.Physics.FactoryRules is { Count: > 0 } fr &&
             fr.Any(r => r.Effect == FactoryRuleEffect.BlockTransfer);
-        var navGrid = ActiveNavGrid.Value;
         var preparedByDir = activePieces.Any(p => p.Connections is not null)
-            ? BuildPreparedConfiguredPieces(layout, activePieces)
+            ? BuildPreparedConfiguredPieces(layout, activePieces, pieceRuleCache)
             : null;
         var nonConfigPieces = preparedByDir is not null
             ? activePieces.Where(p => p.Connections is null).ToList()
@@ -1411,46 +1755,97 @@ bool hasNearbySiblingRr = false;
             if (bestW < int.MaxValue) minBeltWidth = System.Math.Max(1, bestW);
         }
 
+        int maxPieceDropReceiveBonus = activePieces.Select(p => p.MaxDropReceiveBonus).DefaultIfEmpty(0).Max();
+        bool anyPieceHighHorizInput = activePieces.Any(p => p.MaxInputHorizontalSight >= 2);
         var openSet = new PriorityQueue<SearchState, double>();
         var gScore = new Dictionary<SearchState, double>();
         var cameFrom = new Dictionary<SearchState, TransitionStep>();
         var closed = new HashSet<SearchState>();
 
-        var startState = new SearchState(net.SourcePort.WorldCell, initialDir, UnitsPerVolume: net.SourceUnitsPerVolume, MaxDropSightHeight: net.SourcePort.Definition.MaxDropSightHeight);
+        var startState = new SearchState(net.SourcePort.WorldCell, initialDir, UnitsPerVolume: net.SourceUnitsPerVolume,
+            MaxDropSightHeight: sourceSight, RequiresBelt: sourceRequiresBelt, DropRules: sourceDropRules);
         gScore[startState] = 0;
         openSet.Enqueue(startState, ComputeMinHeuristic(startCell, goalCells, hHoriz, hUp, hDown, teleCapH));
 
         int expansions = 0; var swNet = System.Diagnostics.Stopwatch.StartNew();
+        GoalTarget[] airborneGoals = (canUseFreefall && opt.EnableBallisticArcs)
+            ? validGoals.Where(g => g.Port.Definition.CapturesAirborne).ToArray()
+            : Array.Empty<GoalTarget>();
 
-        while (openSet.Count > 0 && expansions < opt.MaxNodeExpansionsPerNet)
+        // A busca geral é mais cara. Limite a segunda tentativa para que um bloqueio plano não monopolize o candidato.
+        int expansionLimit = complexFallback && !opt.AllowIntermediateRoutingLayers
+            ? System.Math.Min(opt.MaxNodeExpansionsPerNet, 3500) : opt.MaxNodeExpansionsPerNet;
+        while (openSet.Count > 0 && expansions < expansionLimit)
         {
             if ((expansions & 511) == 0) OptimizationRunContext.EnforceResourceGuard(allowGc: false);
             var current = openSet.Dequeue();
             if (!closed.Add(current)) continue;
 
-            if (current.SplitterDepth >= requireDepth && goalsByCell.Contains(current.Cell))
+            bool onlyHighSightAir = current.IsHorizontalAirGap && current.MaxHorizontalSight < 2;
+            if (!onlyHighSightAir && current.SplitterDepth >= requireDepth && (!requirePacked || current.UnitsPerVolume > 1) && goalsByCell.Contains(current.Cell))
             {
                 double arrivedVolRate = net.VolumeRate(current.UnitsPerVolume);
                 foreach (var g in goalsByCell[current.Cell])
                 {
-                    if (current.CanExitTowards(g.ExitDir) && arrivedVolRate <= g.Port.Definition.MaxRatePerSecond + 1e-9 && !(current.IncomingDir == Direction3D.Down && current.MaxDropSightHeight is int remDropSight && current.Cell.Y - g.Port.WorldCell.Y > remDropSight))
+                    if (current.RequiresBelt && !g.Port.Definition.IsBeltInput) continue;
+                    if (!current.CanExitTowards(g.ExitDir) || arrivedVolRate > g.Port.Definition.MaxRatePerSecond + 1e-9) continue;
+                    if (g.ExitDir == Direction3D.Down)
                     {
-                        if (swNet.ElapsedMilliseconds >= 2000)
-                            OptimizationRunContext.Log($"SLOW_NET {net.NetId}({net.ItemId}) ok=True exp={expansions} closed={closed.Count} goals={goalCells.Length} pf={presentFactor:0.#} ({swNet.ElapsedMilliseconds}ms)");
-                        return ReconstructRoute(net with { TargetPort = g.Port }, current, cameFrom, gScore[current]);
+                        var (id, tags) = FactoryRuleEvaluator.ElementAt(layout, g.Port.WorldCell);
+                        bool falling = cameFrom.TryGetValue(current, out var previous) &&
+                            previous is { SegmentKind: TransportSegmentKind.FreefallDrop, PieceId: null };
+                        if (!current.AllowsDrop(g.Cell.Y - g.Port.WorldCell.Y - (falling ? 0 : 1), id, tags)) continue;
                     }
+                    if (swNet.ElapsedMilliseconds >= 2000)
+                        OptimizationRunContext.Log($"SLOW_NET {net.NetId}({net.ItemId}) ok=True exp={expansions} closed={closed.Count} goals={goalCells.Length} pf={presentFactor:0.#} ({swNet.ElapsedMilliseconds}ms)");
+                    return ReconstructRoute(net with { TargetPort = g.Port }, current, cameFrom, gScore[current]);
+                }
+            }
+
+            if (!onlyHighSightAir && current != startState && canUseFreefall && opt.AllowBackboardFreefall && !current.IncomingDir.IsVertical() &&
+                !current.MustTurn && current.SplitterDepth >= requireDepth && (!requirePacked || current.UnitsPerVolume > 1))
+            {
+                var cover = current.Cell.Step(current.IncomingDir);
+                foreach (var g in goalsByCell[cover.Step(Direction3D.Up)])
+                {
+                    if (g.ExitDir != Direction3D.Down || g.Port.WorldCell.Y >= cover.Y ||
+                        (current.RequiresBelt && !g.Port.Definition.IsBeltInput) ||
+                        net.VolumeRate(current.UnitsPerVolume) > g.Port.Definition.MaxRatePerSecond + 1e-9) continue;
+                    var (id, tags) = FactoryRuleEvaluator.ElementAt(layout, g.Port.WorldCell);
+                    if (current.AllowsDrop(cover.Y - g.Port.WorldCell.Y, id, tags))
+                        return ReconstructRoute(net with { TargetPort = g.Port }, current, cameFrom, gScore[current]);
                 }
             }
 
             expansions++;
             double currentG = gScore[current];
 
-            foreach (var passage in passages[current.Cell])
+            foreach (var passage in onlyHighSightAir ? Array.Empty<TransportTopology.MachinePassage>() : passages[current.Cell])
             {
+                if (current.RequiresBelt && !passage.Input.Definition.IsBeltInput) continue;
                 if (!passage.SupportsRate(net.VolumeRate(current.UnitsPerVolume))) continue;
                 var entryDirection = passage.Input.WorldFace.Opposite();
                 if (!current.CanExitTowards(entryDirection) || (current == startState && !opt.AllowDirectCoupling)) continue;
-                var next = new SearchState(passage.Output.WorldCell, passage.Output.WorldFace, UnitsPerVolume: current.UnitsPerVolume, MaxDropSightHeight: passage.Output.Definition.MaxDropSightHeight, SplitterDepth: current.SplitterDepth);
+                if (entryDirection == Direction3D.Down)
+                {
+                    var (id, tags) = FactoryRuleEvaluator.ElementAt(layout, passage.Input.WorldCell);
+                    bool falling = cameFrom.TryGetValue(current, out var previous) &&
+                        previous is { SegmentKind: TransportSegmentKind.FreefallDrop, PieceId: null };
+                    if (!current.AllowsDrop(current.Cell.Y - passage.Input.WorldCell.Y - (falling ? 0 : 1), id, tags)) continue;
+                }
+                var siblingOutputs = passages[current.Cell]
+                    .Where(other => other.MachineId == passage.MachineId && other.Input == passage.Input)
+                    .Select(other => other.Output);
+                if (passage.Prioritized && TransportTopology.FirstConnectedOutput(layout, siblingOutputs,
+                    net, transportCatalog, cell => cellOccupancy.TryGetValue(cell, out var used)
+                        ? used.Values.Select(entry => entry.Segment) : [], portLookup, pieceLookup) is { } connected
+                    && connected != passage.Output)
+                    continue;
+                var dropRules = passageDropRules?.GetValueOrDefault(passage.Output);
+                var next = new SearchState(passage.Output.WorldCell, passage.Output.WorldFace, UnitsPerVolume: current.UnitsPerVolume,
+                    MaxDropSightHeight: dropRules is null ? passage.Output.Definition.MaxDropSightHeight : dropRules.SearchHeight,
+                    SplitterDepth: current.SplitterDepth, RequiresBelt: FactoryRuleEvaluator.SourceRequiresBeltInput(layout, passage.Output),
+                    DropRules: dropRules);
                 if (goalsByCell.Contains(next.Cell) && (!opt.AllowDirectCoupling || !goalsByCell[next.Cell].Any(g => g.ExitDir == next.IncomingDir)))
                     continue;
                 double cost = currentG + 1;
@@ -1469,10 +1864,15 @@ bool hasNearbySiblingRr = false;
                     sourceRequiresAdjacentInput, current, currentG, validGoals, goalsByCell, goalCells,
                     hHoriz, hUp, hDown, teleCapH, cellOccupancy, historyPenalty, presentFactor,
                     openSet, gScore, cameFrom, closed, forbiddenInstances, verticalFirstCompatGuards, hasBlockTransferRules, preparedByDir, navGrid, priorityCache,
-                    requireDepth, fanoutTotalRate, hasNearbySiblingRr, splitPlan, assignedSplitterNodes, usedTreeSplitters, minBeltWidth);
+                    requireDepth, fanoutTotalRate, hasNearbySiblingRr, splitPlan, assignedSplitterNodes, usedTreeSplitters, minBeltWidth,
+                    allowCoveredDrop: !onlyHighSightAir && canUseFreefall && opt.AllowBackboardFreefall && !(current == startState && sourceRequiresAdjacentInput),
+                    sourceNeighborMap: sourceNeighborMap, splitPlans: splitPlans, channelHasFilter: channelHasFilter, pieceRuleCache: pieceRuleCache,
+                    minGoalY: minGoalY, maxGoalY: maxGoalY, hasGoalYBounds: hasGoalYBounds, canUseFreefall: canUseFreefall, requirePacked: requirePacked,
+                    collectorCorridors: collectorCorridors, anyPieceHighHorizInput: anyPieceHighHorizInput, maxPieceDropReceiveBonus: maxPieceDropReceiveBonus,
+                    isAtSourcePort: current == startState);
             }
 
-            if (canUseFreefall && (opt.EnableBallisticArcs || (opt.AllowBackboardFreefall && !hasRegisteredDropPiece))
+            if (!onlyHighSightAir && canUseFreefall && (opt.EnableBallisticArcs || (opt.AllowBackboardFreefall && !hasRegisteredDropPiece))
                 && current.Cell.Y > layout.Space.OverallBounds.Min.Y
                 && !(current == startState && sourceRequiresAdjacentInput))
             {
@@ -1481,19 +1881,23 @@ bool hasNearbySiblingRr = false;
                     hHoriz, hUp, hDown, teleCapH, cellOccupancy, historyPenalty, presentFactor,
                     openSet, gScore, cameFrom, closed,
                     isAtSourcePort: current == startState,
-                    allowGenericVerticalDrop: opt.AllowBackboardFreefall && !hasRegisteredDropPiece);
+                    allowGenericVerticalDrop: opt.AllowBackboardFreefall && !hasRegisteredDropPiece,
+                    preparedByDir?[DirIndex(Direction3D.Down)],
+                    airborneGoals: airborneGoals, navGrid: navGrid, splitPlans: splitPlans, channelHasFilter: channelHasFilter,
+                    maxPieceDropReceiveBonus: maxPieceDropReceiveBonus);
             }
 
-            if (teleporterPieces.Count > 0)
+            if (!onlyHighSightAir && !current.IsHorizontalAirGap && !current.RequiresBelt && teleporterPieces.Count > 0)
             {
                 ExpandTeleporters(
                     layout, net, opt, teleporterPieces, current, currentG, validGoals,
                     cellOccupancy, historyPenalty, presentFactor,
-                    openSet, gScore, cameFrom, closed);
+                    openSet, gScore, cameFrom, closed,
+                    navGrid: navGrid, splitPlans: splitPlans, channelHasFilter: channelHasFilter);
             }
         }
 
-        diag[net.NetId] = expansions >= opt.MaxNodeExpansionsPerNet
+        diag[net.NetId] = expansions >= expansionLimit
             ? $"A*_NODE_LIMIT(exp={expansions}, src={startCell}->{goalCells[0]})"
             : $"A*_NO_PATH(exp={expansions}, closed={closed.Count}, src={startCell}->{goalCells[0]})";
         if (swNet.ElapsedMilliseconds >= 2000)
@@ -1519,11 +1923,12 @@ bool hasNearbySiblingRr = false;
         var netById = nets.ToDictionary(net => net.NetId, StringComparer.OrdinalIgnoreCase);
         foreach (var route in routes)
         {
-            if (TransportTopology.IsSourceBlocked(layout, route.SourcePort, cell => occupied[cell]))
+            if (TransportTopology.IsSourceBlocked(layout, route.SourcePort, cell => occupied[cell], pieces: pieceLookup))
             {
                 failedIds.Add(route.NetId);
                 diag[route.NetId] = $"VAL_SOURCE_BLOCKED({route.SourcePort.WorldCell})";
             }
+            if (route.IsWirelessLink) continue;
             var net = netById[route.NetId];
             if (net.SourcePortOptions is { Count: > 0 } sourcePorts &&
                 TransportTopology.FirstConnectedOutput(layout, sourcePorts, net, catalog, cell => occupied[cell], portLookup, pieceLookup) is { } source &&
@@ -1548,7 +1953,7 @@ bool hasNearbySiblingRr = false;
         {
             var (id, origin, heading) = instance.Key;
             var uses = instance.DistinctBy(pair => pair.Route.NetId).ToArray();
-            bool blocked = TransportTopology.IsTransferBlocked(layout, id, origin, heading, cell => occupied[cell]);
+            bool blocked = TransportTopology.IsTransferBlocked(layout, id, origin, heading, cell => occupied[cell], pieces: pieceLookup);
             if (blocked)
             {
                 offendingInstances?.Add((id, origin, heading));
@@ -1574,7 +1979,9 @@ bool hasNearbySiblingRr = false;
                 string? failTag = null;
                 if (!valid)
                     failTag = $"VAL_NO_CONNECTED_OUT({id}@{origin}h={heading}, used=[{string.Join(",", usedRates.Keys)}], conn=[{string.Join(",", connections)}])";
-                else if (settings.Distribution == OutputDistribution.FirstCompatible && !(usedRates.Count == 1 && usedRates.ContainsKey(connections[0])))
+                else if (settings.Distribution == OutputDistribution.FirstCompatible &&
+                    connectedTargets.Any(target => usedRates.ContainsKey(target.OutputIndex) &&
+                        target.TargetKey != connectedTargets[0].TargetKey))
                 {
                     valid = false;
                     failTag = $"VAL_FIRST_COMPAT({id}@{origin}h={heading}, used=[{string.Join(",", usedRates.Keys)}], expected={connections[0]}, conn=[{string.Join(",", connections)}])";
@@ -1637,13 +2044,27 @@ bool hasNearbySiblingRr = false;
         PriorityQueue<SearchState, double> openSet,
         Dictionary<SearchState, double> gScore,
         Dictionary<SearchState, TransitionStep> cameFrom,
-        HashSet<SearchState> closed, HashSet<(string PieceId, GridCoord3D Origin, Direction3D Heading)>? forbiddenInstances = null, HashSet<GridCoord3D>? verticalFirstCompatGuards = null, bool hasBlockTransferRules = true, List<PreparedInputEntry>?[]? preparedByDir = null, NavGrid? navGrid = null, Dictionary<(string PieceId, GridCoord3D Origin, Direction3D Heading), int>? priorityCache = null, int requireSplitterDepth = 0, double fanoutTotalRate = 0.0, bool hasNearbySiblingRr = false, RoundRobinFanoutGuide.NetSplitPlan? splitPlan = null, Dictionary<string, AssignedSplitterNode>? assignedSplitterNodes = null, HashSet<(string PieceId, GridCoord3D Origin, Direction3D Heading)>? usedTreeSplitters = null, int minBeltWidth = 1)
+        HashSet<SearchState> closed, HashSet<(string PieceId, GridCoord3D Origin, Direction3D Heading)>? forbiddenInstances = null, HashSet<(GridCoord3D Cell, bool RequiresBelt)>? verticalFirstCompatGuards = null, bool hasBlockTransferRules = true, List<PreparedInputEntry>?[]? preparedByDir = null, NavGrid? navGrid = null, Dictionary<(string PieceId, GridCoord3D Origin, Direction3D Heading), int>? priorityCache = null, int requireSplitterDepth = 0, double fanoutTotalRate = 0.0, bool hasNearbySiblingRr = false, RoundRobinFanoutGuide.NetSplitPlan? splitPlan = null, Dictionary<string, AssignedSplitterNode>? assignedSplitterNodes = null, HashSet<(string PieceId, GridCoord3D Origin, Direction3D Heading)>? usedTreeSplitters = null, int minBeltWidth = 1, bool allowCoveredDrop = false,
+        Dictionary<GridCoord3D, List<(string NetId, string ItemId, string ChannelId)>>? sourceNeighborMap = null,
+        Dictionary<string, RoundRobinFanoutGuide.NetSplitPlan>? splitPlans = null,
+        bool channelHasFilter = false,
+        Dictionary<(string PieceId, Direction3D Heading), PieceHeadingRules>? pieceRuleCache = null,
+        int minGoalY = 0,
+        int maxGoalY = 0,
+        bool hasGoalYBounds = false,
+        bool canUseFreefall = false,
+        bool requirePacked = false,
+        Dictionary<string, (int CorridorId, double CorridorRate)>? collectorCorridors = null,
+        bool anyPieceHighHorizInput = false,
+        int maxPieceDropReceiveBonus = 0,
+        bool isAtSourcePort = false)
     {
         var allowedDirections = layout.Ruleset.GetAllowedTransportDirections();
-        bool atSourcePort = current.Cell == net.SourcePort.WorldCell;
-        for (int pIdx = 0; pIdx < pieces.Count; pIdx++)
+        bool atSourcePort = isAtSourcePort || current.Cell == net.SourcePort.WorldCell;
+        for (int pIdx = 0; pIdx < pieces.Count && !current.IsHorizontalAirGap; pIdx++)
         {
             var piece = pieces[pIdx];
+            if (current.RequiresBelt) continue; // Sem faces explícitas a peça não possui entradas de esteira.
             if (atSourcePort && sourceRequiresAdjacentInput && piece.SegmentKind is TransportSegmentKind.FreefallDrop or TransportSegmentKind.BallisticArc)
                 continue;
             if (piece.Connections is not null) continue;
@@ -1656,12 +2077,15 @@ bool hasNearbySiblingRr = false;
                     continue;
                 if (moveDir == current.IncomingDir.Opposite()) continue;
 
-                var swept = piece.ProjectSweptCells(current.Cell, Direction3D.North);
+                    var swept = piece.ProjectSweptCells(current.Cell, Direction3D.North);
                 TryEnqueuePieceTransition(
                     layout, net, opt, piece, pieceLookup, machinePriorityGuards, higherPrioritySourcePorts,
                     current, currentG, moveDir, swept, goalsByCell, goalCells,
                     hHoriz, hUp, hDown, teleCapH,
-                    cellOccupancy, historyPenalty, presentFactor, openSet, gScore, cameFrom, closed);
+                    cellOccupancy, historyPenalty, presentFactor, openSet, gScore, cameFrom, closed,
+                    navGrid: navGrid, sourceNeighborMap: sourceNeighborMap, splitPlans: splitPlans, channelHasFilter: channelHasFilter, pieceRuleCache: pieceRuleCache,
+                    minGoalY: minGoalY, maxGoalY: maxGoalY, hasGoalYBounds: hasGoalYBounds, canUseFreefall: canUseFreefall, requirePacked: requirePacked,
+                    collectorCorridors: collectorCorridors);
             }
             else
             {
@@ -1677,7 +2101,10 @@ bool hasNearbySiblingRr = false;
                         layout, net, opt, piece, pieceLookup, machinePriorityGuards, higherPrioritySourcePorts,
                         current, currentG, heading, swept, goalsByCell, goalCells,
                         hHoriz, hUp, hDown, teleCapH,
-                        cellOccupancy, historyPenalty, presentFactor, openSet, gScore, cameFrom, closed);
+                        cellOccupancy, historyPenalty, presentFactor, openSet, gScore, cameFrom, closed,
+                        navGrid: navGrid, sourceNeighborMap: sourceNeighborMap, splitPlans: splitPlans, channelHasFilter: channelHasFilter, pieceRuleCache: pieceRuleCache,
+                        minGoalY: minGoalY, maxGoalY: maxGoalY, hasGoalYBounds: hasGoalYBounds, canUseFreefall: canUseFreefall, requirePacked: requirePacked,
+                    collectorCorridors: collectorCorridors);
                 }
             }
         }
@@ -1690,21 +2117,79 @@ bool hasNearbySiblingRr = false;
                 var entries = preparedByDir[dIdx];
                 if (entries is null) continue;
                 var direction = AllDirections[dIdx];
-                if (!current.CanExitTowards(direction)) continue;
+                bool coveredDrop = direction == Direction3D.Down && !current.CanExitTowards(direction) && !current.IncomingDir.IsVertical() &&
+                    !current.MustTurn && allowCoveredDrop && current.MaxDropSightHeight != 0;
+                if (!current.CanExitTowards(direction) && !coveredDrop) continue;
 
-                var entry = current.Cell.Step(direction);
-                if (allowedFlatLayers is not null && !allowedFlatLayers.Contains(entry.Y) &&
+                var entry = current.Cell.Step(coveredDrop ? current.IncomingDir : direction);
+                if (direction != Direction3D.Down && allowedFlatLayers is not null && !allowedFlatLayers.Contains(entry.Y) &&
                     (navGrid is not null ? navGrid.IsNavigable(entry.Step(Direction3D.Down)) : IsCellNavigable(layout, entry.Step(Direction3D.Down))))
                     continue;
+
+                // Passo de 1 bloco vazio horizontal (exclusivo de peças com MaxHorizontalSight >= 2).
+                if (!current.IsHorizontalAirGap && !direction.IsVertical() &&
+                    !(atSourcePort && sourceRequiresAdjacentInput) &&
+                    !goalsByCell.Contains(current.Cell) &&
+                    (current.MaxHorizontalSight >= 2 || anyPieceHighHorizInput) &&
+                    (navGrid is not null ? navGrid.IsNavigable(entry) : IsCellNavigable(layout, entry)) &&
+                    !(cellOccupancy.TryGetValue(entry, out var midUsers) && midUsers.Values.Any(u => u.Segment.PieceId is not null)))
+                {
+                    var farEntry = entry.Step(direction);
+                    if (navGrid is not null ? navGrid.IsNavigable(farEntry) : IsCellNavigable(layout, farEntry))
+                    {
+                        bool canJump = current.MaxHorizontalSight >= 2 ||
+                            entries.Any(e => e.InputHorizontalSight >= 2 && (!current.RequiresBelt || e.BeltInput));
+                        if (canJump)
+                        {
+                            var airState = new SearchState(
+                                entry, direction, CanTurn: false, MustTurn: false, HorizontalTurnsOnly: false,
+                                UnitsPerVolume: current.UnitsPerVolume,
+                                MaxDropSightHeight: current.MaxDropSightHeight,
+                                SplitterDepth: current.SplitterDepth,
+                                RequiresBelt: current.RequiresBelt,
+                                DropRules: current.DropRules,
+                                Fallen: current.Fallen,
+                                MaxHorizontalSight: current.MaxHorizontalSight,
+                                IsHorizontalAirGap: true);
+                            double airCost = currentG + opt.FreefallStepCost + 0.35;
+                            if (!closed.Contains(airState) && (!gScore.TryGetValue(airState, out var knownAirG) || airCost < knownAirG - 1e-11))
+                            {
+                                gScore[airState] = airCost;
+                                cameFrom[airState] = new TransitionStep(current, [entry], direction, TransportSegmentKind.FreefallDrop, null, 0);
+                                openSet.Enqueue(airState, airCost + ComputeMinHeuristic(entry, goalCells, hHoriz, hUp, hDown, teleCapH));
+                            }
+                        }
+                    }
+                }
+
                 if (!(navGrid is not null ? navGrid.IsNavigable(entry) : IsCellNavigable(layout, entry)))
                     continue;
 
+                int horizontalDist = current.IsHorizontalAirGap && !direction.IsVertical() ? 2 : 1;
                 for (int ei = 0; ei < entries.Count; ei++)
                 {
                     var pe = entries[ei];
+                    if (current.RequiresBelt && !pe.BeltInput) continue;
                     if (atSourcePort && sourceRequiresAdjacentInput && pe.IsAirSegment) continue;
+                    if (direction != Direction3D.Down)
+                    {
+                        int effHoriz = System.Math.Max(current.MaxHorizontalSight, pe.InputHorizontalSight);
+                        if (horizontalDist + pe.ContactDepth > effHoriz) continue;
+                    }
+                    else if (current.IsHorizontalAirGap && current.MaxHorizontalSight < 2)
+                    {
+                        continue;
+                    }
 
-                    var origin = entry - pe.InputRel;
+                    var origin = entry - pe.ContactRel;
+                    var inputCell = origin + pe.InputRel;
+                    if (coveredDrop && (pe.IsAirSegment || inputCell == entry)) continue;
+                    if (direction == Direction3D.Down)
+                    {
+                        bool falling = cameFrom.TryGetValue(current, out var prior) &&
+                            prior is { SegmentKind: TransportSegmentKind.FreefallDrop, PieceId: null, MoveDirection: Direction3D.Down };
+                        if (!current.AllowsDrop(entry.Y - inputCell.Y + (falling ? 1 : 0), pe.Piece.Id, pe.Piece.Tags, pe.DropReceiveBonus)) continue;
+                    }
                     if (forbiddenInstances is not null && forbiddenInstances.Contains((pe.Piece.Id, origin, pe.Heading)))
                         continue;
 
@@ -1721,7 +2206,7 @@ bool hasNearbySiblingRr = false;
                     }
                     if (!allNav) continue;
 
-                    if (hasBlockTransferRules && TransportTopology.IsTransferBlocked(layout, pe.Piece.Id, origin, pe.Heading, TransportAt, evaluatingCandidate: true))
+                    if (hasBlockTransferRules && TransportTopology.IsTransferBlocked(layout, pe.Piece.Id, origin, pe.Heading, TransportAt, evaluatingCandidate: true, pieces: pieceLookup))
                         continue;
 
                     int priority = -1;
@@ -1746,10 +2231,11 @@ bool hasNearbySiblingRr = false;
                                     mayConnect = true;
                                     break;
                                 }
-                                if (pOut.MaxDropSightHeight is int maxH && maxH > 0 && canDropSight && pOut.OutputDir != Direction3D.Up &&
+                                int sight = pOut.MaxDropSightHeight ?? (pOut.RequiresBelt ? nb.Y - minY : 0);
+                                if (sight > 0 && canDropSight && pOut.OutputDir != Direction3D.Up &&
                                     nb.Y > minY && (navGrid is not null ? navGrid.IsNavigable(nb) : IsCellNavigable(layout, nb)))
                                 {
-                                    int limit = System.Math.Min(maxH, nb.Y - minY);
+                                    int limit = System.Math.Min(sight + maxPieceDropReceiveBonus, nb.Y - minY);
                                     for (int dy = 1; dy <= limit; dy++)
                                     {
                                         var dc = new GridCoord3D(nb.X, nb.Y - dy, nb.Z);
@@ -1762,6 +2248,23 @@ bool hasNearbySiblingRr = false;
                                         }
                                         if (!(navGrid is not null ? navGrid.IsNavigable(dc) : IsCellNavigable(layout, dc)))
                                             break;
+                                    }
+                                }
+                                if (!mayConnect && !pOut.OutputDir.IsVertical() &&
+                                    (navGrid is not null ? navGrid.IsNavigable(nb) : IsCellNavigable(layout, nb)) &&
+                                    !(cellOccupancy.TryGetValue(nb, out var nbUsers) && nbUsers.Values.Any(u => u.Segment.PieceId is not null)))
+                                {
+                                    var far = nb.Step(pOut.OutputDir);
+                                    if (pOut.MaxHorizontalSight >= 2 &&
+                                        (portLookup.ContainsKey((far, opp)) || cellOccupancy.ContainsKey(far)))
+                                    {
+                                        mayConnect = true;
+                                        break;
+                                    }
+                                    if (anyPieceHighHorizInput && cellOccupancy.ContainsKey(far))
+                                    {
+                                        mayConnect = true;
+                                        break;
                                     }
                                 }
                             }
@@ -1780,6 +2283,41 @@ bool hasNearbySiblingRr = false;
                         var po = outs[oi];
                         if (priority >= 0 && priority != po.OutputIndex) continue;
 
+                        if (pe.IsFirstCompat && oi > 0 && opt.ReservedFutureTransportCells is { Count: > 0 } reservedTransport)
+                        {
+                            // Evita escolher saída secundária quando uma saída prioritária alcança transporte reservado ou já comprometido.
+                            bool higherHitsReserved = false;
+                            for (int hi = 0; hi < oi; hi++)
+                            {
+                                var hiOut = outs[hi];
+                                var nb = (origin + hiOut.OutputRel).Step(hiOut.OutputDir);
+                                if (reservedTransport.Contains(nb))
+                                {
+                                    higherHitsReserved = true;
+                                    break;
+                                }
+                                if (layout.Ruleset.SupportsFreefall && hiOut.OutputDir != Direction3D.Up &&
+                                    IsCellNavigable(layout, nb, navGrid))
+                                {
+                                    int minY = layout.Space.OverallBounds.Min.Y;
+                                    int sight = hiOut.MaxDropSightHeight ?? (hiOut.RequiresBelt ? nb.Y - minY : 0);
+                                    for (int dy = 1; dy <= System.Math.Min(sight, nb.Y - minY); dy++)
+                                    {
+                                        var dc = new GridCoord3D(nb.X, nb.Y - dy, nb.Z);
+                                        if (reservedTransport.Contains(dc))
+                                        {
+                                            higherHitsReserved = true;
+                                            break;
+                                        }
+                                        if (!IsCellNavigable(layout, dc, navGrid))
+                                            break;
+                                    }
+                                    if (higherHitsReserved) break;
+                                }
+                            }
+                            if (higherHitsReserved) continue;
+                        }
+
                         var outputCell = origin + po.OutputRel;
                         bool peIsRrSplit = pe.Piece.Connections is { Distribution: OutputDistribution.RoundRobin, Outputs.Count: > 1 };
                         int quickNextDepth = requireSplitterDepth > 0 && peIsRrSplit && current.SplitterDepth < requireSplitterDepth
@@ -1789,7 +2327,8 @@ bool hasNearbySiblingRr = false;
                             HorizontalTurnsOnly: pe.HorizTurnsOnly,
                             UnitsPerVolume: unitsPerVolQuick,
                             MaxDropSightHeight: po.MaxDropSightHeight,
-                            SplitterDepth: quickNextDepth);
+                            SplitterDepth: quickNextDepth, RequiresBelt: po.RequiresBelt, DropRules: po.DropRules,
+                            MaxHorizontalSight: po.MaxHorizontalSight);
                         if (closed.Contains(quickState)) continue;
                         if (gScore.TryGetValue(quickState, out var knownQuickG) && currentG + 0.099 >= knownQuickG) continue;
 
@@ -1801,8 +2340,11 @@ bool hasNearbySiblingRr = false;
                         TryEnqueuePieceTransition(layout, net, opt, pe.Piece, pieceLookup, machinePriorityGuards, higherPrioritySourcePorts,
                             current, currentG, po.OutputDir, stepCells, goalsByCell, goalCells,
                             hHoriz, hUp, hDown, teleCapH, cellOccupancy, historyPenalty, presentFactor,
-                            openSet, gScore, cameFrom, closed, pe.Heading, origin, entry, direction, po.OutputIndex,
-                            outputPriorityPenalty: po.Rank * 0.02, verticalFirstCompatGuards: verticalFirstCompatGuards, requireSplitterDepth: requireSplitterDepth, fanoutTotalRate: fanoutTotalRate, hasNearbySiblingRr: hasNearbySiblingRr, splitPlan: splitPlan, assignedSplitterNodes: assignedSplitterNodes, usedTreeSplitters: usedTreeSplitters, portLookup: portLookup, minBeltWidth: minBeltWidth);
+                            openSet, gScore, cameFrom, closed, pe.Heading, origin, inputCell, direction, po.OutputIndex,
+                            outputPriorityPenalty: po.Rank * 0.02, verticalFirstCompatGuards: verticalFirstCompatGuards, requireSplitterDepth: requireSplitterDepth, fanoutTotalRate: fanoutTotalRate, hasNearbySiblingRr: hasNearbySiblingRr, splitPlan: splitPlan, assignedSplitterNodes: assignedSplitterNodes, usedTreeSplitters: usedTreeSplitters, portLookup: portLookup, minBeltWidth: minBeltWidth, outputDropRules: po.DropRules,
+                            outputRequiresBelt: po.RequiresBelt, navGrid: navGrid, sourceNeighborMap: sourceNeighborMap, splitPlans: splitPlans, channelHasFilter: channelHasFilter, pieceRuleCache: pieceRuleCache,
+                            minGoalY: minGoalY, maxGoalY: maxGoalY, hasGoalYBounds: hasGoalYBounds, canUseFreefall: canUseFreefall, requirePacked: requirePacked,
+                    collectorCorridors: collectorCorridors);
                     }
                 }
             }
@@ -1842,22 +2384,44 @@ bool hasNearbySiblingRr = false;
         GridCoord3D? entryCell = null,
         Direction3D? entryDirection = null,
         int? outputIndex = null,
-        double outputPriorityPenalty = 0.0, HashSet<GridCoord3D>? verticalFirstCompatGuards = null, int requireSplitterDepth = 0, double fanoutTotalRate = 0.0, bool hasNearbySiblingRr = false, RoundRobinFanoutGuide.NetSplitPlan? splitPlan = null, Dictionary<string, AssignedSplitterNode>? assignedSplitterNodes = null, HashSet<(string PieceId, GridCoord3D Origin, Direction3D Heading)>? usedTreeSplitters = null, Dictionary<(GridCoord3D Cell, Direction3D Face), WorldPort[]>? portLookup = null, int minBeltWidth = 1)
+        double outputPriorityPenalty = 0.0, HashSet<(GridCoord3D Cell, bool RequiresBelt)>? verticalFirstCompatGuards = null, int requireSplitterDepth = 0, double fanoutTotalRate = 0.0, bool hasNearbySiblingRr = false, RoundRobinFanoutGuide.NetSplitPlan? splitPlan = null, Dictionary<string, AssignedSplitterNode>? assignedSplitterNodes = null, HashSet<(string PieceId, GridCoord3D Origin, Direction3D Heading)>? usedTreeSplitters = null, Dictionary<(GridCoord3D Cell, Direction3D Face), WorldPort[]>? portLookup = null, int minBeltWidth = 1, FactoryRuleEvaluator.DropSightRules? outputDropRules = null,
+        bool? outputRequiresBelt = null,
+        NavGrid? navGrid = null,
+        Dictionary<GridCoord3D, List<(string NetId, string ItemId, string ChannelId)>>? sourceNeighborMap = null,
+        Dictionary<string, RoundRobinFanoutGuide.NetSplitPlan>? splitPlans = null,
+        bool channelHasFilter = false,
+        Dictionary<(string PieceId, Direction3D Heading), PieceHeadingRules>? pieceRuleCache = null,
+        int minGoalY = 0,
+        int maxGoalY = 0,
+        bool hasGoalYBounds = false,
+        bool canUseFreefall = false,
+        bool requirePacked = false,
+        Dictionary<string, (int CorridorId, double CorridorRate)>? collectorCorridors = null)
     {
         bool requireRoundRobinSplit = requireSplitterDepth > 0;
-        var nextCell = swept[^1];
         bool atSource = current.Cell == net.SourcePort.WorldCell;
         if (atSource && !swept.Contains(net.SourcePort.ExternalNeighborCell)) return;
 
         var pieceOrigin = origin ?? current.Cell;
         var pieceHeading = heading ?? moveDir;
+        var nextCell = outputIndex is { } index && piece.Connections is { } connections
+            ? pieceOrigin + TransportPieceDef.OrientOffset(connections.Outputs[index].ExitCell, pieceHeading)
+            : swept[^1];
+        if (!layout.Space.OverallBounds.Contains(nextCell)) return;
 
         // 1. Evita auto-interseção com qualquer passo anterior da mesma rota e captura de saída prioritária
         var ancCursor = current;
         var firstSc = swept[0];
         int ancDepth = 0;
+        bool hasPrevious = false;
+        TransitionStep previous = default;
         while (cameFrom.TryGetValue(ancCursor, out var ancStep) && ancDepth++ < 512)
         {
+            if (!hasPrevious)
+            {
+                hasPrevious = true;
+                previous = ancStep;
+            }
             var ancRef = ancStep.SweptCells[0];
             int bound = swept.Count + ancStep.SweptCells.Count;
             if (System.Math.Abs(ancRef.X - firstSc.X) <= bound &&
@@ -1874,7 +2438,7 @@ bool hasNearbySiblingRr = false;
             ancCursor = ancStep.PrevState;
         }
 
-        if (cameFrom.TryGetValue(current, out var previous))
+        if (hasPrevious)
         {
 
             if (previous.OutputIndex is { } prevOutIdx &&
@@ -1884,18 +2448,18 @@ bool hasNearbySiblingRr = false;
                 pieceLookup.TryGetValue(prevPieceId, out var prevPiece) &&
                 prevPiece.Connections is { Distribution: OutputDistribution.FirstCompatible } prevConn)
             {
-                foreach (int hiIdx in TransportTopology.OrderTransportOutputs(layout, prevPiece, prevHeading))
+                foreach (int hiIdx in GetPieceHeadingRules(layout, prevPiece, prevHeading, pieceRuleCache).OrderedOutputs)
                 {
                     if (hiIdx == prevOutIdx) break;
                     var hiOut = prevConn.Outputs[hiIdx];
-                    var hiCell = prevOrigin + TransportPieceDef.OrientOffset(hiOut.Cell, prevHeading);
+                    var hiCell = prevOrigin + TransportPieceDef.OrientOffset(hiOut.ExitCell, prevHeading);
                     var hiFace = TransportPieceDef.OrientFace(hiOut.Face, prevHeading);
                     var hiNeighbor = hiCell.Step(hiFace);
                     if (!swept.Contains(hiNeighbor)) continue;
 
                     bool wouldCapture = piece.Connections is not null
-                        ? piece.AcceptsInputAt(pieceOrigin, pieceHeading, hiNeighbor, hiFace.Opposite())
-                        : (entryCell ?? current.Cell.Step(moveDir)) == hiNeighbor && (entryDirection ?? moveDir) == hiFace;
+                        ? piece.AcceptsInputAt(pieceOrigin, pieceHeading, hiNeighbor, hiFace.Opposite(), current.RequiresBelt)
+                        : !current.RequiresBelt && (entryCell ?? current.Cell.Step(moveDir)) == hiNeighbor && (entryDirection ?? moveDir) == hiFace;
                     if (wouldCapture) return;
                 }
             }
@@ -1911,7 +2475,7 @@ bool hasNearbySiblingRr = false;
                 {
                     if (rrIdx == prevRrOutIdx) continue;
                     var rrOut = prevRrConn.Outputs[rrIdx];
-                    var rrCell = prevRrOrigin + TransportPieceDef.OrientOffset(rrOut.Cell, prevRrHeading);
+                    var rrCell = prevRrOrigin + TransportPieceDef.OrientOffset(rrOut.ExitCell, prevRrHeading);
                     var rrFace = TransportPieceDef.OrientFace(rrOut.Face, prevRrHeading);
                     if (swept.Contains(rrCell.Step(rrFace))) return;
                 }
@@ -1923,9 +2487,10 @@ bool hasNearbySiblingRr = false;
             {
                 var hiNeighbor = hiSrc.ExternalNeighborCell;
                 if (!swept.Contains(hiNeighbor)) continue;
+                bool requiresBelt = FactoryRuleEvaluator.SourceRequiresBeltInput(layout, hiSrc);
                 bool wouldCapture = piece.Connections is not null
-                    ? piece.AcceptsInputAt(pieceOrigin, pieceHeading, hiNeighbor, hiSrc.WorldFace.Opposite())
-                    : (entryCell ?? current.Cell.Step(moveDir)) == hiNeighbor && (entryDirection ?? moveDir) == hiSrc.WorldFace;
+                    ? piece.AcceptsInputAt(pieceOrigin, pieceHeading, hiNeighbor, hiSrc.WorldFace.Opposite(), requiresBelt)
+                    : !requiresBelt && (entryCell ?? current.Cell.Step(moveDir)) == hiNeighbor && (entryDirection ?? moveDir) == hiSrc.WorldFace;
                 if (wouldCapture) return;
             }
         }
@@ -1938,7 +2503,8 @@ bool hasNearbySiblingRr = false;
             return;
 
         bool canTurn = !usesExplicitOutput && (piece.AllowsTurns || piece.IsJunctionOnly || piece.SegmentKind is TransportSegmentKind.Turn or TransportSegmentKind.FreefallDrop);
-        int? outputDropSight = outputIndex.HasValue && piece.Connections is not null
+        int? outputDropSight = outputDropRules is not null ? outputDropRules.SearchHeight :
+            outputIndex.HasValue && piece.Connections is not null
             ? piece.Connections.Outputs[outputIndex.Value].MaxDropSightHeight
             : null;
         bool isRoundRobinSplitter = piece.Connections is { Distribution: OutputDistribution.RoundRobin, Outputs.Count: > 1 };
@@ -1962,9 +2528,14 @@ bool hasNearbySiblingRr = false;
         int nextSplitterDepth = requireRoundRobinSplit && isRoundRobinSplitter && current.SplitterDepth < requireSplitterDepth
             ? current.SplitterDepth + 1
             : current.SplitterDepth;
+        int? outputHorizontalSight = outputIndex.HasValue && piece.Connections is not null
+            ? piece.Connections.Outputs[outputIndex.Value].MaxHorizontalSight ?? 1
+            : 1;
         var nextState = new SearchState(nextCell, moveDir, canTurn, !usesExplicitOutput && piece.SegmentKind == TransportSegmentKind.Turn,
             HorizontalTurnsOnly: piece.IsJunctionOnly && !piece.AllowsTurns, UnitsPerVolume: unitsPerVolume,
-            MaxDropSightHeight: outputDropSight, SplitterDepth: nextSplitterDepth);
+            MaxDropSightHeight: outputDropSight, SplitterDepth: nextSplitterDepth,
+            RequiresBelt: outputRequiresBelt ?? GetPieceHeadingRules(layout, piece, pieceHeading, pieceRuleCache).RequiresBelt, DropRules: outputDropRules,
+            MaxHorizontalSight: outputHorizontalSight ?? 1);
 
         if (closed.Contains(nextState))
             return;
@@ -1984,7 +2555,8 @@ bool hasNearbySiblingRr = false;
                         var g = guards[gi];
                         if (g.TopOut == net.SourcePort) continue;
                         var expectedFace = c == g.TopOut.ExternalNeighborCell ? g.TopOut.WorldFace.Opposite() : Direction3D.Up;
-                        if (!piece.AcceptsInputAt(pieceOrigin, pieceHeading, c, expectedFace)) continue;
+                        if (!piece.AcceptsInputAt(pieceOrigin, pieceHeading, c, expectedFace,
+                            FactoryRuleEvaluator.SourceRequiresBeltInput(layout, g.TopOut))) continue;
                         // Se esta net sai de uma porta secundária da mesma máquina, jamais pode capturar a saída prioritária.
                         if (g.SecondaryOuts.Contains(net.SourcePort))
                             return;
@@ -2000,7 +2572,8 @@ bool hasNearbySiblingRr = false;
                     if (hp.Definition.MaxDropSightHeight is not int hpSight || hpSight <= 0) continue;
                     var hpExt = hp.ExternalNeighborCell;
                     if (c.X == hpExt.X && c.Z == hpExt.Z && c.Y < hpExt.Y && hpExt.Y - c.Y <= hpSight &&
-                        piece.AcceptsInputAt(pieceOrigin, pieceHeading, c, Direction3D.Up) &&
+                        piece.AcceptsInputAt(pieceOrigin, pieceHeading, c, Direction3D.Up,
+                            FactoryRuleEvaluator.SourceRequiresBeltInput(layout, hp)) &&
                         TransportTopology.IsVerticalDropSightClear(layout, hpExt, c.Y))
                         return;
                 }
@@ -2021,14 +2594,16 @@ bool hasNearbySiblingRr = false;
 
                         if (adjConn.Distribution == OutputDistribution.FirstCompatible)
                         {
-                            foreach (int hiIdx in TransportTopology.OrderTransportOutputs(layout, adjPiece, u.Segment.PieceHeading.Value))
+                            var adjRules = GetPieceHeadingRules(layout, adjPiece, u.Segment.PieceHeading.Value, pieceRuleCache);
+                            bool requiresBelt = adjRules.RequiresBelt;
+                            foreach (int hiIdx in adjRules.OrderedOutputs)
                             {
                                 if (hiIdx == u.Segment.OutputIndex.Value) break;
                                 var hiOut = adjConn.Outputs[hiIdx];
-                                var hiCell = u.Segment.PieceOrigin.Value + TransportPieceDef.OrientOffset(hiOut.Cell, u.Segment.PieceHeading.Value);
+                                var hiCell = u.Segment.PieceOrigin.Value + TransportPieceDef.OrientOffset(hiOut.ExitCell, u.Segment.PieceHeading.Value);
                                 var hiFace = TransportPieceDef.OrientFace(hiOut.Face, u.Segment.PieceHeading.Value);
                                 if (hiCell == adj && hiCell.Step(hiFace) == c &&
-                                    piece.AcceptsInputAt(pieceOrigin, pieceHeading, c, hiFace.Opposite()))
+                                    piece.AcceptsInputAt(pieceOrigin, pieceHeading, c, hiFace.Opposite(), requiresBelt))
                                     return;
                             }
                         }
@@ -2044,7 +2619,7 @@ bool hasNearbySiblingRr = false;
                                     prevStep.OutputIndex == rrIdx)
                                     continue;
                                 var rrOut = adjConn.Outputs[rrIdx];
-                                var rrCell = u.Segment.PieceOrigin.Value + TransportPieceDef.OrientOffset(rrOut.Cell, u.Segment.PieceHeading.Value);
+                                var rrCell = u.Segment.PieceOrigin.Value + TransportPieceDef.OrientOffset(rrOut.ExitCell, u.Segment.PieceHeading.Value);
                                 var rrFace = TransportPieceDef.OrientFace(rrOut.Face, u.Segment.PieceHeading.Value);
                                 if (rrCell == adj && rrCell.Step(rrFace) == c &&
                                     piece.AcceptsInputAt(pieceOrigin, pieceHeading, c, rrFace.Opposite()))
@@ -2056,8 +2631,8 @@ bool hasNearbySiblingRr = false;
 
                 // verticalDropFirstCompatGuard O(1): consulta HashSet pre-computado no inicio do A*
                 if (verticalFirstCompatGuards is not null &&
-                    verticalFirstCompatGuards.Contains(c) &&
-                    piece.AcceptsInputAt(pieceOrigin, pieceHeading, c, Direction3D.Up))
+                    ((verticalFirstCompatGuards.Contains((c, false)) && piece.AcceptsInputAt(pieceOrigin, pieceHeading, c, Direction3D.Up)) ||
+                     (verticalFirstCompatGuards.Contains((c, true)) && piece.AcceptsInputAt(pieceOrigin, pieceHeading, c, Direction3D.Up, requireBelt: true))))
                     return;
             }
 
@@ -2082,7 +2657,7 @@ bool hasNearbySiblingRr = false;
                             {
                                 if (oi == ancOutIdx) continue;
                                 var sibOut = ancConn.Outputs[oi];
-                                var sibCell = ancOrig + TransportPieceDef.OrientOffset(sibOut.Cell, ancHead);
+                                var sibCell = ancOrig + TransportPieceDef.OrientOffset(sibOut.ExitCell, ancHead);
                                 var sibFace = TransportPieceDef.OrientFace(sibOut.Face, ancHead);
                                 var sibNeighbor = sibCell.Step(sibFace);
                                 for (int si = 0; si < swept.Count; si++)
@@ -2110,13 +2685,14 @@ bool hasNearbySiblingRr = false;
         for (int i = 0; i < swept.Count; i++)
         {
             var c = swept[i];
-            if (!IsCellNavigable(layout, c))
+            if (!IsCellNavigable(layout, c, navGrid))
                 return;
 
             totalCongestion += ComputeCellCongestionCost(
                 c, net, volumeRate, unitsPerVolume > 1,
                 piece, pieceOrigin, pieceHeading, outputIndex, usesExplicitOutput, isFreefall: piece.SegmentKind == TransportSegmentKind.FreefallDrop,
-                cellOccupancy, historyPenalty, presentFactor, opt, out bool shared, candidatePreSplitDepth: current.SplitterDepth);
+                cellOccupancy, historyPenalty, presentFactor, opt, out bool shared, candidatePreSplitDepth: current.SplitterDepth,
+                splitPlans: splitPlans, channelHasFilter: channelHasFilter, collectorCorridors: collectorCorridors);
             if (!shared) allShared = false;
         }
 
@@ -2127,25 +2703,53 @@ bool hasNearbySiblingRr = false;
 
         bool onSourceDeck = pieceOrigin.Y == net.SourcePort.WorldCell.Y;
         bool isFlatPiece = piece.IsFlatHorizontal;
-        bool isElevatedHorizChain = piece.Connections is not null
-            && isFlatPiece
-            && pieceOrigin.Y > layout.Space.OverallBounds.Min.Y
-            && !atSource
-            && !onSourceDeck
-            && !current.IncomingDir.IsVertical();
-        double airBeltBias = isElevatedHorizChain
-            ? 5.0 + pieceOrigin.Y * 0.5
-            : (piece.Connections is not null && isFlatPiece && pieceOrigin.Y > layout.Space.OverallBounds.Min.Y ? (onSourceDeck ? 0.0 : 0.25) : 0.0);
+        bool isRampPiece = piece.SegmentKind is TransportSegmentKind.RampOrLiftUp or TransportSegmentKind.RampOrLiftDown;
+        bool isDownChutePiece = !isFlatPiece && !isRampPiece
+            && piece.Connections is { Outputs.Count: > 0 } downConn
+            && downConn.Outputs.All(o => o.Face == Direction3D.Down);
+
+        double elevationBias = 0.0;
+        if (piece.Connections is not null && isFlatPiece && hasGoalYBounds)
+        {
+            // Acima do andar máximo de destino (fora do andar de origem): penaliza pontes aéreas o suficiente
+            // para descer cedo ao plano dos destinos (preservando colunas de queda livre em T1 e evitando
+            // desvios em Y=5 na Baia 1), mantendo o custo estritamente menor que chutes (8.0) e rampas (11-13).
+            if (pieceOrigin.Y > maxGoalY && !onSourceDeck)
+            {
+                bool isElevatedChain = !atSource && !current.IncomingDir.IsVertical();
+                elevationBias = isElevatedChain
+                    ? 3.2 + System.Math.Min(1.3, (pieceOrigin.Y - maxGoalY) * 0.25)
+                    : 0.25;
+            }
+            else if (pieceOrigin.Y < minGoalY)
+            {
+                elevationBias = 0.20 * (minGoalY - pieceOrigin.Y);
+            }
+            else if (minGoalY < maxGoalY && pieceOrigin.Y > minGoalY && !onSourceDeck)
+            {
+                elevationBias = 0.15;
+            }
+        }
+
+        double unpackedCollectorBias = 0.0;
+        if (requirePacked && current.UnitsPerVolume == 1 && piece.StackSize <= 1 && !allShared && !onSourceDeck)
+        {
+            // Em grupos cuja vazão total excede uma esteira solta, incentiva empilhar logo após
+            // sair do andar de coleta em vez de cruzar a plot inteira solto e saturar o tronco.
+            int horizSpan = System.Math.Max(1,
+                System.Math.Abs(nextCell.X - current.Cell.X) + System.Math.Abs(nextCell.Z - current.Cell.Z));
+            unpackedCollectorBias = 0.25 * horizSpan;
+        }
 
         double collectorBonus = 0.0;
         double foreignSourcePenalty = 0.0;
-        if (isFlatPiece && ActiveSourceNeighbors.Value is { Count: > 0 } srcMap)
+        if (isFlatPiece && sourceNeighborMap is { Count: > 0 })
         {
             int sameItemSources = 0;
             int foreignItemSources = 0;
             for (int si = 0; si < swept.Count; si++)
             {
-                if (!srcMap.TryGetValue(swept[si], out var sList)) continue;
+                if (!sourceNeighborMap.TryGetValue(swept[si], out var sList)) continue;
                 for (int k = 0; k < sList.Count; k++)
                 {
                     var s = sList[k];
@@ -2270,10 +2874,14 @@ bool hasNearbySiblingRr = false;
                 containerBias = 14.0;
             else if (piece.StackSize > 1 || piece.TakeUnitsPerVolume > 0)
                 containerBias = 8.0;
+            else if (isRampPiece)
+                containerBias = piece.SegmentKind == TransportSegmentKind.RampOrLiftDown && canUseFreefall ? 12.0 : 10.0;
+            else if (isDownChutePiece)
+                containerBias = canUseFreefall ? 7.0 : 2.5;
             else if (!isFlatPiece && piece.Connections is not null && piece.SweptLocalCells.Count >= 6)
-                containerBias = 4.0;
+                containerBias = 6.0;
         }
-        double moveCost = piece.RoutingCost + containerBias + foreignSourcePenalty + (allShared ? 0.0 : objectPenalty) + transitPenalty + outputPriorityPenalty + (allShared ? 0.0 : airBeltBias) - collectorBonus;
+        double moveCost = piece.RoutingCost + containerBias + foreignSourcePenalty + (allShared ? 0.0 : objectPenalty) + transitPenalty + outputPriorityPenalty + (allShared ? 0.0 : elevationBias) + unpackedCollectorBias - collectorBonus;
         if ((allShared && isFlatPiece) || rrSharedFreeBranch)
             moveCost = System.Math.Max(0.10, System.Math.Min(moveCost - pieceDiscount, moveCost * 0.12));
         else
@@ -2323,7 +2931,13 @@ bool hasNearbySiblingRr = false;
         Dictionary<SearchState, TransitionStep> cameFrom,
         HashSet<SearchState> closed,
         bool isAtSourcePort,
-        bool allowGenericVerticalDrop)
+        bool allowGenericVerticalDrop,
+        List<PreparedInputEntry>? verticalEntries,
+        GoalTarget[] airborneGoals,
+        NavGrid? navGrid,
+        Dictionary<string, RoundRobinFanoutGuide.NetSplitPlan>? splitPlans,
+        bool channelHasFilter,
+        int maxPieceDropReceiveBonus = 0)
     {
         double gravity = layout.Ruleset.Gravity;
         double volumeRate = net.VolumeRate(current.UnitsPerVolume);
@@ -2331,10 +2945,9 @@ bool hasNearbySiblingRr = false;
         int? dropSightLimit = current.MaxDropSightHeight;
         if (dropSightLimit == 0) return;
 
-        if (!isAtSourcePort && opt.EnableBallisticArcs)
+        if (!isAtSourcePort && opt.EnableBallisticArcs && !current.RequiresBelt)
         {
-            var airborneGoals = validGoals.Where(g => g.Port.Definition.CapturesAirborne).ToList();
-            if (airborneGoals.Count > 0)
+            if (airborneGoals.Length > 0)
             {
                 int maxArcDrop = System.Math.Min(current.Cell.Y - layout.Space.OverallBounds.Min.Y, opt.MaxBallisticDropCells);
                 if (dropSightLimit is int arcSightCap)
@@ -2367,11 +2980,12 @@ bool hasNearbySiblingRr = false;
                             }
 
                             if (landCell != g.Cell || heading == g.ExitDir.Opposite()) continue;
-                            if (dropSightLimit is int arcGoalSight)
+                            if (dropSightLimit.HasValue || current.DropRules is not null)
                             {
                                 int portDrop = current.Cell.Y - g.Port.WorldCell.Y;
                                 int effectiveArcDrop = g.ExitDir == Direction3D.Down ? (current.Cell.Y - landCell.Y) + 1 : (current.Cell.Y - landCell.Y);
-                                if (System.Math.Max(portDrop, effectiveArcDrop) > arcGoalSight) continue;
+                                var (id, tags) = FactoryRuleEvaluator.ElementAt(layout, g.Port.WorldCell);
+                                if (!current.AllowsDrop(System.Math.Max(portDrop, effectiveArcDrop), id, tags)) continue;
                             }
                             swept.Remove(g.Cell);
                             swept.Add(g.Cell);
@@ -2383,11 +2997,12 @@ bool hasNearbySiblingRr = false;
                             bool navigable = true;
                             for (int i = 0; i < swept.Count; i++)
                             {
-                                if (!IsCellNavigable(layout, swept[i])) { navigable = false; break; }
+                                if (!IsCellNavigable(layout, swept[i], navGrid)) { navigable = false; break; }
                                 totalCongestion += ComputeCellCongestionCost(
                                     swept[i], net, volumeRate, current.UnitsPerVolume > 1,
                                     null, null, null, null, false, isFreefall: false,
-                                    cellOccupancy, historyPenalty, presentFactor, opt, out _, candidatePreSplitDepth: current.SplitterDepth);
+                                    cellOccupancy, historyPenalty, presentFactor, opt, out _, candidatePreSplitDepth: current.SplitterDepth,
+                                    splitPlans: splitPlans, channelHasFilter: channelHasFilter);
                             }
                             if (!navigable) continue;
 
@@ -2412,12 +3027,12 @@ bool hasNearbySiblingRr = false;
         if (allowGenericVerticalDrop && !current.IncomingDir.IsVertical())
         {
             var dropTopCell = isAtSourcePort ? net.SourcePort.ExternalNeighborCell : current.Cell.Step(current.IncomingDir);
-            if (!IsCellNavigable(layout, dropTopCell)) return;
+            if (!IsCellNavigable(layout, dropTopCell, navGrid)) return;
             if (!isAtSourcePort && cameFrom.TryGetValue(current, out var prevDropStep) && prevDropStep.SweptCells.Contains(dropTopCell)) return;
 
             int maxDrop = dropTopCell.Y - layout.Space.OverallBounds.Min.Y;
             if (dropSightLimit is int vertSightCap)
-                maxDrop = System.Math.Min(maxDrop, vertSightCap - 1);
+                maxDrop = System.Math.Min(maxDrop, vertSightCap + maxPieceDropReceiveBonus - current.Fallen - 1);
             if (maxDrop < 0) return;
             var colSwept = new List<GridCoord3D>(maxDrop + 1);
             double colCongestion = 0.0;
@@ -2426,7 +3041,8 @@ bool hasNearbySiblingRr = false;
             colCongestion += ComputeCellCongestionCost(
                 dropTopCell, net, volumeRate, current.UnitsPerVolume > 1,
                 null, null, null, null, false, isFreefall: true,
-                cellOccupancy, historyPenalty, presentFactor, opt, out _, candidatePreSplitDepth: current.SplitterDepth);
+                cellOccupancy, historyPenalty, presentFactor, opt, out _, candidatePreSplitDepth: current.SplitterDepth,
+                splitPlans: splitPlans, channelHasFilter: channelHasFilter);
 
             int startDy = 0;
             for (int dy = startDy; dy <= maxDrop; dy++)
@@ -2434,12 +3050,13 @@ bool hasNearbySiblingRr = false;
                 var cellBelow = new GridCoord3D(dropTopCell.X, dropTopCell.Y - dy, dropTopCell.Z);
                 if (dy > 0)
                 {
-                    if (!IsCellNavigable(layout, cellBelow)) break;
+                    if (!IsCellNavigable(layout, cellBelow, navGrid)) break;
                     colSwept.Add(cellBelow);
                     colCongestion += ComputeCellCongestionCost(
                         cellBelow, net, volumeRate, current.UnitsPerVolume > 1,
                         null, null, null, null, false, isFreefall: true,
-                        cellOccupancy, historyPenalty, presentFactor, opt, out _, candidatePreSplitDepth: current.SplitterDepth);
+                        cellOccupancy, historyPenalty, presentFactor, opt, out _, candidatePreSplitDepth: current.SplitterDepth,
+                        splitPlans: splitPlans, channelHasFilter: channelHasFilter);
                 }
 
                 var under = cellBelow.Step(Direction3D.Down);
@@ -2449,13 +3066,36 @@ bool hasNearbySiblingRr = false;
                     cellBelow.Y <= layout.Space.OverallBounds.Min.Y + 2 ||
                     topFreefallGoalHere ||
                     goalsByCell.Contains(under) ||
-                    !IsCellNavigable(layout, under) ||
+                    !IsCellNavigable(layout, under, navGrid) ||
                     layout.Space.HasPlatformSupportAt(cellBelow) ||
                     cellOccupancy.ContainsKey(under);
+                if (!usefulLanding && verticalEntries is not null)
+                {
+                    for (int vi = 0; vi < verticalEntries.Count; vi++)
+                    {
+                        var entry = verticalEntries[vi];
+                        if (entry.IsAirSegment) continue;
+                        var baseOrig = under - entry.ContactRel;
+                        bool ok = true;
+                        var sRel = entry.SweptRel;
+                        for (int si = 0; si < sRel.Length; si++)
+                        {
+                            if (!IsCellNavigable(layout, baseOrig + sRel[si], navGrid))
+                            {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if (ok) { usefulLanding = true; break; }
+                    }
+                }
 
                 if (!usefulLanding) continue;
 
-                var nextState = new SearchState(cellBelow, Direction3D.Down, CanTurn: false, UnitsPerVolume: current.UnitsPerVolume, MaxDropSightHeight: dropSightLimit is int sc ? System.Math.Max(0, sc - dy) : null, SplitterDepth: current.SplitterDepth);
+                var nextState = new SearchState(cellBelow, Direction3D.Down, CanTurn: false, UnitsPerVolume: current.UnitsPerVolume,
+                    MaxDropSightHeight: dropSightLimit,
+                    SplitterDepth: current.SplitterDepth, RequiresBelt: current.RequiresBelt,
+                    DropRules: current.DropRules, Fallen: dropSightLimit.HasValue || current.DropRules is not null ? current.Fallen + dy : 0);
                 if (closed.Contains(nextState)) continue;
 
                 double dropCost = opt.FreefallStepCost * System.Math.Max(1, dy) + (isAtSourcePort ? 0.35 : 0.0);
@@ -2473,6 +3113,10 @@ bool hasNearbySiblingRr = false;
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
     private static bool IsCellNavigable(FactoryLayout layout, GridCoord3D cell) =>
         ActiveNavGrid.Value is { } nav ? nav.IsNavigable(cell) : IsCellNavigableSlow(layout, cell);
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    private static bool IsCellNavigable(FactoryLayout layout, GridCoord3D cell, NavGrid? navGrid) =>
+        navGrid is not null ? navGrid.IsNavigable(cell) : IsCellNavigableSlow(layout, cell);
 
     private static bool IsCellNavigableSlow(FactoryLayout layout, GridCoord3D cell)
     {
@@ -2535,8 +3179,8 @@ bool hasNearbySiblingRr = false;
                 {
                     int minInY = p.LocalInputPorts.Count > 0 ? p.LocalInputPorts.Min(ip => ip.Cell.Y) : p.SweptLocalCells.Min(c => c.Y);
                     int maxInY = p.LocalInputPorts.Count > 0 ? p.LocalInputPorts.Max(ip => ip.Cell.Y) : p.SweptLocalCells.Max(c => c.Y);
-                    int maxOutY = pc.Outputs.Max(o => o.Cell.Y + (o.Face == Direction3D.Up ? 1 : 0));
-                    int minOutY = pc.Outputs.Min(o => o.Cell.Y - (o.Face == Direction3D.Down ? 1 : 0));
+                    int maxOutY = pc.Outputs.Max(o => o.ExitCell.Y + (o.Face == Direction3D.Up ? 1 : 0));
+                    int minOutY = pc.Outputs.Min(o => o.ExitCell.Y - (o.Face == Direction3D.Down ? 1 : 0));
                     int upGain = maxOutY - minInY;
                     int downGain = maxInY - minOutY;
                     if (upGain > 0)
@@ -2589,9 +3233,10 @@ bool hasNearbySiblingRr = false;
     /// ancestral (profundidade &gt; prefixo comum), impedindo que ramos separados voltem a se fundir
     /// em uma mesma esteira FirstCompatible e destruam o balanceamento RoundRobin.
     /// </summary>
-    private static bool AreDivergedSplitSiblings(string netIdA, int preSplitDepthA, string netIdB, int preSplitDepthB)
+    private static bool AreDivergedSplitSiblings(string netIdA, int preSplitDepthA, string netIdB, int preSplitDepthB,
+        Dictionary<string, RoundRobinFanoutGuide.NetSplitPlan>? plans = null)
     {
-        var plans = ActiveSplitPlans.Value;
+        plans ??= ActiveSplitPlans.Value;
         if (plans is null || plans.Count == 0) return false;
         if (!plans.TryGetValue(netIdA, out var planA) || !plans.TryGetValue(netIdB, out var planB))
             return false;
@@ -2617,7 +3262,10 @@ bool hasNearbySiblingRr = false;
         double presentFactor,
         RoutingOptions opt,
         out bool sharedCompatibleFlow,
-        int candidatePreSplitDepth = 0)
+        int candidatePreSplitDepth = 0,
+        Dictionary<string, RoundRobinFanoutGuide.NetSplitPlan>? splitPlans = null,
+        bool? channelHasFilter = null,
+        Dictionary<string, (int CorridorId, double CorridorRate)>? collectorCorridors = null)
     {
         sharedCompatibleFlow = false;
         int conflictingUsers = 0;
@@ -2635,7 +3283,7 @@ bool hasNearbySiblingRr = false;
 
                 bool sameChannel = string.Equals(entry.ChannelId, net.EffectiveChannelId, StringComparison.OrdinalIgnoreCase);
                 bool sameItem = string.Equals(entry.ItemId, net.ItemId, StringComparison.OrdinalIgnoreCase);
-                bool divergedSiblings = sameItem && AreDivergedSplitSiblings(net.NetId, candidatePreSplitDepth, entry.NetId, entry.PreSplitDepth);
+                bool divergedSiblings = sameItem && splitPlans is { Count: > 0 } && AreDivergedSplitSiblings(net.NetId, candidatePreSplitDepth, entry.NetId, entry.PreSplitDepth, splitPlans);
                 bool flowRuleAllows = sameChannel && !divergedSiblings && ((opt.AllowSameItemSharing && sameItem) || opt.AllowMixedItemsOnLine);
 
                 bool geometryMatches = true;
@@ -2679,22 +3327,60 @@ bool hasNearbySiblingRr = false;
 
         double combinedTotal = combinedLoose + combinedPacked;
         bool exceedsPieceRate = candidatePiece is not null && !candidatePiece.SupportsRates(combinedLoose, combinedPacked);
+        double corridorOverflowPenalty = 0.0;
         if (combinedTotal > opt.GetChannelRateCap(net.EffectiveChannelId) + 1e-9 || exceedsPieceRate)
+        {
             conflictingUsers += System.Math.Max(1, compatibleUsers);
-        else if (conflictingUsers == 0 && compatibleUsers > 0 && mixedCompatibleUsers == 0)
-            sharedCompatibleFlow = true;
+        }
+        else
+        {
+            // Se esta net solta faz parte de um corredor coletor e está tentando fundir-se a outro
+            // corredor solto cuja soma projetada excederia a peça, desencoraja o compartilhamento solto
+            // para que o A* prefira empilhar antes da junção (sem criar conflito rígido se não couber).
+            if (!isPacked && candidatePiece is { StackSize: <= 1 } && collectorCorridors is not null &&
+                compatibleUsers > 0 && users is not null && collectorCorridors.TryGetValue(net.NetId, out var myCorr))
+            {
+                bool hasOtherCorridor = false;
+                foreach (var entry in users.Values)
+                {
+                    if (string.Equals(entry.NetId, net.NetId, StringComparison.OrdinalIgnoreCase) || entry.Packed)
+                        continue;
+                    if (collectorCorridors.TryGetValue(entry.NetId, out var otherCorr) && otherCorr.CorridorId != myCorr.CorridorId)
+                    {
+                        hasOtherCorridor = true;
+                        break;
+                    }
+                }
+                if (hasOtherCorridor)
+                {
+                    var seenCorridors = new HashSet<int> { myCorr.CorridorId };
+                    double projectedLoose = myCorr.CorridorRate;
+                    foreach (var entry in users.Values)
+                    {
+                        if (string.Equals(entry.NetId, net.NetId, StringComparison.OrdinalIgnoreCase) || entry.Packed)
+                            continue;
+                        if (collectorCorridors.TryGetValue(entry.NetId, out var otherCorr) && seenCorridors.Add(otherCorr.CorridorId))
+                            projectedLoose += otherCorr.CorridorRate;
+                    }
+                    if (!candidatePiece.SupportsRates(projectedLoose, combinedPacked))
+                        corridorOverflowPenalty = 12.0;
+                }
+            }
+            if (corridorOverflowPenalty <= 0.0 && conflictingUsers == 0 && compatibleUsers > 0 && mixedCompatibleUsers == 0)
+                sharedCompatibleFlow = true;
+        }
 
         // Penalidade suave para evitar mistura gratuita de itens diferentes na mesma esteira quando
         // não há filtro no catálogo (ainda permite mistura quando um corredor ou porta exige).
         double mixedPenalty = 0.0;
         if (mixedCompatibleUsers > 0 && candidateIsConfigured &&
-            !(opt.TransportPieces?.Any(p => p.IsFilter && string.Equals(p.ChannelId, net.EffectiveChannelId, StringComparison.OrdinalIgnoreCase)) ?? false))
+            !(channelHasFilter ?? (opt.TransportPieces?.Any(p => p.IsFilter && string.Equals(p.ChannelId, net.EffectiveChannelId, StringComparison.OrdinalIgnoreCase)) ?? false)))
         {
             mixedPenalty = mixedCompatibleUsers * (12.0 + presentFactor * 0.35);
         }
 
         double history = historyPenalty.GetValueOrDefault(cell);
-        return history + mixedPenalty + (conflictingUsers > 0 ? (60.0 + presentFactor) * conflictingUsers : 0.0);
+        return history + mixedPenalty + corridorOverflowPenalty + (conflictingUsers > 0 ? (60.0 + presentFactor) * conflictingUsers : 0.0);
     }
 
     private static bool IsCellCongested(Dictionary<string, NetOccupancyEntry> users, RoutingOptions opt) =>
@@ -2992,18 +3678,22 @@ bool hasNearbySiblingRr = false;
         PriorityQueue<SearchState, double> openSet,
         Dictionary<SearchState, double> gScore,
         Dictionary<SearchState, TransitionStep> cameFrom,
-        HashSet<SearchState> closed)
+        HashSet<SearchState> closed,
+        NavGrid? navGrid = null,
+        Dictionary<string, RoundRobinFanoutGuide.NetSplitPlan>? splitPlans = null,
+        bool channelHasFilter = false)
     {
         double volumeRate = net.VolumeRate(current.UnitsPerVolume);
         if (volumeRate > opt.GetChannelRateCap(net.EffectiveChannelId) + 1e-9) return;
 
         var entryCell = current.Cell.Step(current.IncomingDir);
-        if (current.MustTurn || !IsCellNavigable(layout, entryCell)) return;
+        if (current.MustTurn || !IsCellNavigable(layout, entryCell, navGrid)) return;
 
         double entryCongestion = ComputeCellCongestionCost(
             entryCell, net, volumeRate, current.UnitsPerVolume > 1,
             null, null, null, null, false, isFreefall: false,
-            cellOccupancy, historyPenalty, presentFactor, opt, out _, candidatePreSplitDepth: current.SplitterDepth);
+            cellOccupancy, historyPenalty, presentFactor, opt, out _, candidatePreSplitDepth: current.SplitterDepth,
+            splitPlans: splitPlans, channelHasFilter: channelHasFilter);
 
         foreach (var g in validGoals)
         {
@@ -3014,7 +3704,8 @@ bool hasNearbySiblingRr = false;
             double goalCongestion = ComputeCellCongestionCost(
                 g.Cell, net, volumeRate, current.UnitsPerVolume > 1,
                 null, null, null, null, false, isFreefall: false,
-                cellOccupancy, historyPenalty, presentFactor, opt, out _, candidatePreSplitDepth: current.SplitterDepth);
+                cellOccupancy, historyPenalty, presentFactor, opt, out _, candidatePreSplitDepth: current.SplitterDepth,
+                splitPlans: splitPlans, channelHasFilter: channelHasFilter);
 
             for (int i = 0; i < teleporters.Count; i++)
             {

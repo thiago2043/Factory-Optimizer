@@ -153,7 +153,9 @@ public static class AnchorAutoPlacer
             bool hasFixedTemplate = autoSells.Any(a => a.PlacementMode == AnchorPlacementMode.AutoPlaceFixedSize);
             bool canAutoReplicateByCost = beltCostPerCell > 0.0 && hasFixedTemplate;
 
-            int maxAutoCopies = autoSells.All(a => a.PurchasePrice <= 1e-6) ? 8 : 4;
+            int maxAutoCopies = autoSells.All(a => a.PurchasePrice <= 1e-6)
+                ? System.Math.Max(8, System.Math.Min(sellDemands.Count, 16))
+                : 4;
             int upperCap = System.Math.Max(autoSells.Count, System.Math.Min(sellDemands.Count, maxAutoCopies));
             int maxDesired = minSellZoneCount.HasValue
                 ? upperCap

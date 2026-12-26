@@ -1,4 +1,5 @@
 using FactoryOptimizer.Core.Geometry;
+using FactoryOptimizer.Core.Layout;
 
 namespace FactoryOptimizer.Godot.Viewport;
 
@@ -11,12 +12,24 @@ public enum LayerViewMode
     XRay      = 3
 }
 
+/// <summary>Estado visual do guia de montagem em blocos aplicado pelo renderizador 3D.</summary>
+public sealed record BuildGuideRenderState(
+    bool IsActive,
+    bool ShowFutureAsGhost,
+    IReadOnlySet<string> BuiltEntityIds,
+    IReadOnlySet<string> CurrentEntityIds,
+    IReadOnlySet<BuildGuidePieceKey> BuiltTransportPieces,
+    IReadOnlySet<BuildGuidePieceKey> CurrentTransportPieces,
+    bool ShowCurrentThroughWalls = true);
+
 /// <summary>Configuração de renderização do viewport 2D/3D.</summary>
 public readonly record struct ViewportRenderSettings(
     LayerViewMode LayerMode,
     int TargetLayerY,
     bool ShowLabels,
-    bool ShowDirectionArrows)
+    bool ShowDirectionArrows,
+    BuildGuideRenderState? BuildGuide = null,
+    string? HighlightItemId = null)
 {
     public static readonly ViewportRenderSettings Default = new(LayerViewMode.All, 0, true, true);
 }

@@ -7,7 +7,9 @@ namespace FactoryOptimizer.Godot.UI;
 internal sealed partial class VoxelPaintPanel : VBoxContainer
 {
     private readonly Dictionary<PaintTarget, string> _paint = new();
-    private readonly OptionButton _scope = new() { ClipText = true, FitToLongestItem = false, CustomMinimumSize = new Vector2(0, 40) };
+    private readonly HashSet<PaintTarget> _edited = new();
+    private readonly OptionButton _scope = new() { ClipText = true, FitToLongestItem = false, CustomMinimumSize = new Vector2(0, 40),
+        TooltipText = "Escolha qual parte da peça o pincel ou a borracha altera." };
     private readonly ScreenColorPickerButton _color = new()
     {
         Color = new Color(0.20f, 0.70f, 0.97f), EditAlpha = false, CustomMinimumSize = new Vector2(48, 40),
@@ -20,6 +22,7 @@ internal sealed partial class VoxelPaintPanel : VBoxContainer
     private (PaintTarget Target, Color BaseColor)? _selectedFace;
 
     public IReadOnlyDictionary<PaintTarget, string> Paint => _paint;
+    public IReadOnlySet<PaintTarget> Edits => _edited;
     public event Action? Changed;
 
     public override void _Ready()
@@ -27,6 +30,9 @@ internal sealed partial class VoxelPaintPanel : VBoxContainer
         _scope.AddItem("Cubo inteiro");
         _scope.AddItem("Uma face");
         _scope.AddItem("Pixels da face");
+        CatalogEditorTabs.DescribeOptions(_scope, "Aplica tinta à base de todo o cubo escolhido.",
+            "Aplica tinta somente à face escolhida na prévia.",
+            "Abre a grade da face clicada para colorir ou apagar cada pixel.");
         _scope.ItemSelected += _ => UpdateGrid();
         AddChild(_scope);
         var brush = new HBoxContainer();
@@ -66,6 +72,7 @@ internal sealed partial class VoxelPaintPanel : VBoxContainer
     public void Load(IReadOnlyDictionary<PaintTarget, string>? paint)
     {
         _paint.Clear();
+        _edited.Clear();
         if (paint is not null)
             foreach (var (target, color) in paint)
                 _paint.Add(target, color);
@@ -101,6 +108,8 @@ internal sealed partial class VoxelPaintPanel : VBoxContainer
 
     private void Apply(PaintTarget target)
     {
+        // Uma cor igual à mostrada na prévia ainda pode alterar outra peça sobreposta.
+        _edited.Add(target);
         string color = "#" + _color.Color.ToHtml(false);
         if (_erase.ButtonPressed ? _paint.Remove(target) : _paint.GetValueOrDefault(target) != color)
         {

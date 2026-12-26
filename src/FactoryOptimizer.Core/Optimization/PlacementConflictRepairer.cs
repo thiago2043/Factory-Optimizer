@@ -400,7 +400,7 @@ internal static class PlacementConflictRepairer
                     continue;
 
                 // Pontua abertura real de saída e entrada antes de gastar tempo chamando o roteador
-                double score = ScoreLocalPose(cand, area, minSpan, IsFree, machine.Origin);
+                double score = ScoreLocalPose(layout, cand, area, minSpan, IsFree, machine.Origin);
                 results.Add((cand, score));
             }
         }
@@ -413,6 +413,7 @@ internal static class PlacementConflictRepairer
     }
 
     private static double ScoreLocalPose(
+        FactoryLayout layout,
         MachineInstance cand,
         BoundingBox3D area,
         int minSpan,
@@ -424,16 +425,9 @@ internal static class PlacementConflictRepairer
 
         // 1. Abertura da saída prioritária (bolsão de pelo menos (minSpan+1) x minSpan)
         var outPorts = cand.Definition.OutputPriority.Count > 0
-            ? ports.Where(p => p.Definition.Direction != PortDirection.Input && !p.WorldFace.IsVertical())
-                .OrderBy(p =>
-                {
-                    int idx = cand.Definition.OutputPriority.ToList().FindIndex(id =>
-                        string.Equals(id, p.Definition.Id, StringComparison.OrdinalIgnoreCase));
-                    return idx < 0 ? int.MaxValue : idx;
-                }).Take(1).ToArray()
-            : ports.Where(p => p.Definition.Direction != PortDirection.Input && !p.WorldFace.IsVertical()).Take(1).ToArray();
-
-        foreach (var op in outPorts)
+            ? TransportTopology.OrderMachineOutputs(layout, cand, ports)
+            : ports.Where(p => p.Definition.Direction != PortDirection.Input);
+        foreach (var op in outPorts.Where(p => !p.WorldFace.IsVertical()).Take(1))
         {
             int clearDepth = 0;
             for (int step = 1; step <= minSpan + 2; step++)

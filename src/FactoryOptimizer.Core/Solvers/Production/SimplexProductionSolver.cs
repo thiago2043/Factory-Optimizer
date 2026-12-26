@@ -5,9 +5,9 @@ using FactoryOptimizer.Core.Solvers.Math;
 namespace FactoryOptimizer.Core.Solvers.Production;
 
 /// <summary>
-/// Resolve a cadeia de produÃ§Ã£o globalmente via ProgramaÃ§Ã£o Linear.
+/// Resolve a cadeia de produção globalmente via Programação Linear.
 /// Trata nativamente receitas alternativas, subprodutos reaproveitados, loops de reciclagem,
-/// limites de mÃ¡quinas/recursos/energia e referÃªncias por tags '@'.
+/// limites de máquinas/recursos/energia e referências por tags '@'.
 /// </summary>
 public sealed class SimplexProductionSolver : IProductionSolver
 {
@@ -18,7 +18,7 @@ public sealed class SimplexProductionSolver : IProductionSolver
     private sealed record RecipeMachineVar(int VarIndex, RecipeDef Recipe, MachineDef Machine, double CyclesPerSecPerMachine);
     private sealed record TagBridgeVar(int VarIndex, string ConcreteItemId, string TagToken, bool IsInputBridge);
 
-    /// <summary>InjeÃ§Ã£o de dependÃªncia: permite plugar qualquer solver LP que implemente ILinearProgramSolver.</summary>
+    /// <summary>Injeção de dependência: permite plugar qualquer solver LP que implemente ILinearProgramSolver.</summary>
     public SimplexProductionSolver(ILinearProgramSolver? lpSolver = null)
     {
         _lpSolver = lpSolver ?? new TwoPhaseSimplexSolver();
@@ -42,7 +42,7 @@ public sealed class SimplexProductionSolver : IProductionSolver
         {
             return ProductionPlan.Failed(
                 ProductionSolveStatus.InvalidInput,
-                "Informe ao menos uma meta de produÃ§Ã£o positiva ou use um objetivo de lucro com limites.");
+                "Informe ao menos uma meta de produção positiva ou use um objetivo de lucro com limites.");
         }
 
         var lp = new LinearProgram(OptimizationSense.Minimize);
@@ -89,7 +89,7 @@ public sealed class SimplexProductionSolver : IProductionSolver
             }
         }
 
-        // 2. Pontes lineares para tags '@' (evita explosÃ£o combinatÃ³ria em receitas genÃ©ricas)
+        // 2. Pontes lineares para tags '@' (evita explosão combinatória em receitas genéricas)
         //    - Se uma receita consome '@madeira', cada item concreto com '@madeira' ganha uma ponte: item -> @madeira
         //    - Se uma receita produz '@placa', cada item concreto com '@placa' ganha uma ponte: @placa -> item
         var tagBridges = new List<TagBridgeVar>();
@@ -98,7 +98,8 @@ public sealed class SimplexProductionSolver : IProductionSolver
         foreach (var token in allItemTokens.Where(TagSet.IsReferenceSelector).ToList())
         {
             var matchingItems = catalog.FindItemsMatchingReference(token);
-            bool usedAsInput = recipeVars.Any(v => v.Recipe.Inputs.ContainsKey(token));
+            bool usedAsInput = request.TargetRates.GetValueOrDefault(token) > ActivityEps
+                || recipeVars.Any(v => v.Recipe.Inputs.ContainsKey(token));
             bool usedAsOutput = producedTokens.Contains(token);
 
             foreach (var item in matchingItems)
@@ -118,7 +119,7 @@ public sealed class SimplexProductionSolver : IProductionSolver
             }
         }
 
-        // 3. VariÃ¡veis de fornecimento externo (matÃ©rias-primas) e excedentes (sobra / venda)
+        // 3. Variáveis de fornecimento externo (matérias-primas) e excedentes (sobra / venda)
         var rawVars = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         var surplusVars = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
 
@@ -146,13 +147,13 @@ public sealed class SimplexProductionSolver : IProductionSolver
 
             if (request.AllowSurplus && !isTag)
             {
-                // Se RevenueWeight > 0, excedentes podem ser vendidos (sinal negativo na minimizaÃ§Ã£o)
+                // Se RevenueWeight > 0, excedentes podem ser vendidos (sinal negativo na minimização)
                 double surplusObjCoef = obj.SurplusPenaltyWeight - (obj.RevenueWeight * unitValue);
                 surplusVars[token] = lp.AddVariable($"surplus[{token}]", surplusObjCoef);
             }
         }
 
-        // 4. RestriÃ§Ãµes de conservaÃ§Ã£o de massa por item/tag:
+        // 4. Restrições de conservação de massa por item/tag:
         //    sum(prod - cons) * m_v + bridge_in/out + raw_i - surplus_i == target_i
         foreach (var token in allItemTokens.OrderBy(t => t, StringComparer.OrdinalIgnoreCase))
         {
@@ -204,7 +205,7 @@ public sealed class SimplexProductionSolver : IProductionSolver
             }
         }
 
-        // 5. Limites de fornecimento de matÃ©rias-primas
+        // 5. Limites de fornecimento de matérias-primas
         foreach (var (itemId, limit) in request.RawSupplyLimits)
         {
             if (rawVars.TryGetValue(itemId, out var rawIdx))
@@ -217,7 +218,7 @@ public sealed class SimplexProductionSolver : IProductionSolver
             }
         }
 
-        // 6. Limites por tipo de mÃ¡quina
+        // 6. Limites por tipo de máquina
         foreach (var (machineId, maxCount) in request.MachineLimits)
         {
             var coefs = new Dictionary<int, double>();
@@ -228,7 +229,7 @@ public sealed class SimplexProductionSolver : IProductionSolver
                 lp.AddConstraint($"mach_cap[{machineId}]", coefs, ConstraintSense.LessOrEqual, maxCount);
         }
 
-        // 7. Limite global de mÃ¡quinas, energia e Ã¡rea
+        // 7. Limite global de máquinas, energia e área
         if (request.MaxTotalMachines.HasValue && recipeVars.Count > 0)
         {
             var coefs = recipeVars.ToDictionary(v => v.VarIndex, v => 1.0 / v.CyclesPerSecPerMachine);
@@ -260,7 +261,7 @@ public sealed class SimplexProductionSolver : IProductionSolver
         {
             return ProductionPlan.Failed(
                 ProductionSolveStatus.Infeasible,
-                "InviÃ¡vel: nÃ£o existe combinaÃ§Ã£o de receitas que atenda Ã s metas dentro dos limites configurados.",
+                "Inviável: não existe combinação de receitas que atenda às metas dentro dos limites configurados.",
                 result.Iterations);
         }
 
@@ -268,7 +269,7 @@ public sealed class SimplexProductionSolver : IProductionSolver
         {
             return ProductionPlan.Failed(
                 ProductionSolveStatus.Unbounded,
-                "Ilimitado: o objetivo pode crescer indefinidamente. Defina limites de mÃ¡quinas, recursos ou Ã¡rea.",
+                "Ilimitado: o objetivo pode crescer indefinidamente. Defina limites de máquinas, recursos ou área.",
                 result.Iterations);
         }
 
@@ -276,11 +277,11 @@ public sealed class SimplexProductionSolver : IProductionSolver
         {
             return ProductionPlan.Failed(
                 ProductionSolveStatus.IterationLimitReached,
-                "Limite de iteraÃ§Ãµes do solver atingido antes da convergÃªncia.",
+                "Limite de iterações do solver atingido antes da convergência.",
                 result.Iterations);
         }
 
-        // 9. ReconstrÃ³i o plano estruturado de produÃ§Ã£o a partir da soluÃ§Ã£o Ã³tima
+        // 9. Reconstrói o plano estruturado de produção a partir da solução ótima
         return BuildPlanFromSolution(catalog, request, recipeVars, rawVars, surplusVars, tagBridges, result);
     }
 
@@ -349,7 +350,7 @@ public sealed class SimplexProductionSolver : IProductionSolver
                 surplusRates[itemId] = rate;
         }
 
-        // Calcula lucro lÃ­quido/s real (Receita de metas + excedentes vendidos - custo de MP - custo de energia)
+        // Calcula lucro líquido/s real (Receita de metas + excedentes vendidos - custo de MP - custo de energia)
         double revenue = 0.0;
         foreach (var (itemId, rate) in request.TargetRates)
         {
@@ -377,27 +378,25 @@ public sealed class SimplexProductionSolver : IProductionSolver
         double powerCost = totalPower * (request.Objective.RevenueWeight > 0.0 ? request.Objective.PowerWeight : 0.0);
         double netProfit = revenue - rawCost - powerCost;
 
-        // Monta grafo de fluxo lÃ³gico (produtor -> consumidor) para alimentar Posicionador e Roteador
-        var flows = ProductionFlows.Build(allocations, rawRates, request.TargetRates, surplusRates, ActivityEps);
+        // Monta grafo de fluxo lógico (produtor -> consumidor) para alimentar Posicionador e Roteador
         var transfers = tagBridges.Where(bridge => result.VariableValues[bridge.VarIndex] > ActivityEps)
             .Select(bridge => new ResolvedTagTransfer(bridge.ConcreteItemId, bridge.TagToken, bridge.IsInputBridge,
                 result.VariableValues[bridge.VarIndex])).ToArray();
 
         return new ProductionPlan(
             status: ProductionSolveStatus.Optimal,
-            message: $"Ã“timo global provado pelo Simplex em {result.Iterations} iteraÃ§Ã£o(Ãµes) ({request.Objective.Name}).",
+            message: $"Ótimo global provado pelo Simplex em {result.Iterations} iteração(ões) ({request.Objective.Name}).",
             simplexIterations: result.Iterations,
             allocations: allocations,
             exactMachinesByType: exactByMachine,
             roundedMachinesByType: roundedByMachine,
             rawMaterialRates: rawRates,
             surplusRates: surplusRates,
-            flowRequirements: flows,
+            flowRequirements: ProductionFlows.Build(allocations, rawRates, request.TargetRates, surplusRates, ActivityEps, transfers, catalog),
             totalPower: totalPower,
             totalFootprintArea: totalArea,
             netProfitPerSecond: netProfit,
-            dependencyFlows: transfers.Length == 0 ? flows :
-                ProductionFlows.Build(allocations, rawRates, request.TargetRates, surplusRates, ActivityEps, transfers),
+            dependencyFlows: ProductionFlows.Build(allocations, rawRates, request.TargetRates, surplusRates, ActivityEps, transfers),
             targetRates: request.TargetRates);
     }
 

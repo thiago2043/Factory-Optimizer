@@ -2,6 +2,7 @@ using FactoryOptimizer.Core.Application;
 using FactoryOptimizer.Core.Domain;
 using FactoryOptimizer.Core.Geometry;
 using FactoryOptimizer.Core.Persistence;
+using FactoryOptimizer.Core.Layout;
 using FactoryOptimizer.Core.Solvers.Production;
 
 namespace FactoryOptimizer.Core.Tests;
@@ -38,10 +39,21 @@ public class PersistenceAndCrudTests
             inputs: new Dictionary<string, double> { ["@wood"] = 1 },
             outputs: new Dictionary<string, double> { ["tabua"] = 2 }));
 
+        // A receita consome uma matéria-prima externa, que precisa de uma fonte física.
+        session.ConfigurePhysics(session.Physics with { AllowDirectCoupling = true });
+        for (int index = 0; index < 2; index++)
+        {
+            session.UpsertFixedAnchor(new FixedAnchor($"source-{index}", "Fonte", FixedAnchorKind.InputSource,
+                new GridCoord3D(0, 0, index * 4), GridCoord3D.One,
+                placementMode: AnchorPlacementMode.AutoPlaceFixedSize));
+        }
+
         // Otimiza o projeto criado do zero via CRUD
         var report = session.ComputeOptimizationSnapshot("tabua", 4.0, ProductionObjective.MinimizeMachines());
         session.ApplyOptimizationReport(report);
-        Assert.True(report.IsFullyValid);
+        Assert.True(report.IsFullyValid, string.Join(" | ", report.UnpairedFlowNotes
+            .Concat(report.Routing?.FailedNetIds ?? [])
+            .Concat(report.Validation?.Errors.Select(issue => issue.Message) ?? [])));
         Assert.Equal(2, session.ActiveLayout!.Placeables.Count);
 
         // Salva em arquivo temporário via JsonProjectRepository e carrega em uma nova sessão

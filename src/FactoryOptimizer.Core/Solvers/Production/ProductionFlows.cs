@@ -15,9 +15,9 @@ internal static class ProductionFlows
         IReadOnlyDictionary<string, double> targetRates,
         IReadOnlyDictionary<string, double> surplusRates,
         double epsilon,
-        IReadOnlyList<ResolvedTagTransfer>? tagTransfers = null)
+        IReadOnlyList<ResolvedTagTransfer>? tagTransfers = null,
+        FactoryCatalog? physicalCatalog = null)
     {
-        // Sem as pontes, preserva os fluxos concretos esperados pelo roteador.
         var supplies = new Dictionary<string, Queue<(string Id, double Rate)>>(StringComparer.OrdinalIgnoreCase);
         var demands = new Dictionary<string, Queue<(string Id, double Rate)>>(StringComparer.OrdinalIgnoreCase);
 
@@ -30,7 +30,23 @@ internal static class ProductionFlows
         foreach (var (item, rate) in targetRates) Add(demands, item, $"TARGET:{item}", rate);
         foreach (var (item, rate) in surplusRates) Add(demands, item, $"SURPLUS:{item}", rate);
 
-        if (tagTransfers is not null)
+        if (physicalCatalog is not null)
+        {
+            foreach (var transfer in tagTransfers ?? [])
+            {
+                var index = transfer.IntoTag ? demands : supplies;
+                if (!index.TryGetValue(transfer.Tag, out var pending)) continue;
+                double remaining = transfer.Rate;
+                while (remaining > epsilon && pending.TryDequeue(out var entry))
+                {
+                    double moved = System.Math.Min(remaining, entry.Rate);
+                    Add(index, transfer.ItemId, entry.Id, moved);
+                    remaining -= moved;
+                    if (entry.Rate - moved > epsilon) pending.Enqueue((entry.Id, entry.Rate - moved));
+                }
+            }
+        }
+        else if (tagTransfers is not null)
         {
             foreach (var transfer in tagTransfers)
             {
@@ -45,12 +61,17 @@ internal static class ProductionFlows
         {
             if (!demands.TryGetValue(item, out var consumers)) continue;
             var producers = supplies[item];
+            // Dois participantes podem usar o mesmo seletor sem gerar ponte no LP.
+            var flowItem = physicalCatalog is not null && TagSet.IsReferenceSelector(item)
+                ? physicalCatalog.FindItemsMatchingReference(item).OrderBy(match => match.Id, StringComparer.OrdinalIgnoreCase)
+                    .FirstOrDefault()?.Id ?? item
+                : item;
             while (producers.Count > 0 && consumers.Count > 0)
             {
                 var (source, available) = producers.Dequeue();
                 var (target, needed) = consumers.Dequeue();
                 double transfer = System.Math.Min(available, needed);
-                flows.Add(new ItemFlowRequirement(item, source, target, transfer));
+                flows.Add(new ItemFlowRequirement(flowItem, source, target, transfer));
                 if (available - transfer > epsilon) producers.Enqueue((source, available - transfer));
                 if (needed - transfer > epsilon) consumers.Enqueue((target, needed - transfer));
             }
@@ -59,7 +80,7 @@ internal static class ProductionFlows
 
         void Add(Dictionary<string, Queue<(string Id, double Rate)>> index, string item, string id, double rate)
         {
-            if (rate <= epsilon || (tagTransfers is null && TagSet.IsReferenceSelector(item))) return;
+            if (rate <= epsilon || (tagTransfers is null && physicalCatalog is null && TagSet.IsReferenceSelector(item))) return;
             if (!index.TryGetValue(item, out var queue))
                 index[item] = queue = new();
             queue.Enqueue((id, rate));

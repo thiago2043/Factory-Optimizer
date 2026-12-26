@@ -13,6 +13,14 @@ namespace FactoryOptimizer.Core.Tests;
 
 public class ConfiguredTransportTests
 {
+    internal static PhysicsConfig DirectionalPriority => new(FactoryRules:
+    [
+        new FactoryRule("*", GridCoord3D.Zero, "", false, FactoryRuleEffect.PreferLeftOutput,
+            FactoryRuleCondition.Always, [Direction3D.North, Direction3D.West]),
+        new FactoryRule("*", GridCoord3D.Zero, "", false, FactoryRuleEffect.PreferRightOutput,
+            FactoryRuleCondition.Always, [Direction3D.East, Direction3D.South])
+    ]);
+
     [Fact]
     public void BoxNotationDefinesSixCellsAndAcceptsThePreviousCoordinateFormat()
     {
@@ -168,6 +176,29 @@ public class ConfiguredTransportTests
         var physics = new PhysicsConfig(FactoryRules:
             [new FactoryRule("*", GridCoord3D.Zero, "", false, FactoryRuleEffect.ReverseOutputPriority,
                 FactoryRuleCondition.Always, [Direction3D.North, Direction3D.West])]);
+        CheckBeltRouting(heading, preferredIndex, physics);
+    }
+
+    [Theory]
+    [InlineData(Direction3D.South, Direction3D.West)]
+    [InlineData(Direction3D.North, Direction3D.West)]
+    [InlineData(Direction3D.East, Direction3D.South)]
+    [InlineData(Direction3D.West, Direction3D.South)]
+    public void RotatedBeltPrefersTheCorrectMapSideEvenAtCapacity(Direction3D heading, Direction3D side)
+    {
+        var (layout, _) = Prepare(DirectionalPriority);
+        var belt = Belt(OutputDistribution.FirstCompatible);
+        var (origin, cells) = FactorySession.ComputeAnchoredTransportCells(belt, GridCoord3D.Zero, heading);
+        var manual = FactorySession.BuildManualTransportRoute("manual-transport:belt#1", "ore", belt, origin, heading, cells, layout);
+        var exits = belt.Connections!.Outputs.Select(p => origin + TransportPieceDef.OrientOffset(p.Cell, heading)).ToArray();
+        int preferred = exits[0].Step(side) == exits[1] ? 1 : 0;
+        Assert.Equal(exits[1 - preferred].Step(side), exits[preferred]);
+        Assert.Equal(exits[preferred].Step(heading), manual.TargetPort.WorldCell);
+        CheckBeltRouting(heading, preferred, DirectionalPriority);
+    }
+
+    private static void CheckBeltRouting(Direction3D heading, int preferredIndex, PhysicsConfig physics)
+    {
         var layout = new FactoryLayout(new BoundingBox3D(GridCoord3D.Zero, new GridCoord3D(10, 1, 10)), new Grid2DRuleset(), physics);
         var localInput = new TransportPort(new GridCoord3D(1, 0, 0), Direction3D.West);
         var basePiece = Belt(OutputDistribution.FirstCompatible, [localInput]);
@@ -186,15 +217,76 @@ public class ConfiguredTransportTests
         Assert.All(Assert.Single(result.Routes).Cells, cell => Assert.Equal(preferredIndex, cell.OutputIndex));
         var tryingToSpill = preferred with { TargetPort = outputs[1 - preferredIndex], RequiredRatePerSecond = 1 };
         Assert.False(router.RouteAll(layout, [tryingToSpill], options).CongestionResolved);
+        layout.RemovePlaceable($"receiver-{preferredIndex}");
+        var fallback = router.RouteAll(layout, [tryingToSpill], options);
+        Assert.True(fallback.CongestionResolved);
+        Assert.All(Assert.Single(fallback.Routes).Cells, cell => Assert.Equal(1 - preferredIndex, cell.OutputIndex));
     }
 
     [Fact]
-    public void RoundRobinAssignsEqualRatesToBothConnectedOutputsOfOnePhysicalPiece()
+    public void SavedSecondaryRouteStopsDeliveringWhenPreferredReceiverAppears()
     {
-        var (layout, source) = Prepare();
+        var (layout, source) = Prepare(DirectionalPriority);
+        var secondary = Place(layout, "secondary", new GridCoord3D(4, 0, 0), PortDirection.Input);
+        var belt = Belt(OutputDistribution.FirstCompatible);
+        var catalog = new FactoryCatalog();
+        catalog.RegisterItem(new ItemDef("ore"));
+        catalog.RegisterTransportPiece(belt);
+        var route = new RouteNetRequest("old-line", "ore", FlowChannel.Solid, 1, source, secondary);
+        var result = new PathFinder3DRouter().RouteAll(layout, [route], new RoutingOptions { TransportPieces = [belt] });
+        layout.SetRoute(Assert.Single(result.Routes));
+        Assert.True(Assert.Single(TransportTimeline.Run(layout, catalog).Deliveries).Units > 0);
+
+        Place(layout, "priority", new GridCoord3D(4, 0, 1), PortDirection.Input, rate: .5);
+        var report = LayoutValidationPipeline.CreateDefault().Validate(layout, [belt], catalog);
+        var exit = new GridCoord3D(3, 0, 1);
+        Assert.Contains(report.Errors, e => e.Code == "TRANSPORT_OUTPUT_PRIORITY" && e.EntityId == route.NetId && e.Location == exit);
+        var arrows = layout.Routes[route.NetId].Cells.Select(cell => belt.GetUsedOutput(report.ResolveExit(route.NetId, cell)));
+        Assert.Equal(exit, Assert.Single(arrows.OfType<TransportPort>()).Cell);
+        Assert.All(layout.Routes[route.NetId].Cells, cell => Assert.Equal(0, cell.OutputIndex));
+        Assert.Equal(0, Assert.Single(TransportTimeline.Run(layout, catalog).Deliveries).Units);
+    }
+
+    [Theory]
+    [InlineData(false, 0)]
+    [InlineData(true, 1)]
+    public void CornerCanRejoinTheSameLineOneBeltLaterWithoutMovingPieces(bool directional, int delivered)
+    {
+        var physics = (directional ? DirectionalPriority : new PhysicsConfig()) with { BeltSpeedCellsPerSecond = 1 };
+        var layout = new FactoryLayout(new BoundingBox3D(GridCoord3D.Zero, new GridCoord3D(5, 1, 3)), new Grid2DRuleset(), physics);
+        var source = Place(layout, "source", GridCoord3D.Zero, PortDirection.Output);
+        var target = Place(layout, "receiver", new GridCoord3D(4, 0, 2), PortDirection.Input, facing: Direction3D.North);
+        var wide = Belt(OutputDistribution.FirstCompatible);
+        var corner = new TransportPieceDef("corner", "Curva", FlowChannel.Solid, TransportSegmentKind.BeltOrPipe,
+            new GridCoord3D(1, 0, 0), TransportShape.Parse("1x1x1"), connections: new TransportConnections([],
+                [new TransportPort(new GridCoord3D(1, 0, 0), Direction3D.East)], AllExternalInputs: true));
+        var catalog = new FactoryCatalog();
+        catalog.RegisterItem(new ItemDef("ore"));
+        catalog.RegisterTransportPiece(wide);
+        catalog.RegisterTransportPiece(corner);
+        var cells = wide.ProjectSweptCells(GridCoord3D.Zero, Direction3D.East).Select(c =>
+            new TransportCell(c, Direction3D.East, Direction3D.East, FlowChannel.Solid, wide.SegmentKind, wide.Id,
+                PieceOrigin: GridCoord3D.Zero, PieceHeading: Direction3D.East, OutputIndex: 0)).ToList();
+        for (int z = 0; z <= 1; z++)
+            cells.Add(new TransportCell(new GridCoord3D(4, 0, z), z == 0 ? Direction3D.East : Direction3D.South,
+                Direction3D.South, FlowChannel.Solid, corner.SegmentKind, corner.Id, PieceOrigin: new GridCoord3D(4, 0, z - 1),
+                PieceHeading: Direction3D.South, OutputIndex: 0));
+        layout.SetRoute(new TransportRoute("line", "ore", FlowChannel.Solid, 1, source, target, cells, 0));
+        // Primeiro item em t=1. A curva passa por uma ou duas células após a peça de seis células.
+        Assert.Equal(delivered, Assert.Single(TransportTimeline.Run(layout, catalog, seconds: 8.5).Deliveries).Units);
+        Assert.Equal(8, layout.Routes["line"].Cells.Count);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RoundRobinAssignsEqualRatesToBothConnectedOutputsOfOnePhysicalPiece(bool withSideRules)
+    {
+        var (layout, source) = Prepare(withSideRules ? DirectionalPriority : null);
         var first = Place(layout, "first", new GridCoord3D(4, 0, 0), PortDirection.Input);
         var second = Place(layout, "second", new GridCoord3D(4, 0, 1), PortDirection.Input);
         var piece = Belt(OutputDistribution.RoundRobin);
+        Assert.Equal(new[] { 0, 1 }, TransportTopology.OrderTransportOutputs(layout, piece, Direction3D.East));
         var opts = new RoutingOptions { TransportPieces = [piece] };
         var nets = new[]
         {

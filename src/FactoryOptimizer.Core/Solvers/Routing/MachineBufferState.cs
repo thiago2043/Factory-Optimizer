@@ -68,6 +68,7 @@ internal sealed class MachineBufferState
     public MachineInstance Machine { get; }
     public bool Running { get; private set; }
     public int PendingOutside => _positions.Values.Sum(position => position.WaitingOutside.Count);
+    public long PendingUnitsOutside => _positions.Values.Sum(position => position.WaitingOutside.Sum(item => item.Units));
     public string Contents => string.Join(" · ", _positions.Values.Select(position => $"{position.Definition.Id} " +
         (position.Count == 0 ? "vazia" : string.Join(", ", position.Stored.Select(item =>
             item.UnitsPerVolume == 1 ? $"{item.ItemId} ×{item.Volumes}" : $"{item.ItemId} ×{item.UnitsPerVolume} ({item.Volumes} vol.)"))))

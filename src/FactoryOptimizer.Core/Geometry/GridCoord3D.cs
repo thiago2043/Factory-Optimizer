@@ -1,15 +1,15 @@
 namespace FactoryOptimizer.Core.Geometry;
 
 /// <summary>
-/// Value Object imutÃ¡vel que representa uma coordenada inteira ou dimensÃ£o em grade 2D/3D.
-/// Por ser 'readonly record struct', nÃ£o gera alocaÃ§Ã£o no Heap (zero pressÃ£o no Garbage Collector no celular).
+/// Value Object imutável que representa uma coordenada inteira ou dimensão em grade 2D/3D.
+/// Por ser 'readonly record struct', não gera alocação no Heap (zero pressão no Garbage Collector no celular).
 /// </summary>
 public readonly record struct GridCoord3D(int X, int Y, int Z)
 {
     public static readonly GridCoord3D Zero = new(0, 0, 0);
     public static readonly GridCoord3D One  = new(1, 1, 1);
 
-    /// <summary>Move a coordenada uma cÃ©lula na direÃ§Ã£o informada.</summary>
+    /// <summary>Move a coordenada uma célula na direção informada.</summary>
     public GridCoord3D Step(Direction3D direction, int distance = 1)
     {
         var delta = direction.ToUnitVector();
@@ -20,7 +20,7 @@ public readonly record struct GridCoord3D(int X, int Y, int Z)
         );
     }
 
-    /// <summary>DistÃ¢ncia de Manhattan em 3D (heurÃ­stica admissÃ­vel padrÃ£o para o roteador A*).</summary>
+    /// <summary>Distância de Manhattan em 3D (heurística admissível padrão para o roteador A*).</summary>
     public int ManhattanDistanceTo(GridCoord3D other) =>
         Math.Abs(X - other.X) + Math.Abs(Y - other.Y) + Math.Abs(Z - other.Z);
 

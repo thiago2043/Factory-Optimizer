@@ -32,7 +32,8 @@ public readonly record struct TransportCell(
     Direction3D? PieceEntryDirection = null,
     string? MachineEntryPortId = null,
     string? MachineExitPortId = null,
-    int? UnitsPerVolume = null)
+    int? UnitsPerVolume = null,
+    bool IsSidePickup = false)
 {
     public string EffectiveChannelId => string.IsNullOrWhiteSpace(CustomChannelId)
         ? Channel.ToString().ToLowerInvariant()
@@ -58,6 +59,8 @@ public sealed class TransportRoute
     public IReadOnlyList<TransportCell> Cells { get; }
     public double TotalCost { get; }
     public bool IsDirectCoupling { get; }
+    public bool IsSidePickup => Cells.Count > 0 && Cells[0].IsSidePickup;
+    public bool IsWirelessLink => Cells.Count == 0 && !IsDirectCoupling;
     public int PlacedObjectCount { get; }
 
     public int TurnCount { get; }

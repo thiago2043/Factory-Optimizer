@@ -1,11 +1,11 @@
 namespace FactoryOptimizer.Core.Domain;
 
 /// <summary>
-/// DefiniÃ§Ã£o imutÃ¡vel e genÃ©rica de uma receita/processo.
+/// Definição imutável e genérica de uma receita/processo.
 /// Suporta:
-/// - 0, 1 ou N entradas (vazio = extraÃ§Ã£o/geraÃ§Ã£o primÃ¡ria);
-/// - 0, 1 ou N saÃ­das (vazio = incinerador/sink/gerador de recurso operacional);
-/// - 0, 1 ou N gastos e geraÃ§Ãµes operacionais (ex.: power, steam, heat).
+/// - 0, 1 ou N entradas (vazio = extração/geração primária);
+/// - 0, 1 ou N saídas (vazio = incinerador/sink/gerador de recurso operacional);
+/// - 0, 1 ou N gastos e gerações operacionais (ex.: power, steam, heat).
 /// </summary>
 public sealed class RecipeDef
 {
@@ -45,9 +45,9 @@ public sealed class RecipeDef
         ArgumentException.ThrowIfNullOrWhiteSpace(machineReference);
 
         if (durationSeconds <= 0 || !double.IsFinite(durationSeconds) || !double.IsFinite(1 / durationSeconds))
-            throw new ArgumentOutOfRangeException(nameof(durationSeconds), "A duraÃ§Ã£o da receita deve ser maior que zero.");
+            throw new ArgumentOutOfRangeException(nameof(durationSeconds), "A duração da receita deve ser maior que zero.");
         if (extraPower < 0 || !double.IsFinite(extraPower))
-            throw new ArgumentOutOfRangeException(nameof(extraPower), "Energia extra nÃ£o pode ser negativa.");
+            throw new ArgumentOutOfRangeException(nameof(extraPower), "Energia extra não pode ser negativa.");
 
         Id = TagSet.NormalizeId(id);
         DisplayName = string.IsNullOrWhiteSpace(displayName) ? id.Trim() : displayName.Trim();
@@ -90,7 +90,7 @@ public sealed class RecipeDef
         OperatingOutputs = NormalizeNonNegative(operatingOutputs, nameof(operatingOutputs));
 
         if (Inputs.Count == 0 && Outputs.Count == 0 && OperatingOutputs.Count == 0)
-            throw new ArgumentException($"A receita '{Id}' precisa definir ao menos uma entrada, saÃ­da ou geraÃ§Ã£o operacional.");
+            throw new ArgumentException($"A receita '{Id}' precisa definir ao menos uma entrada, saída ou geração operacional.");
     }
 
     public bool CanRunIn(MachineDef machine)
@@ -139,7 +139,7 @@ public sealed class RecipeDef
         foreach (var (rawKey, qty) in source)
         {
             if (qty <= 0 || !double.IsFinite(qty))
-                throw new ArgumentOutOfRangeException(paramName, $"Quantidade invÃ¡lida ({qty}) para '{rawKey}'.");
+                throw new ArgumentOutOfRangeException(paramName, $"Quantidade inválida ({qty}) para '{rawKey}'.");
 
             var key = NormalizeReference(rawKey);
             dict[key] = dict.GetValueOrDefault(key) + qty;
@@ -157,7 +157,7 @@ public sealed class RecipeDef
         foreach (var (rawKey, qty) in source)
         {
             if (qty < 0 || !double.IsFinite(qty))
-                throw new ArgumentOutOfRangeException(paramName, $"Valor operacional invÃ¡lido ({qty}) para '{rawKey}'.");
+                throw new ArgumentOutOfRangeException(paramName, $"Valor operacional inválido ({qty}) para '{rawKey}'.");
             if (qty > 0)
             {
                 var key = TagSet.NormalizeId(rawKey);

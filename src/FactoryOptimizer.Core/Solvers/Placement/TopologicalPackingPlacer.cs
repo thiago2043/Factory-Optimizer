@@ -130,6 +130,7 @@ bool skipModuleTiling = (ruleset.Is3D && ruleset.SupportsFreefall
             .OfType<MachineInstance>()
             .Select(m => (
                 RecipeId: m.AssignedRecipeId ?? string.Empty,
+                Recipes: m.AssignedRecipeIds.ToArray(),
                 Def: m.Definition,
                 LocalOrigin: m.Origin - usedBox.Min,
                 Rotation: m.RotationQuarterTurns))
@@ -168,7 +169,7 @@ bool skipModuleTiling = (ruleset.Is3D && ruleset.SupportsFreefall
                         tmpl.Def,
                         tileOrigin + tmpl.LocalOrigin,
                         tmpl.Rotation,
-                        tmpl.RecipeId);
+                        additionalRecipeIds: tmpl.Recipes);
 
                     if (!IsPlacementHardValid(inst, layout, ignoreEntityId: null))
                     {
@@ -179,12 +180,12 @@ bool skipModuleTiling = (ruleset.Is3D && ruleset.SupportsFreefall
                     layout.AddPlaceable(inst);
                     placedAll.Add(inst);
 
-                    if (!instancesByRecipe.TryGetValue(tmpl.RecipeId, out var list))
+                    foreach (var recipeId in tmpl.Recipes)
                     {
-                        list = new List<MachineInstance>();
-                        instancesByRecipe[tmpl.RecipeId] = list;
+                        if (!instancesByRecipe.TryGetValue(recipeId, out var list))
+                            instancesByRecipe[recipeId] = list = [];
+                        list.Add(inst);
                     }
-                    list.Add(inst);
                 }
             }
 
@@ -285,7 +286,10 @@ bool skipModuleTiling = (ruleset.Is3D && ruleset.SupportsFreefall
         bool supportsGravityStacking = ruleset.Is3D && ruleset.SupportsFreefall && !hasTeleporterSolid;
         bool hasSideEntryBelt = catalog.TransportPieces.Values.Any(p =>
             p.ChannelId == "solid" && !p.IsTeleporter && !p.IsJunctionOnly &&
-            (p.Connections?.AllExternalInputs == true || p.SweptLocalCells.Count == 1));
+            (p.Connections?.AllExternalInputs == true || p.SweptLocalCells.Count == 1 ||
+             (p.IsFlatHorizontal && p.Connections is { } connections &&
+              connections.Outputs.Any(output => p.LocalInputPorts.Any(input =>
+                  !input.Face.IsVertical() && input.Face != output.Face && input.Face != output.Face.Opposite())))));
 
         long totalFootprint = allocations.Sum(a => catalog.Machines.TryGetValue(a.MachineId, out var md)
             ? (long)a.RoundedMachines * md.Size.X * md.Size.Z : 0L);
@@ -3186,7 +3190,6 @@ int totalInPorts = 0, freeInPorts = 0;
             return false;
 
         var bounds = candidate.Bounds;
-        var max = bounds.MaxExclusive;
 
         foreach (var cell in candidate.GetOccupiedWorldVoxels())
         {
@@ -3202,18 +3205,9 @@ int totalInPorts = 0, freeInPorts = 0;
             candidate.Definition.RequiresFloorSupport &&
             bounds.Min.Y > 0)
         {
-            int supportY = bounds.Min.Y - 1;
-            bool supported = false;
-            for (int z = bounds.Min.Z; z < max.Z && !supported; z++)
-            {
-                for (int x = bounds.Min.X; x < max.X && !supported; x++)
-                {
-                    var belowIds = layout.GetPlaceableIdsAt(new GridCoord3D(x, supportY, z));
-                    if (layout.Space.HasPlatformSupportAt(new GridCoord3D(x, bounds.Min.Y, z)) ||
-                        belowIds.Any(id => ignoreEntityId is null || !string.Equals(id, ignoreEntityId, StringComparison.OrdinalIgnoreCase)))
-                        supported = true;
-                }
-            }
+            bool supported = candidate.GetOccupiedWorldVoxels().Any(cell => cell.Y == bounds.Min.Y &&
+                (layout.Space.HasPlatformSupportAt(cell) || layout.GetPlaceableIdsAt(cell.Step(Direction3D.Down))
+                    .Any(id => !string.Equals(id, ignoreEntityId, StringComparison.OrdinalIgnoreCase))));
             if (!supported) return false;
         }
 
@@ -3230,18 +3224,8 @@ int totalInPorts = 0, freeInPorts = 0;
             if (!machine.Definition.RequiresFloorSupport || machine.Bounds.Min.Y <= 0)
                 continue;
 
-            int supportY = machine.Bounds.Min.Y - 1;
-            var max = machine.Bounds.MaxExclusive;
-            bool supported = false;
-            for (int z = machine.Bounds.Min.Z; z < max.Z && !supported; z++)
-            {
-                for (int x = machine.Bounds.Min.X; x < max.X && !supported; x++)
-                {
-                    if (layout.Space.HasPlatformSupportAt(new GridCoord3D(x, machine.Bounds.Min.Y, z)) ||
-                        layout.IsCellOccupiedByPlaceable(new GridCoord3D(x, supportY, z)))
-                        supported = true;
-                }
-            }
+            bool supported = machine.GetOccupiedWorldVoxels().Any(cell => cell.Y == machine.Bounds.Min.Y &&
+                (layout.Space.HasPlatformSupportAt(cell) || layout.IsCellOccupiedByPlaceable(cell.Step(Direction3D.Down))));
             if (!supported) return false;
         }
         return true;

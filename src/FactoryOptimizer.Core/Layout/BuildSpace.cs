@@ -86,6 +86,7 @@ public sealed class FixedAnchor : IPlaceable
 {
     public string InstanceId { get; }
     public string DisplayName { get; }
+    public TagSet Tags { get; }
     public FixedAnchorKind Kind { get; }
     public GridCoord3D Origin { get; }
     public GridCoord3D UnrotatedSize { get; }
@@ -132,7 +133,8 @@ public sealed class FixedAnchor : IPlaceable
         int? autoPortCaptureHeight = null,
         bool? autoPortAcceptsMultipleItems = null,
         double purchasePrice = 0,
-        bool useManualPorts = false)
+        bool useManualPorts = false,
+        IEnumerable<string>? tags = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(instanceId);
         if (size.X <= 0 || size.Y <= 0 || size.Z <= 0)
@@ -142,6 +144,7 @@ public sealed class FixedAnchor : IPlaceable
 
         InstanceId = instanceId.Trim();
         DisplayName = string.IsNullOrWhiteSpace(displayName) ? instanceId.Trim() : displayName.Trim();
+        Tags = tags is null ? TagSet.Empty : new TagSet(tags);
         Kind = kind;
         Origin = origin;
         UnrotatedSize = size;
@@ -225,7 +228,7 @@ public sealed class FixedAnchor : IPlaceable
             AutoPortCaptureHeight,
             AutoPortAcceptsMultipleItems,
             PurchasePrice,
-            UseManualPorts);
+            UseManualPorts, Tags.Values);
     }
 
     public FixedAnchor WithIdentityAndPlacement(
@@ -259,7 +262,7 @@ public sealed class FixedAnchor : IPlaceable
             AutoPortCaptureHeight,
             AutoPortAcceptsMultipleItems,
             PurchasePrice,
-            UseManualPorts);
+            UseManualPorts, Tags.Values);
     }
 
     public List<PortDef> BuildAutoPortsForSize(GridCoord3D size, Direction3D face)

@@ -1,11 +1,11 @@
 namespace FactoryOptimizer.Core.Solvers.Math;
 
 /// <summary>
-/// ImplementaÃ§Ã£o em C# puro do mÃ©todo Simplex de Duas Fases.
-/// - Fase 1: encontra uma soluÃ§Ã£o bÃ¡sica viÃ¡vel (ou prova inviabilidade).
-/// - Fase 2: encontra o Ã³timo global exato (ou prova ilimitabilidade).
+/// Implementação em C# puro do método Simplex de Duas Fases.
+/// - Fase 1: encontra uma solução básica viável (ou prova inviabilidade).
+/// - Fase 2: encontra o ótimo global exato (ou prova ilimitabilidade).
 /// - Anti-ciclagem: usa Dantzig para velocidade e alterna automaticamente para Regra de Bland
-///   caso detecte pivÃ´s degenerados consecutivos.
+///   caso detecte pivôs degenerados consecutivos.
 /// </summary>
 public sealed class TwoPhaseSimplexSolver : ILinearProgramSolver
 {
@@ -24,18 +24,21 @@ public sealed class TwoPhaseSimplexSolver : ILinearProgramSolver
         if (n == 0)
             return new SimplexResult(SimplexStatus.Optimal, 0.0, Array.Empty<double>(), 0);
 
-        // Se nÃ£o hÃ¡ restriÃ§Ãµes, resolve diretamente pelos sinais do objetivo
+        // Se não há restrições, resolve diretamente pelos sinais do objetivo
         if (m == 0)
             return SolveUnconstrained(program);
 
-        // 1. Contagem de variÃ¡veis auxiliares (folgas/excesso + artificiais) apÃ³s garantir RHS >= 0
+        // 1. Contagem de variáveis auxiliares (folgas/excesso + artificiais) após garantir RHS >= 0
         var normalizedRows = new List<(Dictionary<int, double> Coefs, ConstraintSense Sense, double Rhs)>(m);
         int slackCount = 0;
         int artificialCount = 0;
 
         foreach (var constraint in program.Constraints)
         {
-            double rhs = constraint.RightHandSide;
+            double maxCoefficient = constraint.Coefficients.Values.Select(System.Math.Abs).DefaultIfEmpty(0).Max();
+            // Escale linhas extremas antes de acrescentar folgas, que têm coeficiente unitário.
+            double scale = maxCoefficient is > 0 and < 1e-8 or > 1e10 ? maxCoefficient : 1;
+            double rhs = constraint.RightHandSide / scale;
             var sense = constraint.Sense;
             var coefs = new Dictionary<int, double>(constraint.Coefficients.Count);
 
@@ -50,12 +53,12 @@ public sealed class TwoPhaseSimplexSolver : ILinearProgramSolver
                     _ => ConstraintSense.Equal
                 };
                 foreach (var (idx, val) in constraint.Coefficients)
-                    coefs[idx] = -val;
+                    coefs[idx] = -val / scale;
             }
             else
             {
                 foreach (var (idx, val) in constraint.Coefficients)
-                    coefs[idx] = val;
+                    coefs[idx] = val / scale;
             }
 
             if (sense == ConstraintSense.LessOrEqual)
@@ -64,12 +67,12 @@ public sealed class TwoPhaseSimplexSolver : ILinearProgramSolver
             }
             else if (sense == ConstraintSense.GreaterOrEqual)
             {
-                slackCount++;      // variÃ¡vel de excesso (-s)
-                artificialCount++; // variÃ¡vel artificial (+a)
+                slackCount++;      // variável de excesso (-s)
+                artificialCount++; // variável artificial (+a)
             }
             else // Equal
             {
-                artificialCount++; // variÃ¡vel artificial (+a)
+                artificialCount++; // variável artificial (+a)
             }
 
             normalizedRows.Add((coefs, sense, rhs));
@@ -79,9 +82,9 @@ public sealed class TwoPhaseSimplexSolver : ILinearProgramSolver
         int artificialStart = n + slackCount;
         int rhsCol = totalVars;
 
-        // Tableau: linhas 0..m-1 sÃ£o restriÃ§Ãµes; linha m Ã© a linha de custos reduzidos (objetivo)
-        // ConvenÃ§Ã£o: z = -tableau[m, rhsCol] + sum(tableau[m, j] * x_j).
-        // Em minimizaÃ§Ã£o, entra variÃ¡vel com tableau[m, j] < -ReducedCostEps.
+        // Tableau: linhas 0..m-1 são restrições; linha m é a linha de custos reduzidos (objetivo)
+        // Convenção: z = -tableau[m, rhsCol] + sum(tableau[m, j] * x_j).
+        // Em minimização, entra variável com tableau[m, j] < -ReducedCostEps.
         var tableau = new double[m + 1, totalVars + 1];
         var basis = new int[m];
 
@@ -121,7 +124,7 @@ public sealed class TwoPhaseSimplexSolver : ILinearProgramSolver
         int totalIterations = 0;
 
         // ======================================================================
-        // FASE 1: Minimizar a soma das variÃ¡veis artificiais (se houver alguma)
+        // FASE 1: Minimizar a soma das variáveis artificiais (se houver alguma)
         // ======================================================================
         if (artificialCount > 0)
         {
@@ -129,7 +132,7 @@ public sealed class TwoPhaseSimplexSolver : ILinearProgramSolver
             for (int col = artificialStart; col < totalVars; col++)
                 tableau[m, col] = 1.0;
 
-            // Zera custos reduzidos das variÃ¡veis artificiais jÃ¡ presentes na base
+            // Zera custos reduzidos das variáveis artificiais já presentes na base
             for (int row = 0; row < m; row++)
             {
                 if (basis[row] >= artificialStart)
@@ -152,7 +155,7 @@ public sealed class TwoPhaseSimplexSolver : ILinearProgramSolver
             if (phase1Value > FeasibilityEps)
                 return new SimplexResult(SimplexStatus.Infeasible, double.NaN, new double[n], totalIterations);
 
-            // Remove variÃ¡veis artificiais degeneradas (com valor 0) que ainda estejam na base
+            // Remove variáveis artificiais degeneradas (com valor 0) que ainda estejam na base
             for (int row = 0; row < m; row++)
             {
                 if (basis[row] >= artificialStart)
@@ -173,14 +176,14 @@ public sealed class TwoPhaseSimplexSolver : ILinearProgramSolver
                     {
                         Pivot(tableau, basis, m, totalVars, row, pivotCol);
                     }
-                    // Se todos os coeficientes nÃ£o-artificiais na linha sÃ£o 0, a linha Ã© redundante (0=0)
-                    // e nunca serÃ¡ selecionada na Fase 2.
+                    // Se todos os coeficientes não-artificiais na linha são 0, a linha é redundante (0=0)
+                    // e nunca será selecionada na Fase 2.
                 }
             }
         }
 
         // ======================================================================
-        // FASE 2: Otimizar a funÃ§Ã£o objetivo real sobre variÃ¡veis nÃ£o-artificiais
+        // FASE 2: Otimizar a função objetivo real sobre variáveis não-artificiais
         // ======================================================================
         for (int col = 0; col <= rhsCol; col++)
             tableau[m, col] = 0.0;
@@ -190,7 +193,7 @@ public sealed class TwoPhaseSimplexSolver : ILinearProgramSolver
         for (int col = 0; col < n; col++)
             tableau[m, col] = senseSign * program.ObjectiveCoefficients[col];
 
-        // Elimina variÃ¡veis bÃ¡sicas da linha objetivo para restaurar forma canÃ´nica
+        // Elimina variáveis básicas da linha objetivo para restaurar forma canônica
         for (int row = 0; row < m; row++)
         {
             int basicCol = basis[row];
@@ -215,7 +218,7 @@ public sealed class TwoPhaseSimplexSolver : ILinearProgramSolver
         if (phase2Status != SimplexStatus.Optimal)
             return new SimplexResult(phase2Status, double.NaN, new double[n], totalIterations);
 
-        // Extrai valores primais das variÃ¡veis de decisÃ£o originais (0..n-1)
+        // Extrai valores primais das variáveis de decisão originais (0..n-1)
         var solution = new double[n];
         for (int row = 0; row < m; row++)
         {
@@ -227,7 +230,7 @@ public sealed class TwoPhaseSimplexSolver : ILinearProgramSolver
             }
         }
 
-        // Calcula o valor objetivo exato diretamente na funÃ§Ã£o original (evita drift numÃ©rico)
+        // Calcula o valor objetivo exato diretamente na função original (evita drift numérico)
         double exactObjective = 0.0;
         for (int col = 0; col < n; col++)
             exactObjective += program.ObjectiveCoefficients[col] * solution[col];
@@ -269,18 +272,18 @@ public sealed class TwoPhaseSimplexSolver : ILinearProgramSolver
             if (enteringCol < 0)
                 return SimplexStatus.Optimal;
 
-            // 2. Teste da razÃ£o mÃ­nima para escolher linha de saÃ­da
+            // 2. Teste da razão mínima para escolher linha de saída
             int leavingRow = SelectLeavingRow(tableau, basis, m, rhsCol, enteringCol, useBland);
             if (leavingRow < 0)
                 return SimplexStatus.Unbounded;
 
             double previousObj = tableau[m, rhsCol];
 
-            // 3. OperaÃ§Ã£o de pivoteamento (eliminaÃ§Ã£o de Gauss-Jordan)
+            // 3. Operação de pivoteamento (eliminação de Gauss-Jordan)
             Pivot(tableau, basis, m, totalVars, leavingRow, enteringCol);
             totalIterations++;
 
-            // Monitora degeneraÃ§Ã£o: se o objetivo nÃ£o mudou, incrementa contador para ativar Bland
+            // Monitora degeneração: se o objetivo não mudou, incrementa contador para ativar Bland
             if (System.Math.Abs(tableau[m, rhsCol] - previousObj) <= 1e-12)
             {
                 degenerateStreak++;
@@ -301,7 +304,7 @@ public sealed class TwoPhaseSimplexSolver : ILinearProgramSolver
     {
         if (useBland)
         {
-            // Regra de Bland: menor Ã­ndice de coluna com custo reduzido negativo
+            // Regra de Bland: menor índice de coluna com custo reduzido negativo
             for (int col = 0; col < allowedColumnsLimit; col++)
             {
                 if (tableau[m, col] < -ReducedCostEps)
@@ -310,7 +313,7 @@ public sealed class TwoPhaseSimplexSolver : ILinearProgramSolver
             return -1;
         }
 
-        // Regra de Dantzig: custo reduzido mais negativo (convergÃªncia mais rÃ¡pida na prÃ¡tica)
+        // Regra de Dantzig: custo reduzido mais negativo (convergência mais rápida na prática)
         int bestCol = -1;
         double bestVal = -ReducedCostEps;
         for (int col = 0; col < allowedColumnsLimit; col++)
@@ -348,13 +351,13 @@ public sealed class TwoPhaseSimplexSolver : ILinearProgramSolver
             {
                 if (useBland)
                 {
-                    // Regra de Bland: desempata pelo menor Ã­ndice da variÃ¡vel bÃ¡sica
+                    // Regra de Bland: desempata pelo menor índice da variável básica
                     if (basis[row] < basis[bestRow])
                         bestRow = row;
                 }
                 else
                 {
-                    // Estabilidade numÃ©rica: prefere pivÃ´ de maior magnitude
+                    // Estabilidade numérica: prefere pivô de maior magnitude
                     if (a > tableau[bestRow, enteringCol])
                         bestRow = row;
                 }
@@ -369,12 +372,12 @@ public sealed class TwoPhaseSimplexSolver : ILinearProgramSolver
         int rhsCol = totalVars;
         double pivotVal = tableau[pivotRow, pivotCol];
 
-        // Normaliza a linha do pivÃ´
+        // Normaliza a linha do pivô
         for (int col = 0; col <= rhsCol; col++)
             tableau[pivotRow, col] /= pivotVal;
         tableau[pivotRow, pivotCol] = 1.0;
 
-        // Zera a coluna do pivÃ´ em todas as outras linhas (incluindo a linha objetivo m)
+        // Zera a coluna do pivô em todas as outras linhas (incluindo a linha objetivo m)
         for (int row = 0; row <= m; row++)
         {
             if (row == pivotRow) continue;

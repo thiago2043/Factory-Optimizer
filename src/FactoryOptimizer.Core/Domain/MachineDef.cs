@@ -133,8 +133,11 @@ public sealed class MachineDef
         }
 
         var portList = (ports ?? Array.Empty<PortDef>()).ToList();
+        var portIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var port in portList)
         {
+            if (!portIds.Add(port.Id))
+                throw new ArgumentException($"A máquina '{Id}' tem mais de uma porta com o ID '{port.Id}'.");
             if (!localBounds.Contains(port.LocalOffset))
                 throw new ArgumentException($"A porta '{port.Id}' em {port.LocalOffset} está fora do volume {size} da máquina '{Id}'.");
             if (voxelSet is not null && !voxelSet.Contains(port.LocalOffset))

@@ -1,8 +1,8 @@
 namespace FactoryOptimizer.Core.Domain;
 
 /// <summary>
-/// Define o tipo fÃ­sico de transporte/canal.
-/// O roteador 3D usa esse canal para impedir conexÃµes invÃ¡lidas (ex.: tubo de lÃ­quido em esteira de sÃ³lidos).
+/// Define o tipo físico de transporte/canal.
+/// O roteador 3D usa esse canal para impedir conexões inválidas (ex.: tubo de líquido em esteira de sólidos).
 /// </summary>
 public enum FlowChannel
 {
@@ -13,7 +13,7 @@ public enum FlowChannel
     Signal = 4
 }
 
-/// <summary>Sentido de fluxo de uma porta fÃ­sica.</summary>
+/// <summary>Sentido de fluxo de uma porta física.</summary>
 public enum PortDirection
 {
     Input         = 0,

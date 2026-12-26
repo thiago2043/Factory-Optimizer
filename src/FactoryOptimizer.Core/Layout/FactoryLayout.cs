@@ -1,3 +1,4 @@
+using FactoryOptimizer.Core.Domain;
 using FactoryOptimizer.Core.Geometry;
 using FactoryOptimizer.Core.Rules;
 
@@ -78,6 +79,24 @@ public sealed class FactoryLayout
                 _routeIndex[seg.Cell] = list;
             }
             list.Add(route.NetId);
+        }
+    }
+
+    internal void RefreshRouteEndpoints()
+    {
+        if (_routes.Count == 0) return;
+        var currentPorts = _placeables.Values.SelectMany(entity => entity.GetExternalPorts())
+            .Concat(Space.FixedAnchors.SelectMany(anchor => anchor.GetExternalPorts())).ToLookup(port => port.Key);
+        foreach (var route in _routes.Values.ToArray())
+        {
+            var source = currentPorts[route.SourcePort.Key]
+                .FirstOrDefault(port => port.Definition.Direction != PortDirection.Input, route.SourcePort);
+            var target = currentPorts[route.TargetPort.Key]
+                .FirstOrDefault(port => port.Definition.Direction != PortDirection.Output, route.TargetPort);
+            if (source == route.SourcePort && target == route.TargetPort) continue;
+            // A face continua no mesmo ponto. Somente os dados usados por esta ligação foram editados.
+            _routes[route.NetId] = new TransportRoute(route.NetId, route.ItemId, route.Channel, route.RequiredRatePerSecond,
+                source, target, route.Cells, route.TotalCost, route.IsDirectCoupling, route.CustomChannelId, route.PlacedObjectCount, route.Package);
         }
     }
 

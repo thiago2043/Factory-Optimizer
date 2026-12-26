@@ -24,6 +24,17 @@ public sealed class FactoryCatalog
         EnsureBuiltInChannels();
     }
 
+    public FactoryCatalog Clone()
+    {
+        var copy = new FactoryCatalog();
+        foreach (var value in _channels.Values) copy.RegisterChannel(value);
+        foreach (var value in _items.Values) copy.RegisterItem(value);
+        foreach (var value in _machines.Values) copy.RegisterMachine(value);
+        foreach (var value in _recipes.Values) copy.RegisterRecipe(value);
+        foreach (var value in _transportPieces.Values) copy.RegisterTransportPiece(value);
+        return copy;
+    }
+
     public void EnsureBuiltInChannels()
     {
         foreach (var ch in ChannelDef.CreateBuiltIns())

@@ -66,8 +66,24 @@ public class MachineOutputPriorityTests
         var physics = new PhysicsConfig(FactoryRules:
             [new FactoryRule("producer", GridCoord3D.Zero, "", false, FactoryRuleEffect.ReverseOutputPriority,
                 FactoryRuleCondition.Always, [Direction3D.North, Direction3D.West])]);
+        CheckMachineRouting(rotation, preferredId, physics);
+    }
+
+    [Theory]
+    [InlineData(0, "second")]
+    [InlineData(1, "second")]
+    [InlineData(2, "first")]
+    [InlineData(3, "first")]
+    public void RotatedMachineAndBypassRespectSideRegardlessOfRegistrationOrder(int rotation, string preferredId)
+    {
+        CheckMachineRouting(rotation, preferredId, ConfiguredTransportTests.DirectionalPriority);
+        CheckMachineRouting(rotation, preferredId, ConfiguredTransportTests.DirectionalPriority, reverseOrder: true);
+    }
+
+    private static void CheckMachineRouting(int rotation, string preferredId, PhysicsConfig physics, bool reverseOrder = false)
+    {
         var layout = new FactoryLayout(new BoundingBox3D(GridCoord3D.Zero, new GridCoord3D(8, 1, 8)), new Grid2DRuleset(), physics);
-        var machine = new MachineInstance("oriented", CreateProducer().Definition, new GridCoord3D(4, 0, 4), rotation, "extract");
+        var machine = new MachineInstance("oriented", CreateProducer(reverseOrder).Definition, new GridCoord3D(4, 0, 4), rotation, "extract");
         layout.AddPlaceable(machine);
         var ports = machine.GetExternalPorts();
         var input = ports.Single(port => port.Definition.Id == "in");
@@ -180,14 +196,15 @@ public class MachineOutputPriorityTests
     private static FactoryLayout CreateLayout() =>
         new(new BoundingBox3D(GridCoord3D.Zero, new GridCoord3D(6, 1, 2)), new Grid2DRuleset());
 
-    private static MachineInstance CreateProducer()
+    private static MachineInstance CreateProducer(bool reverseOrder = false)
     {
         var definition = new MachineDef("producer", new GridCoord3D(1, 1, 2), ports:
         [
             new PortDef("in", GridCoord3D.Zero, Direction3D.West, PortDirection.Input),
             new PortDef("second", new GridCoord3D(0, 0, 1), Direction3D.East, PortDirection.Output),
             new PortDef("first", GridCoord3D.Zero, Direction3D.East, PortDirection.Output)
-        ], inputPaths: [new MachinePortPath("in", UseOutputPriority: true)], outputPriority: ["first", "second"], colorHex: "#a01020");
+        ], inputPaths: [new MachinePortPath("in", UseOutputPriority: true)],
+            outputPriority: reverseOrder ? ["second", "first"] : ["first", "second"], colorHex: "#a01020");
         return new MachineInstance("producer-1", definition, new GridCoord3D(2, 0, 0), assignedRecipeId: "extract");
     }
 

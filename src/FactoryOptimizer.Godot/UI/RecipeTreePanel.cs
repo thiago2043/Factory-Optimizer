@@ -24,8 +24,11 @@ internal partial class RecipeTreePanel : VBoxContainer
 
         _source.Name = "RecipeTreeSource";
         _source.CustomMinimumSize = new Vector2(0, 44);
+        _source.TooltipText = "Escolha a origem dos dados exibidos na árvore.";
         _source.AddItem("Meta de produção");
         _source.AddItem("Fábrica e otimização");
+        CatalogEditorTabs.DescribeOptions(_source, "Mostra receitas, insumos e máquinas necessários para a meta configurada.",
+            "Mostra os fluxos e as dependências da fábrica carregada ou da última otimização.");
         _source.ItemSelected += _ => SourceChanged?.Invoke();
         AddChild(_source);
 

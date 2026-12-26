@@ -14,16 +14,19 @@ public interface ICommand
 /// </summary>
 public sealed class CommandHistory
 {
+    public const int DefaultMaxCapacity = 100_000;
+
     private readonly LinkedList<ICommand> _undoStack = new();
     private readonly Stack<ICommand> _redoStack = new();
     private readonly int _maxCapacity;
 
+    public int MaxCapacity => _maxCapacity;
     public bool CanUndo => _undoStack.Count > 0;
     public bool CanRedo => _redoStack.Count > 0;
     public int UndoCount => _undoStack.Count;
     public int RedoCount => _redoStack.Count;
 
-    public CommandHistory(int maxCapacity = 100)
+    public CommandHistory(int maxCapacity = DefaultMaxCapacity)
     {
         if (maxCapacity <= 0)
             throw new ArgumentOutOfRangeException(nameof(maxCapacity), "Capacidade do histórico deve ser positiva.");
@@ -48,8 +51,8 @@ public sealed class CommandHistory
             return false;
 
         var command = _undoStack.Last.Value;
-        _undoStack.RemoveLast();
         command.Undo();
+        _undoStack.RemoveLast();
         _redoStack.Push(command);
         return true;
     }
@@ -59,8 +62,9 @@ public sealed class CommandHistory
         if (_redoStack.Count == 0)
             return false;
 
-        var command = _redoStack.Pop();
+        var command = _redoStack.Peek();
         command.Execute();
+        _redoStack.Pop();
         _undoStack.AddLast(command);
         return true;
     }

@@ -10,7 +10,7 @@ namespace FactoryOptimizer.Godot.UI;
 /// <summary>
 /// Editor genérico do catálogo (Itens, Máquinas e Receitas) com tooltips explicativos e exemplos em cada campo.
 /// </summary>
-public sealed class CatalogEditorTabs
+public sealed partial class CatalogEditorTabs
 {
     private readonly FactorySession _session;
     private readonly Action<string> _reportError;
@@ -19,6 +19,7 @@ public sealed class CatalogEditorTabs
     private Action? _confirmDelete;
 
     // Aba Itens
+    private CatalogFormLayout _itemLayout = null!;
     private ItemList _itemsList = null!;
     private CatalogForm _itemForm = null!;
     private LineEdit _itemNameEdit = null!;
@@ -31,6 +32,8 @@ public sealed class CatalogEditorTabs
     private SpinBox _packageQuantity = null!;
 
     // Aba Máquinas + Estúdio 3D
+    private CatalogFormLayout _machineLayout = null!;
+    private ScrollContainer _machineScroll = null!;
     private ItemList _machinesList = null!;
     private CatalogForm _machineForm = null!;
     private MachinePreviewStudio _studio = null!;
@@ -41,11 +44,14 @@ public sealed class CatalogEditorTabs
     private SpinBox _machineSizeZ = null!;
     private SpinBox _machineSpeedSpin = null!;
     private SpinBox _machineMaxPlotSpin = null!;
+    private SpinBox _machineObjectsSpin = null!;
+    private CheckBox _machineSupportCheck = null!;
+    private LineEdit _machineAllowedRecipes = null!;
+    private LineEdit _machineBlockedRecipes = null!;
     private LineEdit _machineBuildCostEdit = null!;
     private LineEdit _machineOpCostEdit = null!;
     private CheckBox _machinePassThroughCheck = null!;
     private CheckBox _machineSharedPtCheck = null!;
-    private MachineDef? _machineDraftSource;
     private LineEdit _machineTagsEdit = null!;
     private TextEdit _machineBuffers = null!;
     private TextEdit _machinePaths = null!;
@@ -65,13 +71,28 @@ public sealed class CatalogEditorTabs
     private CheckBox _portAirCaptureCheck = null!;
     private CheckBox _portMultiItemCheck = null!;
     private SpinBox _portMaxDropSightSpin = null!;
+    private Label _dropSightScope = null!;
     private Button _applyDropSightSelectedButton = null!;
+    private Func<bool>? _applyPendingBatchDropSight;
+    private Action<bool>? _loadBatchDropSight;
+    private bool _usePortTemplate;
+    private PortFields? _loadedPortFields;
+    private string[] _portFieldTargets = [];
 
     private readonly List<PortDef> _draftPorts = new();
     private readonly HashSet<GridCoord3D> _draftSolidVoxels = new();
+    private MachineDef? _machineOverlay;
+    private ILookup<string, int>? _overlayDropSight;
+    private readonly HashSet<string> _dropEdits = new();
+    private readonly HashSet<string> _beltEdits = new();
+    private readonly HashSet<string> _ensurePorts = new();
+    private readonly HashSet<string> _copiedPortFields = new();
+    private readonly HashSet<string> _editedPaths = new();
+    private readonly HashSet<string> _recipeInputs = new();
     private GridCoord3D _draftVoxelSize;
 
     // Aba Receitas
+    private CatalogFormLayout _recipeLayout = null!;
     private ItemList _recipesList = null!;
     private CatalogForm _recipeForm = null!;
     private LineEdit _recipeNameEdit = null!;
@@ -91,6 +112,8 @@ public sealed class CatalogEditorTabs
         _session = session ?? throw new ArgumentNullException(nameof(session));
         _reportError = reportError ?? throw new ArgumentNullException(nameof(reportError));
         _deleteDialog = new ConfirmationDialog { Title = "Excluir cadastro", OkButtonText = "Excluir", CancelButtonText = "Cancelar" };
+        _deleteDialog.GetOkButton().TooltipText = "Solicita a exclusão do cadastro selecionado.";
+        _deleteDialog.GetCancelButton().TooltipText = "Fecha a confirmação e mantém o cadastro.";
         _deleteDialog.Confirmed += () =>
         {
             var delete = _confirmDelete;
@@ -103,15 +126,20 @@ public sealed class CatalogEditorTabs
 
     public Control BuildItemsTab()
     {
-        var (scroll, box) = CreateScrollTab("TabItens");
+        _itemLayout = new CatalogFormLayout("TabItens", "Filtrar itens por nome ou tag…");
+        var header = _itemLayout.HeaderBox;
+        var box = _itemLayout.EssentialBox;
+        var adv = _itemLayout.AdvancedBox;
 
-        box.AddChild(MakeTitle("ITENS CADASTRADOS"));
-        _itemsList = MakeItemList(120, "Clique em um item cadastrado para carregar nos campos abaixo e editar.");
-        _itemsList.ItemSelected += OnItemSelected;
-        box.AddChild(_itemsList);
+        header.AddChild(MakeTitle("ITENS CADASTRADOS"));
+        _itemLayout.SearchEdit.TextChanged += _ => RefreshItemsList();
+        header.AddChild(_itemLayout.SearchEdit);
+        _itemsList = MakeItemList(95, "Clique em um item cadastrado para carregar nos campos abaixo e editar.");
+        header.AddChild(_itemsList);
 
-        _itemForm = new CatalogForm(box, "item", "Novo item", () => { ClearItemForm(); _itemNameEdit.GrabFocus(); },
+        _itemForm = new CatalogForm(header, "item", "Novo item", () => { ClearItemForm(); _itemNameEdit.GrabFocus(); },
             () => _itemForm.Duplicate(_itemNameEdit, _itemsList, _session.Catalog.Items), SaveItemFromForm, DeleteSelectedItem);
+        _itemForm.BindSelection(_itemsList, OnItemSelected, ClearItemForm);
 
         _itemNameEdit = MakeLineEdit(
             "Nome do item",
@@ -122,50 +150,57 @@ public sealed class CatalogEditorTabs
             "Tipo de transporte padrão usado por este item.\nSolid = esteira | Fluid = tubo | Gas = duto | Energy = cabo | Signal = fio lógico.");
         box.AddChild(_itemChannelOpt);
 
-        _itemCustomChannelEdit = MakeLineEdit(
-            "Canal próprio (opcional)",
-            "Se você criou um canal próprio na aba Plot (ex.: torque, slurry, heat), digite o ID dele aqui.\nDeixe vazio para usar o canal padrão acima.");
-        box.AddChild(_itemCustomChannelEdit);
-
         _itemValueEdit = MakeLineEdit(
             "Valor/Preço (ex.: 25, 1.5K, 2e6 ou 500, gem:5)",
             "Preço de venda ou custo unitário do item (pode ficar VAZIO).\nSe colocar apenas um número, ele será o valor em dinheiro.\nAceita notação científica (1e6, 2.5e9) e abreviada (K, M, B, T, Qa, Qi...).\nTambém aceita outros recursos no formato recurso:qtd separados por vírgula.\nExemplos: 25 | 1.5K | 2.5e6 | gem:5 | 1.5M, token:10");
         box.AddChild(_itemValueEdit);
+
+        _itemTagsEdit = MakeLineEdit(
+            "Tags (ex: @ore, @madeira)",
+            "Etiquetas para agrupar itens em receitas ou filtros de porta.\nExemplo: @ore, @metal (uma receita com '@ore:2' aceitará qualquer item com esta tag).");
+        box.AddChild(_itemTagsEdit);
+
+        // Opções avançadas recolhidas por padrão para manter o cadastro rápido.
+        _itemCustomChannelEdit = MakeLineEdit(
+            "Canal próprio (opcional)",
+            "Se você criou um canal próprio na aba Plot (ex.: torque, slurry, heat), digite o ID dele aqui.\nDeixe vazio para usar o canal padrão acima.");
+        adv.AddChild(_itemCustomChannelEdit);
 
         _itemRawCheck = new CheckBox
         {
             Text = "Permitir fornecimento externo",
             TooltipText = "Marque se o item puder entrar de fora da fábrica mesmo quando houver uma receita para produzi-lo. Exemplo: petróleo em uma refinaria com reciclagem."
         };
-        box.AddChild(_itemRawCheck);
+        adv.AddChild(_itemRawCheck);
 
-        _itemTagsEdit = MakeLineEdit(
-            "Tags (ex: @ore, @madeira)",
-            "Etiquetas para agrupar itens em receitas ou filtros de porta.\nExemplo: @ore, @metal (uma receita com '@ore:2' aceitará qualquer item com esta tag).");
-        box.AddChild(_itemTagsEdit);
-        box.AddChild(MakeTitle("Embalagem opcional"));
+        adv.AddChild(MakeTitle("Embalagem opcional"));
         _packageItemEdit = MakeLineEdit("Item contido", "Informe o nome ou ID do item contido em um volume. Deixe vazio para itens soltos.");
-        box.AddChild(_packageItemEdit);
+        adv.AddChild(_packageItemEdit);
         _packageQuantity = MakeSpinBox(2, 100_000, 1, 5, "Unidades por volume ", "Cadastre também a receita que reúne as unidades em um volume.");
-        box.AddChild(_packageQuantity);
+        adv.AddChild(_packageQuantity);
 
-        box.AddChild(_itemForm.Actions);
-
-        return scroll;
+        _itemLayout.FooterBox.AddChild(_itemForm.Actions);
+        WireDirtyTracking(_itemForm, _itemNameEdit, _itemChannelOpt, _itemCustomChannelEdit, _itemValueEdit, _itemRawCheck, _itemTagsEdit, _packageItemEdit, _packageQuantity);
+        return _itemLayout.Root;
     }
 
     public Control BuildMachinesTab()
     {
-        var (scroll, box) = CreateScrollTab("TabMaquinas");
+        _machineLayout = new CatalogFormLayout("TabMaquinas", "Filtrar máquinas por nome ou tag…");
+        _machineScroll = _machineLayout.Scroll;
+        var header = _machineLayout.HeaderBox;
+        var box = _machineLayout.EssentialBox;
+        var adv = _machineLayout.AdvancedBox;
 
-        box.AddChild(MakeTitle("MÁQUINAS CADASTRADAS"));
-        _machinesList = MakeItemList(95, "Clique em uma máquina para carregar sua prévia 3D, portas e custos.");
-        _machinesList.ItemSelected += OnMachineSelected;
-        box.AddChild(_machinesList);
-        _machineForm = new CatalogForm(box, "máquina", "Nova máquina", () => { ClearMachineForm(); _machineNameEdit.GrabFocus(); },
+        header.AddChild(MakeTitle("MÁQUINAS CADASTRADAS"));
+        _machineLayout.SearchEdit.TextChanged += _ => RefreshMachinesList();
+        header.AddChild(_machineLayout.SearchEdit);
+        _machinesList = MakeItemList(85, "Clique em uma máquina para carregar sua prévia 3D, portas e custos.");
+        header.AddChild(_machinesList);
+        _machineForm = new CatalogForm(header, "máquina", "Nova máquina", () => { ClearMachineForm(); _machineNameEdit.GrabFocus(); },
             () => _machineForm.Duplicate(_machineNameEdit, _machinesList, _session.Catalog.Machines), SaveMachineFromForm, DeleteSelectedMachine);
+        _machineForm.BindSelection(_machinesList, OnMachineSelected, ClearMachineForm);
 
-        box.AddChild(new HSeparator());
         box.AddChild(MakeTitle("PRÉVIA 3D INTERATIVA (CLIQUE NA FACE)"));
         _studio = new MachinePreviewStudio();
         _studio.FaceClicked += OnStudioFaceClicked;
@@ -182,14 +217,14 @@ public sealed class CatalogEditorTabs
         box.AddChild(quickPortBtns);
 
         box.AddChild(new HSeparator());
-        box.AddChild(MakeTitle("DADOS & CUSTOS GENÉRICOS (0, 1 OU VÁRIOS)"));
+        box.AddChild(MakeTitle("ESSENCIAL"));
 
         _machineNameEdit = MakeLineEdit(
             "Nome da máquina (ex: T1 Cutter, Prensa)",
             "Nome identificador da máquina.\nExemplo: T10 Drill, Dual Assembler, T1 Cutter.");
         box.AddChild(_machineNameEdit);
         _machineColor = new PieceColorEditor(new Color(0.28f, 0.44f, 0.68f));
-        _machineColor.Changed += SyncStudioAndPortsList;
+        _machineColor.Changed += () => { _machineForm.MarkDirty(); SyncStudioAndPortsList(); };
         box.AddChild(_machineColor);
 
         var sizeGrid = new GridContainer { Columns = 3, SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
@@ -205,30 +240,41 @@ public sealed class CatalogEditorTabs
         sizeGrid.AddChild(_machineSizeZ);
         box.AddChild(sizeGrid);
 
-        var limGrid = new GridContainer { Columns = 2, SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
-        limGrid.AddThemeConstantOverride("h_separation", 4);
         _machineSpeedSpin = MakeSpinBox(0.01, 1000, 0.01, 1.0, "Veloc.: ",
             "Multiplicador de velocidade da máquina.\nExemplo: 1.0 = velocidade normal | 2.0 = executa receitas na metade do tempo.");
-        _machineMaxPlotSpin = MakeSpinBox(0, 10000, 1, 0, "Máx/Plot:",
-            "Limite máximo de unidades desta máquina na plot (0 = sem limite).\nExemplo: 6 para máquinas com cap fixo por terreno.");
-        limGrid.AddChild(_machineSpeedSpin);
-        limGrid.AddChild(_machineMaxPlotSpin);
-        box.AddChild(limGrid);
+        box.AddChild(_machineSpeedSpin);
 
         _machineBuildCostEdit = MakeLineEdit(
             "Custo construção (ex.: 1.5K, 2e6 ou 500K, plate:10)",
             "Custo único para construir a máquina (pode ficar VAZIO).\nSe colocar apenas um número (ex.: 1500, 1.5K, 2e6), ele será usado como o preço em dinheiro da máquina.\nAceita notação científica (1e6, 2.5e9) e abreviada (K, M, B, T, Qa, Qi...).\nPara itens ou custos mistos, use recurso:qtd separados por vírgula.\nExemplos: 1.2K | 2.5M, steel:10 | money:1e6, circuit:4");
         box.AddChild(_machineBuildCostEdit);
 
-        _machineOpCostEdit = MakeLineEdit(
-            "Gastos/s operação (vazio ou power:10, steam:2)",
-            "Gasto contínuo por segundo enquanto a máquina opera (pode ficar VAZIO).\nFormato: recurso:taxa/s.\nExemplos: power:15 | steam:4, heat:2");
-        box.AddChild(_machineOpCostEdit);
-
         _machineTagsEdit = MakeLineEdit(
             "Tags (ex: @cutter, @smelter)",
             "Etiquetas de classe da máquina.\nPermite que uma receita aponte para '@cutter' e aceite qualquer tier de cortador.");
         box.AddChild(_machineTagsEdit);
+
+        // Limites e comportamentos menos frequentes ficam na seção avançada recolhida.
+        var limGrid = new GridContainer { Columns = 2, SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+        limGrid.AddThemeConstantOverride("h_separation", 4);
+        _machineMaxPlotSpin = MakeSpinBox(0, 10000, 1, 0, "Máx/Plot:",
+            "Limite máximo de unidades desta máquina na plot (0 = sem limite).\nExemplo: 6 para máquinas com cap fixo por terreno.");
+        _machineObjectsSpin = MakeSpinBox(0, int.MaxValue, 1, 1, "Objetos ", "Consumo do limite de objetos da fábrica.");
+        _machineSupportCheck = new CheckBox { Text = "Exige apoio no piso", ButtonPressed = true,
+            TooltipText = "Exige apoio sob a base ao posicionar esta máquina. O terreno e as plataformas definem os apoios disponíveis." };
+        limGrid.AddChild(_machineMaxPlotSpin);
+        limGrid.AddChild(_machineObjectsSpin);
+        adv.AddChild(limGrid);
+        adv.AddChild(_machineSupportCheck);
+        _machineAllowedRecipes = MakeLineEdit("Receitas permitidas", "Separe IDs ou marcadores por vírgula. Vazio permite todas as receitas compatíveis.");
+        _machineBlockedRecipes = MakeLineEdit("Receitas bloqueadas", "Separe IDs ou marcadores por vírgula.");
+        adv.AddChild(_machineAllowedRecipes);
+        adv.AddChild(_machineBlockedRecipes);
+
+        _machineOpCostEdit = MakeLineEdit(
+            "Gastos/s operação (vazio ou power:10, steam:2)",
+            "Gasto contínuo por segundo enquanto a máquina opera (pode ficar VAZIO).\nFormato: recurso:taxa/s.\nExemplos: power:15 | steam:4, heat:2");
+        adv.AddChild(_machineOpCostEdit);
 
         var ptRow = new VBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
         _machinePassThroughCheck = new CheckBox
@@ -245,21 +291,16 @@ public sealed class CatalogEditorTabs
         };
         ptRow.AddChild(_machinePassThroughCheck);
         ptRow.AddChild(_machineSharedPtCheck);
-        box.AddChild(ptRow);
+        adv.AddChild(ptRow);
 
         box.AddChild(new HSeparator());
         box.AddChild(MakeTitle("Portas da máquina"));
-        _portsList = MakeItemList(110, "Selecione uma ou mais portas (Ctrl/Shift) para editar. Os IDs também aparecem nas receitas.");
-        _portsList.SelectMode = ItemList.SelectModeEnum.Multi;
-        _portsList.MultiSelected += (index, selected) => OnDraftPortMultiSelected((int)index, selected);
+        _portsList = MakeItemList(100, "Os IDs das portas também aparecem nas receitas.");
+        BindStandardSelection(_portsList, OnDraftPortSelectionChanged);
         box.AddChild(_portsList);
-        box.AddChild(new Label
-        {
-            Text = "Para usar regras diferentes na mesma face, crie uma entrada e uma saída separadas.",
-            AutowrapMode = TextServer.AutowrapMode.WordSmart
-        });
         var portActions = MakeButtonRow(2);
-        portActions.AddChild(MakeButton("Remover porta", RemoveSelectedDraftPort, "Apaga a porta selecionada."));
+        portActions.AddChild(MakeButton("Remover porta", RemoveSelectedDraftPort,
+            "Apaga as portas selecionadas, seus caminhos de entrada e suas posições na ordem de saída."));
         portActions.AddChild(MakeButton("Priorizar saída", PrioritizeSelectedOutput,
             "Coloca a saída selecionada em primeiro na ordem padrão."));
         box.AddChild(portActions);
@@ -277,20 +318,6 @@ public sealed class CatalogEditorTabs
         portOptGrid.AddChild(_portMaxRateSpin);
         box.AddChild(portOptGrid);
 
-        _portCustomChannelEdit = MakeLineEdit(
-            "Canal custom. opcional (ex: torque)",
-            "ID de canal customizado (criado na aba Plot) para a próxima porta.\nDeixe vazio para usar o canal padrão acima.");
-        box.AddChild(_portCustomChannelEdit);
-
-        box.AddChild(new Label { Text = "Itens permitidos", AutowrapMode = TextServer.AutowrapMode.WordSmart });
-        _portFilterEdit = MakeLineEdit(
-            "Todos os itens deste canal",
-            "Separe os itens ou marcadores @ por vírgula. Vazio aceita todos os itens do canal.");
-        box.AddChild(_portFilterEdit);
-        _portBlockedItemsEdit = MakeLineEdit("Itens bloqueados (opcional)",
-            "Itens ou marcadores @ que esta porta sempre rejeita, separados por vírgula.");
-        box.AddChild(_portBlockedItemsEdit);
-
         var portFlagsGrid = new GridContainer { Columns = 2, SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
         _portRequiredCheck = new CheckBox
         {
@@ -306,6 +333,60 @@ public sealed class CatalogEditorTabs
             ButtonPressed = false,
             FocusMode = Control.FocusModeEnum.None
         };
+        portFlagsGrid.AddChild(_portRequiredCheck);
+        portFlagsGrid.AddChild(_portAirCaptureCheck);
+        box.AddChild(portFlagsGrid);
+
+        _dropSightScope = new Label { Name = "EscopoVisaoQueda", AutowrapMode = TextServer.AutowrapMode.WordSmart };
+        box.AddChild(_dropSightScope);
+        var dropSightRow = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+        dropSightRow.AddThemeConstantOverride("separation", 4);
+        _portMaxDropSightSpin = MakeSpinBox(-1, int.MaxValue, 1, -1, "Visão queda: ",
+            "Altura máxima de queda em blocos. −1 indica sem limite e 0 indica a mesma altura. Uma regra da fábrica pode definir outro limite para um receptor.");
+        _portMaxDropSightSpin.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+        _applyDropSightSelectedButton = MakeButton("Só visão", ApplyDropSightToSelectedPorts,
+            "Aplica a visão de queda às saídas indicadas acima. Salvar alterações grava o valor no projeto.");
+        _applyDropSightSelectedButton.Disabled = true;
+        dropSightRow.AddChild(_portMaxDropSightSpin);
+        dropSightRow.AddChild(_applyDropSightSelectedButton);
+        box.AddChild(dropSightRow);
+        var editingActions = MakeButtonRow(2);
+        _applyPortButton = MakeButton("Aplicar à porta", ApplyDraftPortSettings,
+            "Copia todos os campos para as portas selecionadas. Ao trocar de porta ou salvar, só os campos que você editou são aplicados.");
+        _applyPortButton.Disabled = true;
+        editingActions.AddChild(_applyPortButton);
+        editingActions.AddChild(MakeButton("Usar em novas", () =>
+        {
+            int height = (int)_machineForm.ReadNumber(_portMaxDropSightSpin);
+            _usePortTemplate = true;
+            _portsList.DeselectAll();
+            _machineForm.LoadIntegerSelection(_portMaxDropSightSpin, [height]);
+            UpdatePortSelection();
+        }, "Mantém os campos como configuração para as próximas portas."));
+        box.AddChild(editingActions);
+
+        // Campos avançados de portas, buffers e distribuição.
+        adv.AddChild(new HSeparator());
+        adv.AddChild(MakeTitle("Opções avançadas de porta"));
+        adv.AddChild(new Label
+        {
+            Text = "Para usar regras diferentes na mesma face, crie uma entrada e uma saída separadas.",
+            AutowrapMode = TextServer.AutowrapMode.WordSmart
+        });
+        _portCustomChannelEdit = MakeLineEdit(
+            "Canal custom. opcional (ex: torque)",
+            "ID de canal customizado (criado na aba Plot) para a próxima porta.\nDeixe vazio para usar o canal padrão acima.");
+        adv.AddChild(_portCustomChannelEdit);
+
+        adv.AddChild(new Label { Text = "Itens permitidos", AutowrapMode = TextServer.AutowrapMode.WordSmart });
+        _portFilterEdit = MakeLineEdit(
+            "Todos os itens deste canal",
+            "Separe os itens ou marcadores @ por vírgula. Vazio aceita todos os itens do canal.");
+        adv.AddChild(_portFilterEdit);
+        _portBlockedItemsEdit = MakeLineEdit("Itens bloqueados (opcional)",
+            "Itens ou marcadores @ que esta porta sempre rejeita, separados por vírgula.");
+        adv.AddChild(_portBlockedItemsEdit);
+
         _portMultiItemCheck = new CheckBox
         {
             Text = "Vários tipos ao mesmo tempo",
@@ -313,43 +394,18 @@ public sealed class CatalogEditorTabs
             ButtonPressed = false,
             FocusMode = Control.FocusModeEnum.None
         };
-        portFlagsGrid.AddChild(_portRequiredCheck);
-        portFlagsGrid.AddChild(_portAirCaptureCheck);
-        box.AddChild(portFlagsGrid);
-        box.AddChild(_portMultiItemCheck);
-        var dropSightRow = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
-        dropSightRow.AddThemeConstantOverride("separation", 4);
-        _portMaxDropSightSpin = MakeSpinBox(-1, 64, 1, -1, "Visão queda: ",
-            "Altura máxima de queda que a porta de saída enxerga (em blocos).\n-1 = sem limite (padrão). 0 = apenas na mesma altura (ignora quedas). Ex.: 2 = vê até 2 blocos abaixo e ignora o resto.");
-        _portMaxDropSightSpin.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
-        _applyDropSightSelectedButton = MakeButton("Só visão", ApplyDropSightToSelectedPorts,
-            "Aplica apenas a visão de queda às portas de saída selecionadas na lista (preserva canal, vazão e filtros).");
-        _applyDropSightSelectedButton.Disabled = true;
-        dropSightRow.AddChild(_portMaxDropSightSpin);
-        dropSightRow.AddChild(_applyDropSightSelectedButton);
-        box.AddChild(dropSightRow);
-        var editingActions = MakeButtonRow(2);
-        _applyPortButton = MakeButton("Aplicar à porta", ApplyDraftPortSettings,
-            "Atualiza a porta selecionada. Use Salvar alterações para gravar a máquina.");
-        _applyPortButton.Disabled = true;
-        editingActions.AddChild(_applyPortButton);
-        editingActions.AddChild(MakeButton("Usar em novas", () =>
-        {
-            _portsList.DeselectAll();
-            UpdatePortSelection();
-        }, "Mantém os campos como configuração para as próximas portas."));
-        box.AddChild(editingActions);
-        AddPortBatchControls(box);
+        adv.AddChild(_portMultiItemCheck);
+        AddPortBatchControls(adv);
 
-        box.AddChild(MakeTitle("Buffers (posições e conteúdo inicial)"));
+        adv.AddChild(MakeTitle("Buffers (posições e conteúdo inicial)"));
         _machineBuffers = new TextEdit
         {
             CustomMinimumSize = new Vector2(0, 82),
             PlaceholderText = "p1 | 3 | copper:1, iron:1\nfila | 1 | - | out-2",
             TooltipText = "Use nome | capacidade em volumes, seguido de conteúdo inicial e saída opcional. Use - como conteúdo para começar vazio."
         };
-        box.AddChild(_machineBuffers);
-box.AddChild(MakeTitle("Distribuição das saídas"));
+        adv.AddChild(_machineBuffers);
+        adv.AddChild(MakeTitle("Distribuição das saídas"));
         _machineOutputDistOpt = new OptionButton
         {
             SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
@@ -357,45 +413,57 @@ box.AddChild(MakeTitle("Distribuição das saídas"));
         };
         _machineOutputDistOpt.AddItem("Prioridade (1ª saída compatível)");
         _machineOutputDistOpt.AddItem("Alternar entre saídas (RoundRobin)");
-        box.AddChild(_machineOutputDistOpt);
-        box.AddChild(MakeTitle("Prioridade / ordem das saídas"));
+        DescribeOptions(_machineOutputDistOpt,
+            "Envia pela primeira saída que aceita o item. A saída mantém a prioridade se estiver cheia.",
+            "Distribui o fluxo entre as saídas compatíveis conectadas, na ordem cadastrada.");
+        adv.AddChild(_machineOutputDistOpt);
+        adv.AddChild(MakeTitle("Prioridade / ordem das saídas"));
         _machineOutputPriority = MakeLineEdit(
             "out-2; out-1",
             "Liste todas as alternativas em ordem, separadas por ponto e vírgula. Uma entrada compatível mantém a saída escolhida mesmo se estiver lotada. Uma saída fixada na receita continua valendo.");
-        box.AddChild(_machineOutputPriority);
-        box.AddChild(MakeTitle("Destino de cada porta de entrada"));
+        adv.AddChild(_machineOutputPriority);
+        adv.AddChild(MakeTitle("Destino de cada porta de entrada"));
         _machinePaths = new TextEdit
         {
             CustomMinimumSize = new Vector2(0, 82),
             PlaceholderText = "in-1 | posição | p1\nin-2 | saída | out-1\nin-3 | retirar | p1 | 1 | out-1",
             TooltipText = "Para retirar parte de cada pilha, informe entrada | retirar | posição | unidades | saída do restante. Use prioridade como saída para seguir a ordem configurada."
         };
-        box.AddChild(_machinePaths);
-        box.AddChild(new Label
+        adv.AddChild(_machinePaths);
+        adv.AddChild(new Label
         {
             Text = "Para retornar pela mesma porta, use uma porta bidirecional e repita seu ID. Exemplo io-1 | saída | io-1.",
             AutowrapMode = TextServer.AutowrapMode.WordSmart
         });
 
-        box.AddChild(new HSeparator());
-        box.AddChild(_machineForm.Actions);
+        _machineLayout.FooterBox.AddChild(_machineForm.Actions);
+        WireDirtyTracking(_machineForm, _machineNameEdit, _machineSizeX, _machineSizeY, _machineSizeZ, _machineSpeedSpin,
+            _machineBuildCostEdit, _machineTagsEdit, _machineMaxPlotSpin, _machineObjectsSpin, _machineSupportCheck,
+            _machineAllowedRecipes, _machineBlockedRecipes, _machineOpCostEdit, _machinePassThroughCheck,
+            _machineSharedPtCheck, _machineBuffers, _machineOutputDistOpt, _machineOutputPriority, _machinePaths);
 
+        ResetPortSettings();
         FillAllSolidVoxels();
         SyncStudioAndPortsList();
-        return scroll;
+        return _machineLayout.Root;
     }
 
     public Control BuildRecipesTab()
     {
-        var (scroll, box) = CreateScrollTab("TabReceitas");
+        _recipeLayout = new CatalogFormLayout("TabReceitas", "Filtrar receitas por nome, máquina ou tag…");
+        var header = _recipeLayout.HeaderBox;
+        var box = _recipeLayout.EssentialBox;
+        var adv = _recipeLayout.AdvancedBox;
 
-        box.AddChild(MakeTitle("RECEITAS CADASTRADAS"));
-        _recipesList = MakeItemList(110, "Clique em uma receita para carregar e editar abaixo.");
-        _recipesList.ItemSelected += OnRecipeSelected;
-        box.AddChild(_recipesList);
+        header.AddChild(MakeTitle("RECEITAS CADASTRADAS"));
+        _recipeLayout.SearchEdit.TextChanged += _ => RefreshRecipesList();
+        header.AddChild(_recipeLayout.SearchEdit);
+        _recipesList = MakeItemList(95, "Clique em uma receita para carregar e editar abaixo.");
+        header.AddChild(_recipesList);
 
-        _recipeForm = new CatalogForm(box, "receita", "Nova receita", () => { ClearRecipeForm(); _recipeNameEdit.GrabFocus(); },
+        _recipeForm = new CatalogForm(header, "receita", "Nova receita", () => { ClearRecipeForm(); _recipeNameEdit.GrabFocus(); },
             () => _recipeForm.Duplicate(_recipeNameEdit, _recipesList, _session.Catalog.Recipes), SaveRecipeFromForm, DeleteSelectedRecipe);
+        _recipeForm.BindSelection(_recipesList, OnRecipeSelected, ClearRecipeForm);
 
         _recipeNameEdit = MakeLineEdit(
             "Nome da receita (ex: Fundir Ferro, Gerador)",
@@ -427,16 +495,18 @@ box.AddChild(MakeTitle("Distribuição das saídas"));
             TooltipText = "Agrupa os produtos dos ciclos feitos com as unidades recebidas juntas. O tempo continua sendo cobrado por ciclo."
         };
         box.AddChild(_recipePreserveStacks);
-        box.AddChild(MakeTitle("Posições de entrada da receita"));
+
+        // Posições, portas de saída específicas, custos operacionais extras e tags ficam em Avançado.
+        adv.AddChild(MakeTitle("Posições de entrada da receita"));
         _recipePositions = new TextEdit
         {
             CustomMinimumSize = new Vector2(0, 82),
             PlaceholderText = "p1 | copper | 1\np2 | iron | 1",
             TooltipText = "Uma linha por posição. Informe posição | item | quantidade. A máquina espera pelos itens na frente de cada fila."
         };
-        box.AddChild(_recipePositions);
-        box.AddChild(MakeTitle("Portas de saída da receita"));
-        box.AddChild(new Label
+        adv.AddChild(_recipePositions);
+        adv.AddChild(MakeTitle("Portas de saída da receita"));
+        adv.AddChild(new Label
         {
             Text = "Use o ID da porta mostrado em Máquinas. Repita o ID para enviar vários produtos pela mesma face.",
             AutowrapMode = TextServer.AutowrapMode.WordSmart
@@ -447,26 +517,28 @@ box.AddChild(MakeTitle("Distribuição das saídas"));
             PlaceholderText = "copper plate | out-1\nslag | out-2",
             TooltipText = "Uma linha por produto no formato item | ID da porta. Para compartilhar uma face, repita o mesmo ID e ative Vários tipos ao mesmo tempo na porta."
         };
-        box.AddChild(_recipeOutputPorts);
+        adv.AddChild(_recipeOutputPorts);
 
         _recipeOpCostsEdit = MakeLineEdit(
             "Gastos op. extras (vazio ou power:5, heat:1)",
             "Gasto operacional adicional por segundo desta receita (opcional).\nExemplo: power:10, heat:2");
-        box.AddChild(_recipeOpCostsEdit);
+        adv.AddChild(_recipeOpCostsEdit);
 
         _recipeOpOutputsEdit = MakeLineEdit(
             "Gerações op. (vazio ou power:50)",
             "Recurso operacional gerado por segundo (opcional, útil para geradores/caldeiras).\nExemplo: power:50");
-        box.AddChild(_recipeOpOutputsEdit);
+        adv.AddChild(_recipeOpOutputsEdit);
 
         _recipeTagsEdit = MakeLineEdit(
             "Tags da receita (ex: @corte, @t10)",
             "Etiquetas opcionais para filtrar ou organizar receitas.\nExemplo: @smelting, @tier10");
-        box.AddChild(_recipeTagsEdit);
+        adv.AddChild(_recipeTagsEdit);
 
-        box.AddChild(_recipeForm.Actions);
-
-        return scroll;
+        _recipeLayout.FooterBox.AddChild(_recipeForm.Actions);
+        WireDirtyTracking(_recipeForm, _recipeNameEdit, _recipeTime, _recipeMachineRefEdit, _recipeInputsEdit,
+            _recipeOutputsEdit, _recipePreserveStacks, _recipePositions, _recipeOutputPorts,
+            _recipeOpCostsEdit, _recipeOpOutputsEdit, _recipeTagsEdit);
+        return _recipeLayout.Root;
     }
 
     public void RefreshLists()
@@ -480,40 +552,87 @@ box.AddChild(MakeTitle("Distribuição das saídas"));
             ClearRecipeForm();
         }
 
+        RefreshItemsList();
+        RefreshMachinesList();
+        RefreshRecipesList();
+    }
+
+    public bool TrySaveItem() => _itemForm?.TriggerSave() ?? false;
+    public bool TrySaveMachine() => _machineForm?.TriggerSave() ?? false;
+    public bool TrySaveRecipe() => _recipeForm?.TriggerSave() ?? false;
+
+    private static bool MatchesSearch(string? query, string displayName, string id, IEnumerable<string> tags)
+    {
+        if (string.IsNullOrWhiteSpace(query)) return true;
+        string q = query.Trim();
+        return displayName.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+               id.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+               tags.Any(t => t.Contains(q, StringComparison.OrdinalIgnoreCase));
+    }
+
+    private void RefreshItemsList()
+    {
+        if (_itemsList is null) return;
+        string? query = _itemLayout?.SearchEdit.Text;
         _itemsList.Clear();
         foreach (var item in _session.Catalog.Items.Values.OrderBy(i => i.DisplayName, StringComparer.OrdinalIgnoreCase))
         {
+            if (!MatchesSearch(query, item.DisplayName, item.Id, item.Tags.Values)) continue;
             string rawMark = item.IsRawResource ? " [Raw]" : "";
             string packageMark = item.Package is { } package ? $" · {package.Quantity} por volume" : "";
             string valueMark = CompactNumberParser.FormatCostSummary(item.UnitValue, item.ResourceValues, showZeroMoney: true);
             int idx = _itemsList.AddItem($"{item.DisplayName} · {item.ChannelId} · {valueMark}{rawMark}{packageMark}");
             _itemsList.SetItemMetadata(idx, item.Id);
-            if (item.Id == _itemForm.Id) _itemsList.Select(idx);
+            if (_itemForm.SelectedIds.Contains(item.Id))
+            {
+                _itemsList.Select(idx, single: false);
+                if (item.Id == _itemForm.Id && _itemForm.SelectionChanged(_session.Catalog.Items)) OnItemSelected(idx);
+            }
         }
+    }
 
+    private void RefreshMachinesList()
+    {
+        if (_machinesList is null) return;
+        string? query = _machineLayout?.SearchEdit.Text;
         _machinesList.Clear();
         foreach (var m in _session.Catalog.Machines.Values.OrderBy(x => x.DisplayName, StringComparer.OrdinalIgnoreCase))
         {
+            if (!MatchesSearch(query, m.DisplayName, m.Id, m.Tags.Values)) continue;
             string voxMark = m.HasCustomVoxelMask ? " [Vox]" : "";
             var (mMoney, mOthers) = CompactNumberParser.SplitMoneyFromCosts(m.PurchasePrice, m.BuildCost);
             string costText = CompactNumberParser.FormatCostSummary(mMoney, mOthers, showZeroMoney: false);
             string priceMark = costText.Length > 0 ? $" · {costText}" : "";
             int idx = _machinesList.AddItem($"{m.DisplayName} · {m.Size.X}x{m.Size.Y}x{m.Size.Z} · {m.Ports.Count}p{priceMark}{voxMark}");
             _machinesList.SetItemMetadata(idx, m.Id);
-            if (m.Id == _machineForm.Id) _machinesList.Select(idx);
-        }
-
-        _recipesList.Clear();
-        foreach (var r in _session.Catalog.Recipes.Values.OrderBy(x => x.DisplayName, StringComparer.OrdinalIgnoreCase))
-        {
-            int idx = _recipesList.AddItem($"{r.DisplayName} ({r.MachineReference}, {r.DurationSeconds:0.##}s)");
-            _recipesList.SetItemMetadata(idx, r.Id);
-            if (r.Id == _recipeForm.Id) _recipesList.Select(idx);
+            if (_machineForm.SelectedIds.Contains(m.Id))
+            {
+                _machinesList.Select(idx, single: false);
+                if (m.Id == _machineForm.Id && _machineForm.SelectionChanged(_session.Catalog.Machines)) OnMachineSelected(idx);
+            }
         }
     }
 
-    private GridCoord3D CurrentDraftSize => new((int)_machineForm.ReadNumber(_machineSizeX),
-        (int)_machineForm.ReadNumber(_machineSizeY), (int)_machineForm.ReadNumber(_machineSizeZ));
+    private void RefreshRecipesList()
+    {
+        if (_recipesList is null) return;
+        string? query = _recipeLayout?.SearchEdit.Text;
+        _recipesList.Clear();
+        foreach (var r in _session.Catalog.Recipes.Values.OrderBy(x => x.DisplayName, StringComparer.OrdinalIgnoreCase))
+        {
+            if (!MatchesSearch(query, r.DisplayName, r.Id, r.Tags.Values.Append(r.MachineReference))) continue;
+            int idx = _recipesList.AddItem($"{r.DisplayName} ({r.MachineReference}, {r.DurationSeconds:0.##}s)");
+            _recipesList.SetItemMetadata(idx, r.Id);
+            if (_recipeForm.SelectedIds.Contains(r.Id))
+            {
+                _recipesList.Select(idx, single: false);
+                if (r.Id == _recipeForm.Id && _recipeForm.SelectionChanged(_session.Catalog.Recipes)) OnRecipeSelected(idx);
+            }
+        }
+    }
+
+    // A prévia lê o valor numérico. Aplicar o texto do SpinBox durante a carga pode trazer a dimensão anterior.
+    private GridCoord3D CurrentDraftSize => new((int)_machineSizeX.Value, (int)_machineSizeY.Value, (int)_machineSizeZ.Value);
 
     private void OnMachineSizeChanged()
     {
@@ -525,7 +644,7 @@ box.AddChild(MakeTitle("Distribuição das saídas"));
         if (wasFull || _draftSolidVoxels.Count == 0) FillAllSolidVoxels();
         _draftVoxelSize = sz;
 
-        _draftPorts.RemoveAll(p => !_draftSolidVoxels.Contains(p.LocalOffset));
+        RemoveDraftPorts(p => !_draftSolidVoxels.Contains(p.LocalOffset));
         SyncStudioAndPortsList();
     }
 
@@ -542,6 +661,13 @@ box.AddChild(MakeTitle("Distribuição das saídas"));
 
     private void OnStudioFaceClicked(GridCoord3D voxel, Direction3D face, StudioToolMode mode)
     {
+        if (mode == StudioToolMode.ToggleBelt)
+        {
+            bool alreadyMarked = _draftPorts.Any(p => p.LocalOffset == voxel && p.Face == face && p.IsBeltInput);
+            SetBeltInputs([new TransportPort(voxel, face)], !alreadyMarked);
+            SyncStudioAndPortsList();
+            return;
+        }
         if (mode == StudioToolMode.EditPort)
         {
             var indices = Enumerable.Range(0, _draftPorts.Count)
@@ -553,16 +679,15 @@ box.AddChild(MakeTitle("Distribuição das saídas"));
             }
             int index = indices.Contains(SelectedDraftPortIndex) ? SelectedDraftPortIndex : indices[0];
             SelectDraftPort(index);
-            if (_portsList.FindParent("TabMaquinas") is ScrollContainer scroll)
-                Callable.From(() => scroll.EnsureControlVisible(_portsList)).CallDeferred();
+            if (_machineScroll is not null)
+                Callable.From(() => _machineScroll.EnsureControlVisible(_portsList)).CallDeferred();
             if (indices.Length > 1)
                 _reportError("Esta face tem mais de uma porta. Escolha na lista a entrada ou a saída que quer editar.");
             return;
         }
         if (mode == StudioToolMode.RemovePort)
         {
-            int removed = _draftPorts.RemoveAll(p => p.LocalOffset == voxel && p.Face == face);
-            if (removed > 0) SyncStudioAndPortsList();
+            if (RemoveDraftPorts(p => p.LocalOffset == voxel && p.Face == face)) SyncStudioAndPortsList();
             return;
         }
 
@@ -588,72 +713,144 @@ box.AddChild(MakeTitle("Distribuição das saídas"));
             _                    => "io"
         };
 
-        var ids = _draftPorts.Select(port => port.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var channel = (FlowChannel)_portChannelOpt.Selected;
-        var customChannel = _portCustomChannelEdit.Text.Trim();
+        var fields = ReadPortFields();
+        int height = (int)_machineForm.ReadNumber(_portMaxDropSightSpin);
+        var ids = _draftPorts.Concat(_machineOverlay?.Ports ?? []).Select(port => port.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var channel = fields.Channel;
+        var customChannel = fields.CustomChannel.Trim();
         string channelId = TagSet.NormalizeId(customChannel.Length > 0 ? customChannel : channel.ToString());
         var occupied = _draftPorts.Where(port => port.ChannelId == channelId &&
             (port.Direction == direction || port.Direction == PortDirection.Bidirectional))
-            .Select(port => new TransportPort(port.LocalOffset, port.Face)).ToHashSet();
+            .ToLookup(port => new TransportPort(port.LocalOffset, port.Face));
         int nextNum = 1;
         int added = 0;
-        foreach (var face in faces)
+        foreach (var face in faces.Distinct())
         {
-            if (skipExisting && !occupied.Add(face)) continue;
+            if (skipExisting && occupied.Contains(face))
+            {
+                foreach (var port in occupied[face]) _ensurePorts.Add(port.Id);
+                continue;
+            }
             string id;
             do { id = $"{prefix}-{nextNum++}"; } while (!ids.Add(id));
-            _draftPorts.Add(ReadDraftPortSettings(id, face.Cell, face.Face, direction));
+            _draftPorts.Add(CreateDraftPort(id, face.Cell, face.Face, direction, fields, newDropSight: height >= 0 ? height : null));
             added++;
         }
         return added;
     }
 
+    private void SetBeltInputs(IReadOnlyCollection<TransportPort> faces, bool enabled)
+    {
+        int count = 0;
+        for (int i = 0; i < _draftPorts.Count; i++)
+        {
+            var port = _draftPorts[i];
+            if (port.Direction == PortDirection.Output || !faces.Contains(new TransportPort(port.LocalOffset, port.Face))) continue;
+            _draftPorts[i] = port.WithBeltInput(enabled);
+            _beltEdits.Add(port.Id);
+            count++;
+        }
+        _reportError(count == 0 ? "Primeiro crie uma entrada nessa face."
+            : $"{count} entrada(s) marcada(s) como {(enabled ? "esteira" : "comum")}.");
+    }
+
     private void AddPortBatchControls(VBoxContainer box)
     {
+        const int dropSightAction = 5;
         box.AddChild(MakeTitle("Portas em lote"));
-        var action = BatchOption("Criar entradas", "Criar saídas", "Criar bidirecionais", "Travessia direta", "Processar receitas", "Definir visão de queda (saídas)");
-        action.TooltipText = "A prévia marca em roxo as entradas de travessia direta. Use Processar receitas para desfazer a travessia direta na seleção.";
-        var face = BatchOption("Todas as faces externas", "Norte", "Leste", "Sul", "Oeste", "Cima", "Baixo");
+        var action = BatchOption("Criar entradas", "Criar saídas", "Criar bidirecionais", "Travessia direta", "Processar receitas",
+            "Definir visão de queda (saídas)", "Marcar entradas como esteira", "Desmarcar entradas de esteira");
+        action.TooltipText = "Escolha como criar ou alterar as portas da seleção. As ações de edição incluem as portas internas já cadastradas.";
+        DescribeOptions(action,
+            "Cria portas de entrada nas faces externas selecionadas.",
+            "Cria portas de saída nas faces externas selecionadas.",
+            "Cria portas que podem receber e enviar pela mesma face externa.",
+            "Configura as entradas selecionadas para enviar itens diretamente às saídas pela ordem cadastrada.",
+            "Remove a travessia direta simples das entradas selecionadas para disponibilizá-las às receitas. Mantém os caminhos que usam buffer.",
+            "Ajusta quantos blocos abaixo as saídas selecionadas podem alcançar.",
+            "Permite que as entradas selecionadas recebam de peças cuja regra exige uma entrada de esteira.",
+            "Retira das entradas selecionadas a marca que permite receber de saídas que exigem esteira.");
+        var face = BatchOption("Todas as direções", "Norte", "Leste", "Sul", "Oeste", "Cima", "Baixo");
+        face.TooltipText = "Filtra pela direção da face na peça. Criações em lote usam a superfície. Edições também alcançam portas internas.";
+        DescribeOptions(face, "Inclui faces em qualquer direção dentro da faixa.",
+            "Seleciona faces voltadas ao norte local, no sentido −Z.", "Seleciona faces voltadas ao leste local, no sentido +X.",
+            "Seleciona faces voltadas ao sul local, no sentido +Z.", "Seleciona faces voltadas ao oeste local, no sentido −X.",
+            "Seleciona faces superiores, inclusive portas internas já cadastradas.", "Seleciona faces inferiores, inclusive portas internas já cadastradas.");
         var axis = BatchOption("Peça inteira", "Faixa em X (Oeste–Leste)", "Faixa em Y (Baixo–Cima)", "Faixa em Z (Norte–Sul)");
+        axis.TooltipText = "Use uma faixa de coordenadas locais para limitar o lote a uma parte da peça.";
+        DescribeOptions(axis, "Aplica o filtro de faces em toda a peça.",
+            "Limita a seleção às colunas X, do oeste ao leste local.",
+            "Limita a seleção aos andares Y, de baixo para cima.",
+            "Limita a seleção às colunas Z, do norte ao sul local.");
         var range = MakeButtonRow(2);
         var first = MakeSpinBox(0, 23, 1, 0, "De ", "Primeira camada local, contando a partir de zero.");
         var last = MakeSpinBox(0, 23, 1, 0, "Até ", "Última camada local, incluída na seleção.");
+        var firstLayer = new FormNumber(first);
+        var lastLayer = new FormNumber(last);
         range.AddChild(first);
         range.AddChild(last);
         var rangeFields = new VBoxContainer { Visible = false };
         rangeFields.AddChild(new Label { Text = "Camadas da peça, começando em 0", AutowrapMode = TextServer.AutowrapMode.WordSmart });
         rangeFields.AddChild(range);
         axis.ItemSelected += selected => rangeFields.Visible = selected > 0;
-        var batchDropSight = MakeSpinBox(-1, 64, 1, -1, "Visão queda: ",
-            "Altura máxima de queda aplicada a todas as portas de saída da seleção (-1 = sem limite, 0 = mesma altura).");
+        var batchDropSight = MakeSpinBox(-1, int.MaxValue, 1, -1, "Visão queda: ",
+            "Altura máxima de queda das saídas na direção e faixa escolhidas. Uma edição pendente é aplicada ao salvar a máquina. Use -1 para sem limite ou 0 para mesma altura. Misto indica saídas com valores diferentes.");
+        var dropSight = new FormNumber(batchDropSight);
         batchDropSight.Visible = false;
-        action.ItemSelected += selected => batchDropSight.Visible = selected == 5;
+        action.ItemSelected += selected =>
+        {
+            batchDropSight.Visible = selected == dropSightAction;
+            _loadBatchDropSight?.Invoke(false);
+        };
+        face.ItemSelected += _ => _loadBatchDropSight?.Invoke(false);
+        axis.ItemSelected += _ => _loadBatchDropSight?.Invoke(false);
+        first.ValueChanged += _ => _loadBatchDropSight?.Invoke(false);
+        last.ValueChanged += _ => _loadBatchDropSight?.Invoke(false);
         box.AddChild(action);
         box.AddChild(batchDropSight);
         box.AddChild(face);
         box.AddChild(axis);
         box.AddChild(rangeFields);
-        box.AddChild(MakeButton("Aplicar às faces", Apply, "As portas existentes são preservadas ao criar portas em lote."));
+        box.AddChild(MakeButton("Aplicar às faces", () => Apply(), "Executa a ação na direção e na faixa escolhidas. Use Salvar alterações para gravar na máquina."));
+        _applyPendingBatchDropSight = () =>
+            action.Selected != dropSightAction || !dropSight.TryReadEditedInteger(out _) || Apply();
+        _loadBatchDropSight = reset =>
+        {
+            if (!reset && dropSight.TryReadEditedInteger(out _)) return;
+            int start = (int)first.Value;
+            int end = (int)last.Value;
+            dropSight.LoadIntegerSelection(DropSightValues(_draftPorts.Where(p => p.Direction != PortDirection.Input &&
+                    (face.Selected == 0 || p.Face == (Direction3D)(face.Selected - 1)) &&
+                    InRange(p.LocalOffset, start, end))));
+        };
         return;
 
-        void Apply()
+        bool Apply()
         {
-            if (axis.Selected > 0 && first.Value > last.Value)
+            int start = (int)firstLayer.Read();
+            int end = (int)lastLayer.Read();
+            if (axis.Selected > 0 && start > end)
             {
                 _reportError("O início da faixa deve ser menor ou igual ao fim.");
-                return;
+                return false;
             }
             var directions = face.Selected == 0 ? Enum.GetValues<Direction3D>() : [(Direction3D)(face.Selected - 1)];
-            var selectedFaces = _draftSolidVoxels.Where(InRange).OrderBy(cell => cell.X).ThenBy(cell => cell.Y).ThenBy(cell => cell.Z)
-                .SelectMany(cell => directions.Select(direction => new TransportPort(cell, direction)))
-                .Where(port => port.IsExternalTo(_draftSolidVoxels)).ToArray();
+            bool createsPorts = action.Selected < 3;
+            // A superfície limita a criação automática. As edições partem das portas já cadastradas.
+            var selectedFaces = createsPorts
+                ? _draftSolidVoxels.Where(cell => InRange(cell, start, end)).OrderBy(cell => cell.X).ThenBy(cell => cell.Y).ThenBy(cell => cell.Z)
+                    .SelectMany(cell => directions.Select(direction => new TransportPort(cell, direction)))
+                    .Where(port => port.IsExternalTo(_draftSolidVoxels)).ToArray()
+                : _draftPorts.Where(port => InRange(port.LocalOffset, start, end) && directions.Contains(port.Face))
+                    .Select(port => new TransportPort(port.LocalOffset, port.Face)).ToArray();
             if (selectedFaces.Length == 0)
             {
-                _reportError("A seleção não contém faces externas da máquina.");
-                return;
+                _reportError(createsPorts ? "A seleção não contém faces externas da máquina."
+                    : "A seleção não contém portas cadastradas nessa direção e faixa.");
+                return false;
             }
 
-            if (action.Selected < 3)
+            if (createsPorts)
             {
                 var direction = action.Selected switch
                 {
@@ -664,22 +861,21 @@ box.AddChild(MakeTitle("Distribuição das saídas"));
                 int added = AddDraftPorts(selectedFaces, direction, skipExisting: true);
                 _reportError(added > 0 ? $"{added} porta(s) criada(s)." : "A seleção já tem essas portas para o canal escolhido.");
             }
-            else if (action.Selected == 5)
+            else if (action.Selected is 6 or 7)
+                SetBeltInputs(selectedFaces.ToHashSet(), action.Selected == 6);
+            else if (action.Selected == dropSightAction)
             {
-                int? limit = (int)batchDropSight.Value >= 0 ? (int)batchDropSight.Value : null;
+                ApplyEditedPortFields();
+                int entered = (int)dropSight.Read();
                 var faceSet = selectedFaces.ToHashSet();
-                int updated = 0;
-                for (int i = 0; i < _draftPorts.Count; i++)
+                int updated = SetDropSight(_draftPorts.Where(port => faceSet.Contains(new TransportPort(port.LocalOffset, port.Face))), entered);
+                if (updated == 0)
                 {
-                    var p = _draftPorts[i];
-                    if (p.Direction == PortDirection.Input) continue;
-                    if (!faceSet.Contains(new TransportPort(p.LocalOffset, p.Face))) continue;
-                    _draftPorts[i] = p.WithMaxDropSightHeight(limit);
-                    updated++;
+                    _reportError("Nenhuma porta de saída encontrada na seleção.");
+                    return false;
                 }
-                _reportError(updated > 0
-                    ? $"Visão de queda definida ({(limit.HasValue ? $"<= {limit}" : "sem limite")}) em {updated} saída(s)."
-                    : "Nenhuma porta de saída encontrada na seleção.");
+                dropSight.LoadIntegerSelection([entered]);
+                _reportError($"Visão de queda atualizada em {updated} saída(s).");
             }
             else
             {
@@ -687,13 +883,14 @@ box.AddChild(MakeTitle("Distribuição das saídas"));
                 catch (Exception ex) when (ex is FormatException or ArgumentException) { _reportError(ex.Message); }
             }
             SyncStudioAndPortsList();
+            return true;
         }
 
-        bool InRange(GridCoord3D cell)
+        bool InRange(GridCoord3D cell, int start, int end)
         {
             if (axis.Selected == 0) return true;
             int coordinate = axis.Selected switch { 1 => cell.X, 2 => cell.Y, _ => cell.Z };
-            return coordinate >= first.Value && coordinate <= last.Value;
+            return coordinate >= start && coordinate <= end;
         }
 
         static OptionButton BatchOption(params string[] choices)
@@ -718,12 +915,21 @@ box.AddChild(MakeTitle("Distribuição das saídas"));
             if (inputs.Any(input => !outputs.Any(output => output.ChannelId == input.ChannelId)))
                 throw new ArgumentException("Cada entrada precisa de uma saída do mesmo canal na lista de prioridade.");
             if (order.Length == 0) _machineOutputPriority.Text = string.Join("; ", outputs.Select(port => port.Id));
-            foreach (var input in inputs) paths[input.Id] = new MachinePortPath(input.Id, UseOutputPriority: true);
+            foreach (var input in inputs)
+            {
+                paths[input.Id] = new MachinePortPath(input.Id, UseOutputPriority: true);
+                _editedPaths.Add(input.Id);
+                _recipeInputs.Remove(input.Id);
+            }
         }
         else
         {
             foreach (var input in inputs)
+            {
                 if (paths.TryGetValue(input.Id, out var path) && path.BufferId is null) paths.Remove(input.Id);
+                _editedPaths.Remove(input.Id);
+                _recipeInputs.Add(input.Id);
+            }
         }
         _machinePaths.Text = FormatMachinePaths(paths.Values);
         _reportError(toOutputs ? $"{inputs.Length} entrada(s) em travessia direta." : $"{inputs.Length} entrada(s) disponíveis para receitas.");
@@ -737,6 +943,22 @@ box.AddChild(MakeTitle("Distribuição das saídas"));
         SyncStudioAndPortsList();
     }
 
+    private bool RemoveDraftPorts(Predicate<PortDef> matches)
+    {
+        var removed = _draftPorts.Where(port => matches(port)).Select(port => port.Id)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (removed.Count == 0) return false;
+
+        _draftPorts.RemoveAll(port => removed.Contains(port.Id));
+        // O destino declarado na linha pertence à porta de entrada que inicia o caminho.
+        _machinePaths.Text = string.Join("\n", _machinePaths.Text.Split('\n')
+            .Where(row => !removed.Contains(TagSet.NormalizeId(row.Split('|', 2)[0]))));
+        _machineOutputPriority.Text = string.Join("; ", _machineOutputPriority.Text
+            .Split(';', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
+            .Where(id => !removed.Contains(TagSet.NormalizeId(id))));
+        return true;
+    }
+
     private void OnStudioVoxelToggled(GridCoord3D voxel)
     {
         if (_draftSolidVoxels.Contains(voxel))
@@ -747,7 +969,7 @@ box.AddChild(MakeTitle("Distribuição das saídas"));
                 return;
             }
             _draftSolidVoxels.Remove(voxel);
-            _draftPorts.RemoveAll(p => p.LocalOffset == voxel);
+            RemoveDraftPorts(p => p.LocalOffset == voxel);
         }
         else
         {
@@ -775,6 +997,7 @@ box.AddChild(MakeTitle("Distribuição das saídas"));
 
     private void SyncStudioAndPortsList()
     {
+        ApplyPendingPortDropSight();
         var directInputs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         try
         {
@@ -807,6 +1030,7 @@ box.AddChild(MakeTitle("Distribuição das saídas"));
                 };
                 int index = _portsList.ItemCount;
                 string sightMark = p.MaxDropSightHeight.HasValue ? $" · queda≤{p.MaxDropSightHeight.Value}" : "";
+                if (p.IsBeltInput) direction += " de esteira";
                 _portsList.AddItem($"{p.Id}{req} · {direction} · {TransportEditorTab.FaceName(p.Face)} {p.LocalOffset}{sightMark} · {items}");
                 _portsList.SetItemMetadata(index, p.Id);
                 if (p.ItemFilter.Blacklist.Count > 0) items += " · Exceto " + string.Join(", ", p.ItemFilter.Blacklist);
@@ -817,6 +1041,7 @@ box.AddChild(MakeTitle("Distribuição das saídas"));
             }
             UpdatePortSelection();
         }
+        _loadBatchDropSight?.Invoke(false);
         _studio?.UpdatePreview(CurrentDraftSize, _draftSolidVoxels, _draftPorts, _machineColor.CustomColor, directInputs);
     }
 
@@ -824,43 +1049,53 @@ box.AddChild(MakeTitle("Distribuição das saídas"));
 
     private void SelectDraftPort(int index)
     {
+        bool updated = ApplyEditedPortFields();
         _portsList.DeselectAll();
         _portsList.Select(index, single: true);
         _portsList.EnsureCurrentIsVisible();
+        _usePortTemplate = false;
         LoadPortFields(_draftPorts[index]);
-        UpdatePortSelection();
+        if (updated) SyncStudioAndPortsList();
+        else UpdatePortSelection();
     }
 
-    private void OnDraftPortMultiSelected(int index, bool selected)
+    private void OnDraftPortSelectionChanged()
     {
-        if (selected && index >= 0 && index < _draftPorts.Count)
-            LoadPortFields(_draftPorts[index]);
-        else if (_portsList.GetSelectedItems() is { Length: > 0 } sel && sel[0] >= 0 && sel[0] < _draftPorts.Count)
-            LoadPortFields(_draftPorts[sel[0]]);
-        UpdatePortSelection();
+        bool updated = ApplyEditedPortFields();
+        _usePortTemplate = false;
+        int index = SelectedDraftPortIndex;
+        if (index >= 0) LoadPortFields(_draftPorts[index]);
+        if (updated) SyncStudioAndPortsList();
+        else UpdatePortSelection();
     }
 
     private void LoadPortFields(PortDef port)
     {
         _portChannelOpt.Select((int)port.Channel);
         _portCustomChannelEdit.Text = port.CustomChannelId ?? "";
-        _portMaxRateSpin.SetValueNoSignal(double.IsFinite(port.MaxRatePerSecond) ? port.MaxRatePerSecond : 0);
+        _machineForm.LoadNumber(_portMaxRateSpin, double.IsFinite(port.MaxRatePerSecond) ? port.MaxRatePerSecond : 0);
         _portFilterEdit.Text = string.Join(", ", port.ItemFilter.Whitelist);
         _portBlockedItemsEdit.Text = string.Join(", ", port.ItemFilter.Blacklist);
         _portRequiredCheck.ButtonPressed = port.Required;
         _portAirCaptureCheck.ButtonPressed = port.CapturesAirborne;
         _portMultiItemCheck.ButtonPressed = port.AcceptsMultipleItems;
-        _portMaxDropSightSpin.SetValueNoSignal(port.MaxDropSightHeight ?? -1);
+        _loadedPortFields = ReadPortFields();
     }
 
     private void UpdatePortSelection()
     {
         var selected = _portsList?.GetSelectedItems() ?? [];
+        _portFieldTargets = selected.Select(i => _draftPorts[i].Id).ToArray();
+        if (selected.Length == 0) _loadedPortFields = null;
         _applyPortButton.Disabled = selected.Length == 0;
         _applyPortButton.Text = selected.Length > 1 ? $"Aplicar ({selected.Length} portas)" : "Aplicar à porta";
-        bool hasSelectedOutput = selected.Any(i => i >= 0 && i < _draftPorts.Count && _draftPorts[i].Direction != PortDirection.Input);
-        if (_applyDropSightSelectedButton is not null)
-            _applyDropSightSelectedButton.Disabled = !hasSelectedOutput;
+        var outputs = DropSightTargets().ToArray();
+        bool template = _usePortTemplate || (selected.Length == 0 && outputs.Length == 0);
+        _dropSightScope.Visible = _portMaxDropSightSpin.Visible = template || outputs.Length > 0;
+        _dropSightScope.Text = template ? "Visão da próxima saída" : selected.Length == 0 ? "Visão de todas as saídas" : "Visão das saídas selecionadas";
+        _applyDropSightSelectedButton.Visible = outputs.Length > 0;
+        _applyDropSightSelectedButton.Disabled = outputs.Length == 0;
+        if (!template) _machineForm.LoadIntegerSelection(_portMaxDropSightSpin, DropSightValues(outputs));
         _portConfigTitle.Text = selected.Length switch
         {
             0 => "Configuração para novas portas",
@@ -869,44 +1104,115 @@ box.AddChild(MakeTitle("Distribuição das saídas"));
         };
     }
 
-    private PortDef ReadDraftPortSettings(string id, GridCoord3D cell, Direction3D face, PortDirection direction,
-        PortDef? previous = null)
+    private IEnumerable<PortDef> DropSightTargets() => _draftPorts.Where(port => !_usePortTemplate && port.Direction != PortDirection.Input &&
+        (_portFieldTargets.Length == 0 || _portFieldTargets.Contains(port.Id, StringComparer.OrdinalIgnoreCase)));
+
+    private IEnumerable<int> DropSightValues(IEnumerable<PortDef> ports)
     {
-        double cap = _portMaxRateSpin.Value > 0 ? _portMaxRateSpin.Value : double.PositiveInfinity;
-        bool captures = _portAirCaptureCheck.ButtonPressed;
-        int? maxDropSight = direction != PortDirection.Input && (int)_portMaxDropSightSpin.Value >= 0
-            ? (int)_portMaxDropSightSpin.Value
-            : null;
-        return new PortDef(id, cell, face, direction, (FlowChannel)_portChannelOpt.Selected, cap,
-            _portRequiredCheck.ButtonPressed, new TagFilter(ParseCsvTokens(_portFilterEdit.Text), ParseCsvTokens(_portBlockedItemsEdit.Text)),
-            captures, previous is { CapturesAirborne: true } ? previous.CaptureHeight : 2,
-            _portCustomChannelEdit.Text, _portMultiItemCheck.ButtonPressed, maxDropSight);
+        foreach (var port in ports)
+        {
+            if (_overlayDropSight is not null && _overlayDropSight.Contains(port.Id) && !_dropEdits.Contains(port.Id))
+            {
+                foreach (int height in _overlayDropSight[port.Id]) yield return height;
+            }
+            else yield return port.MaxDropSightHeight ?? -1;
+        }
+    }
+
+    private int SetDropSight(IEnumerable<PortDef> targets, int height)
+    {
+        var ids = targets.Where(port => port.Direction != PortDirection.Input).Select(port => port.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        int? limit = height >= 0 ? height : null;
+        for (int i = 0; i < _draftPorts.Count; i++)
+        {
+            var port = _draftPorts[i];
+            if (!ids.Contains(port.Id)) continue;
+            _draftPorts[i] = port.WithMaxDropSightHeight(limit);
+            _dropEdits.Add(port.Id);
+        }
+        return ids.Count;
+    }
+
+    private bool ApplyPendingPortDropSight(bool applyDisplayedValue = false)
+    {
+        var targets = DropSightTargets().ToArray();
+        if (targets.Length == 0) return false;
+        bool edited = _machineForm.TryReadEditedInteger(_portMaxDropSightSpin, out int height);
+        if (!edited && !applyDisplayedValue) return false;
+        SetDropSight(targets, height);
+        _machineForm.LoadNumber(_portMaxDropSightSpin, height);
+        return true;
+    }
+
+    private readonly record struct PortFields(FlowChannel Channel, string CustomChannel, double Rate,
+        string AllowedItems, string BlockedItems, bool Required, bool CapturesAirborne, bool MultipleItems);
+
+    private PortFields ReadPortFields() => new(
+        (FlowChannel)_portChannelOpt.Selected, _portCustomChannelEdit.Text, _machineForm.ReadNumber(_portMaxRateSpin),
+        _portFilterEdit.Text, _portBlockedItemsEdit.Text, _portRequiredCheck.ButtonPressed,
+        _portAirCaptureCheck.ButtonPressed, _portMultiItemCheck.ButtonPressed);
+
+    private static PortDef CreateDraftPort(string id, GridCoord3D cell, Direction3D face, PortDirection direction,
+        PortFields fields, PortDef? previous = null, PortFields? loaded = null, int? newDropSight = null)
+    {
+        // A seleção múltipla mostra os campos de uma só porta. As outras podem ter configurações diferentes.
+        var original = loaded.HasValue ? previous : null;
+        return new PortDef(id, cell, face, direction,
+            original is not null && fields.Channel == loaded?.Channel ? original.Channel : fields.Channel,
+            original is not null && fields.Rate == loaded?.Rate ? original.MaxRatePerSecond :
+                fields.Rate > 0 ? fields.Rate : double.PositiveInfinity,
+            original is not null && fields.Required == loaded?.Required ? original.Required : fields.Required,
+            new TagFilter(
+                original is not null && fields.AllowedItems == loaded?.AllowedItems ? original.ItemFilter.Whitelist : ParseCsvTokens(fields.AllowedItems),
+                original is not null && fields.BlockedItems == loaded?.BlockedItems ? original.ItemFilter.Blacklist : ParseCsvTokens(fields.BlockedItems)),
+            original is not null && fields.CapturesAirborne == loaded?.CapturesAirborne ? original.CapturesAirborne : fields.CapturesAirborne,
+            previous is { CapturesAirborne: true } ? previous.CaptureHeight : 2,
+            original is not null && fields.CustomChannel == loaded?.CustomChannel ? original.CustomChannelId : fields.CustomChannel,
+            original is not null && fields.MultipleItems == loaded?.MultipleItems ? original.AcceptsMultipleItems : fields.MultipleItems,
+            previous is null ? newDropSight : previous.MaxDropSightHeight,
+            previous?.IsBeltInput ?? false);
+    }
+
+    private bool ApplyEditedPortFields(bool copyAll = false)
+    {
+        bool dropEdited = ApplyPendingPortDropSight(copyAll);
+        if (_portFieldTargets.Length == 0) return dropEdited;
+        var fields = ReadPortFields();
+        var loaded = copyAll ? null : _loadedPortFields;
+        if (!copyAll && (loaded is null || fields == loaded)) return dropEdited;
+        for (int i = 0; i < _draftPorts.Count; i++)
+        {
+            var port = _draftPorts[i];
+            if (!_portFieldTargets.Contains(port.Id, StringComparer.OrdinalIgnoreCase)) continue;
+            _draftPorts[i] = CreateDraftPort(port.Id, port.LocalOffset, port.Face, port.Direction, fields, port, loaded);
+            if (copyAll) _copiedPortFields.Add(port.Id);
+        }
+        _loadedPortFields = fields;
+        return true;
     }
 
     private void ResetPortSettings()
     {
         _portsList.DeselectAll();
+        _usePortTemplate = false;
+        _portFieldTargets = [];
+        _loadedPortFields = null;
         _portChannelOpt.Select((int)FlowChannel.Solid);
         _portCustomChannelEdit.Text = "";
-        _portMaxRateSpin.SetValueNoSignal(0);
+        _machineForm.LoadNumber(_portMaxRateSpin, 0);
         _portFilterEdit.Text = "";
         _portBlockedItemsEdit.Text = "";
         _portRequiredCheck.ButtonPressed = false;
         _portAirCaptureCheck.ButtonPressed = false;
         _portMultiItemCheck.ButtonPressed = false;
-        _portMaxDropSightSpin.SetValueNoSignal(-1);
+        _portMaxDropSightSpin.Suffix = "";
+        _machineForm.LoadNumber(_portMaxDropSightSpin, -1);
     }
 
     private void ApplyDraftPortSettings()
     {
         var selected = _portsList.GetSelectedItems();
-        if (selected.Length == 0) return;
-        foreach (int index in selected)
-        {
-            if (index < 0 || index >= _draftPorts.Count) continue;
-            var port = _draftPorts[index];
-            _draftPorts[index] = ReadDraftPortSettings(port.Id, port.LocalOffset, port.Face, port.Direction, port);
-        }
+        if (!ApplyEditedPortFields(copyAll: true)) return;
         SyncStudioAndPortsList();
         _reportError(selected.Length == 1
             ? $"Porta {_draftPorts[selected[0]].Id} atualizada no rascunho da máquina."
@@ -915,21 +1221,12 @@ box.AddChild(MakeTitle("Distribuição das saídas"));
 
     private void ApplyDropSightToSelectedPorts()
     {
-        var selected = _portsList.GetSelectedItems();
-        if (selected.Length == 0) return;
-        int? limit = (int)_portMaxDropSightSpin.Value >= 0 ? (int)_portMaxDropSightSpin.Value : null;
-        int updated = 0;
-        foreach (int index in selected)
-        {
-            if (index < 0 || index >= _draftPorts.Count) continue;
-            var port = _draftPorts[index];
-            if (port.Direction == PortDirection.Input) continue;
-            _draftPorts[index] = port.WithMaxDropSightHeight(limit);
-            updated++;
-        }
+        int entered = (int)_machineForm.ReadNumber(_portMaxDropSightSpin);
+        int updated = SetDropSight(DropSightTargets(), entered);
+        _machineForm.LoadNumber(_portMaxDropSightSpin, entered);
         SyncStudioAndPortsList();
         _reportError(updated > 0
-            ? $"Visão de queda ({(limit.HasValue ? $"<= {limit}" : "sem limite")}) aplicada a {updated} saída(s)."
+            ? $"Visão de queda aplicada a {updated} saída(s)."
             : "Selecione ao menos uma porta de saída ou bidirecional.");
     }
 
@@ -938,18 +1235,25 @@ box.AddChild(MakeTitle("Distribuição das saídas"));
         string id = _itemsList.GetItemMetadata((int)index).AsString();
         if (!_session.Catalog.Items.TryGetValue(id, out var item)) return;
 
-        _itemForm.SetEditing(item.Id, item.DisplayName);
-        _itemNameEdit.Text = item.DisplayName;
-        _itemChannelOpt.Selected = (int)item.Channel;
-        _itemCustomChannelEdit.Text = item.CustomChannelId ?? "";
-        _itemValueEdit.Text = CompactNumberParser.FormatCostExpression(item.UnitValue, item.ResourceValues, emptyWhenZero: false);
-        _itemRawCheck.ButtonPressed = item.IsRawResource;
-        _itemTagsEdit.Text = string.Join(", ", item.Tags.Values);
-        _packageItemEdit.Text = item.Package?.ItemId ?? "";
-        _itemForm.LoadNumber(_packageQuantity, item.Package?.Quantity ?? 5);
+        _itemForm.SuppressDirty = true;
+        try
+        {
+            _itemForm.SetEditing(item.Id, item.DisplayName, item);
+            _itemForm.RememberSelection(_session.Catalog.Items);
+            _itemNameEdit.Text = item.DisplayName;
+            _itemChannelOpt.Selected = (int)item.Channel;
+            _itemCustomChannelEdit.Text = item.CustomChannelId ?? "";
+            _itemValueEdit.Text = CompactNumberParser.FormatCostExpression(item.UnitValue, item.ResourceValues, emptyWhenZero: false);
+            _itemRawCheck.ButtonPressed = item.IsRawResource;
+            _itemTagsEdit.Text = string.Join(", ", item.Tags.Values);
+            _packageItemEdit.Text = item.Package?.ItemId ?? "";
+            _itemForm.LoadNumber(_packageQuantity, item.Package?.Quantity ?? 5);
+            UpdateItemAdvancedCount();
+        }
+        finally { _itemForm.SuppressDirty = false; }
     }
 
-    private void SaveItemFromForm()
+    private bool SaveItemFromForm()
     {
         try
         {
@@ -962,7 +1266,7 @@ box.AddChild(MakeTitle("Distribuição das saídas"));
                 throw new ArgumentException($"Cadastre primeiro o item contido '{contentId}'.");
             var (itemMoneyValue, itemResourceValues) = CompactNumberParser.ParseCostExpression(_itemValueEdit.Text);
             string? previousId = _itemForm.Id;
-            string newId = TagSet.NormalizeId(name);
+            string newId = _itemForm.IdForSave(name);
             if (!string.Equals(previousId, newId, StringComparison.OrdinalIgnoreCase) && _session.Catalog.Items.ContainsKey(newId))
                 throw new ArgumentException("Já existe um item cadastrado com esse nome.");
 
@@ -976,25 +1280,50 @@ box.AddChild(MakeTitle("Distribuição das saídas"));
                 customChannelId: _itemCustomChannelEdit.Text,
                 package: contentId.Length == 0 ? null : new PackageContents(contentId, (int)_itemForm.ReadNumber(_packageQuantity)),
                 resourceValues: itemResourceValues);
+            if (_itemForm.IsMultiple && _itemForm.LoadedDefinition is ItemDef itemBefore)
+            {
+                _session.ReplaceCatalogBatch(_itemForm.SelectedIds.Select(id => CatalogEdits.Item(itemBefore, item,
+                    _session.Catalog.Items[id])).ToArray());
+                _itemForm.ClearDirty();
+                UpdateItemAdvancedCount();
+                return true;
+            }
+            _itemForm.LoadedDefinition = item;
             _session.UpsertItem(item, previousId);
-            _itemForm.SetEditing(item.Id, item.DisplayName);
+            _itemForm.SetEditing(item.Id, item.DisplayName, item);
+            UpdateItemAdvancedCount();
+            return true;
         }
-        catch (Exception ex) { _reportError($"Item inválido: {ex.Message}"); }
+        catch (Exception ex) { _reportError($"Item inválido: {ex.Message}"); return false; }
     }
 
     private void ClearItemForm()
     {
-        _itemForm.SetEditing(null);
-        _itemForm.ResetNumbers();
-        _itemsList.DeselectAll();
-        _itemNameEdit.Text = "";
-        _itemChannelOpt.Selected = 0;
-        _itemCustomChannelEdit.Text = "";
-        _itemValueEdit.Text = "0";
-        _itemRawCheck.ButtonPressed = false;
-        _itemTagsEdit.Text = "";
-        _packageItemEdit.Text = "";
-        _packageQuantity.Value = 5;
+        _itemForm.SuppressDirty = true;
+        try
+        {
+            _itemForm.SetEditing(null);
+            _itemsList.DeselectAll();
+            _itemNameEdit.Text = "";
+            _itemChannelOpt.Selected = 0;
+            _itemCustomChannelEdit.Text = "";
+            _itemValueEdit.Text = "0";
+            _itemRawCheck.ButtonPressed = false;
+            _itemTagsEdit.Text = "";
+            _packageItemEdit.Text = "";
+            _itemForm.LoadNumber(_packageQuantity, 5);
+            UpdateItemAdvancedCount();
+        }
+        finally { _itemForm.SuppressDirty = false; }
+    }
+
+    private void UpdateItemAdvancedCount()
+    {
+        int count = 0;
+        if (!string.IsNullOrWhiteSpace(_itemCustomChannelEdit.Text)) count++;
+        if (_itemRawCheck.ButtonPressed) count++;
+        if (!string.IsNullOrWhiteSpace(_packageItemEdit.Text)) count++;
+        _itemLayout?.SetAdvancedCount(count);
     }
 
     private void DeleteSelectedItem()
@@ -1008,55 +1337,64 @@ box.AddChild(MakeTitle("Distribuição das saídas"));
         string id = _machinesList.GetItemMetadata((int)index).AsString();
         if (!_session.Catalog.Machines.TryGetValue(id, out var m)) return;
 
-        _machineDraftSource = m;
-        _machineForm.SetEditing(m.Id, m.DisplayName);
-        _machineNameEdit.Text = m.DisplayName;
-        _machineColor.LoadColor(m.ColorHex);
-        _machineForm.LoadNumber(_machineSizeX, m.Size.X);
-        _machineForm.LoadNumber(_machineSizeY, m.Size.Y);
-        _machineForm.LoadNumber(_machineSizeZ, m.Size.Z);
-        _machineForm.LoadNumber(_machineSpeedSpin, m.SpeedMultiplier);
-        _machinePassThroughCheck.ButtonPressed = m.IsPassThrough;
-        _draftPassThrough = m.PassThrough;
-        _machineSharedPtCheck.ButtonPressed = m.SupportsMultiRecipePassThrough;
-        _machineForm.LoadNumber(_machineMaxPlotSpin, m.MaxCountPerPlot ?? 0);
-        _machineTagsEdit.Text = string.Join(", ", m.Tags.Values);
-
-        var (mMoneyLoad, mOthersLoad) = CompactNumberParser.SplitMoneyFromCosts(m.PurchasePrice, m.BuildCost);
-        _machineBuildCostEdit.Text = CompactNumberParser.FormatCostExpression(mMoneyLoad, mOthersLoad, emptyWhenZero: true);
-        _machineOpCostEdit.Text = FormatQuantities(m.OperatingCosts);
-        _machineBuffers.Text = string.Join("\n", m.Buffers.Values.Select(buffer =>
+        _machineForm.SuppressDirty = true;
+        try
         {
-            string initial = buffer.InitialItems is { Count: > 0 } stored
-                ? string.Join(", ", stored.Select(item => $"{item.ItemId}:{item.Quantity}")) : "-";
-            string line = $"{buffer.Id} | {buffer.Capacity}";
-            if (buffer.ReleasePortId is { } output) return $"{line} | {initial} | {output}";
-            return initial == "-" ? line : $"{line} | {initial}";
-        }));
-        _machineOutputDistOpt.Selected = m.OutputDistribution == OutputDistribution.RoundRobin ? 1 : 0;
-        _machinePaths.Text = FormatMachinePaths(m.InputPaths.Values);
+            _machineForm.SetEditing(m.Id, m.DisplayName, m);
+            var selected = _machineForm.RememberSelection(_session.Catalog.Machines);
+            ResetMachineOverlay(selected);
+            m = _machineOverlay ?? m;
+            _machineNameEdit.Text = m.DisplayName;
+            _machineColor.LoadColor(m.ColorHex);
+            _machineForm.LoadNumber(_machineSizeX, m.Size.X);
+            _machineForm.LoadNumber(_machineSizeY, m.Size.Y);
+            _machineForm.LoadNumber(_machineSizeZ, m.Size.Z);
+            _machineForm.LoadNumber(_machineSpeedSpin, m.SpeedMultiplier);
+            _machinePassThroughCheck.ButtonPressed = m.IsPassThrough;
+            _draftPassThrough = m.PassThrough;
+            _machineSharedPtCheck.ButtonPressed = m.SupportsMultiRecipePassThrough;
+            _machineForm.LoadNumber(_machineMaxPlotSpin, m.MaxCountPerPlot ?? 0);
+            _machineForm.LoadNumber(_machineObjectsSpin, m.ObjectCount);
+            _machineSupportCheck.ButtonPressed = m.RequiresFloorSupport;
+            _machineAllowedRecipes.Text = string.Join(", ", m.AllowedRecipes.Whitelist);
+            _machineBlockedRecipes.Text = string.Join(", ", m.AllowedRecipes.Blacklist);
+            _machineTagsEdit.Text = string.Join(", ", m.Tags.Values);
 
-        _draftSolidVoxels.Clear();
-        _draftVoxelSize = m.Size;
-        foreach (var v in m.EnumerateLocalVoxels()) _draftSolidVoxels.Add(v);
+            var (mMoneyLoad, mOthersLoad) = CompactNumberParser.SplitMoneyFromCosts(m.PurchasePrice, m.BuildCost);
+            _machineBuildCostEdit.Text = CompactNumberParser.FormatCostExpression(mMoneyLoad, mOthersLoad, emptyWhenZero: true);
+            _machineOpCostEdit.Text = FormatQuantities(m.OperatingCosts);
+            _machineBuffers.Text = string.Join("\n", m.Buffers.Values.Select(buffer =>
+            {
+                string initial = buffer.InitialItems is { Count: > 0 } stored
+                    ? string.Join(", ", stored.Select(item => $"{item.ItemId}:{item.Quantity}")) : "-";
+                string line = $"{buffer.Id} | {buffer.Capacity}";
+                if (buffer.ReleasePortId is { } output) return $"{line} | {initial} | {output}";
+                return initial == "-" ? line : $"{line} | {initial}";
+            }));
+            _machineOutputPriority.Text = string.Join("; ", m.OutputPriority);
+            _machineOutputDistOpt.Selected = m.OutputDistribution == OutputDistribution.RoundRobin ? 1 : 0;
+            _machinePaths.Text = FormatMachinePaths(m.InputPaths.Values);
 
-        _draftPorts.Clear();
-        ResetPortSettings();
-        _draftPorts.AddRange(m.Ports);
-        _studio.LoadPaint(m.Paint);
-        SyncStudioAndPortsList();
+            _draftSolidVoxels.Clear();
+            _draftVoxelSize = m.Size;
+            foreach (var v in m.EnumerateLocalVoxels()) _draftSolidVoxels.Add(v);
+
+            _draftPorts.Clear();
+            ResetPortSettings();
+            _draftPorts.AddRange(m.Ports);
+            _loadBatchDropSight?.Invoke(true);
+            _studio.LoadPaint(m.Paint);
+            SyncStudioAndPortsList();
+            UpdateMachineAdvancedCount();
+        }
+        finally { _machineForm.SuppressDirty = false; }
     }
 
     private void RemoveSelectedDraftPort()
     {
-        var sel = _portsList.GetSelectedItems();
-        if (sel.Length == 0) return;
-        foreach (int idx in sel.OrderByDescending(i => i))
-        {
-            if (idx >= 0 && idx < _draftPorts.Count)
-                _draftPorts.RemoveAt(idx);
-        }
-        SyncStudioAndPortsList();
+        var selected = _portsList.GetSelectedItems().Select(index => _draftPorts[index].Id)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (RemoveDraftPorts(port => selected.Contains(port.Id))) SyncStudioAndPortsList();
     }
 
     private void PrioritizeSelectedOutput()
@@ -1076,7 +1414,7 @@ box.AddChild(MakeTitle("Distribuição das saídas"));
         _reportError($"Saída {id} em primeiro na ordem padrão.");
     }
 
-    private void SaveMachineFromForm()
+    private bool SaveMachineFromForm()
     {
         try
         {
@@ -1084,10 +1422,12 @@ box.AddChild(MakeTitle("Distribuição das saídas"));
             if (string.IsNullOrWhiteSpace(name))
                 throw new ArgumentException("Informe o nome da máquina.");
 
-            var size = CurrentDraftSize;
+            if (ApplyEditedPortFields()) SyncStudioAndPortsList();
+            var size = new GridCoord3D((int)_machineForm.ReadNumber(_machineSizeX),
+                (int)_machineForm.ReadNumber(_machineSizeY), (int)_machineForm.ReadNumber(_machineSizeZ));
+            if (_applyPendingBatchDropSight?.Invoke() == false) return false;
             var (purchasePrice, buildCosts) = CompactNumberParser.ParseCostExpression(_machineBuildCostEdit.Text);
             var opCosts = ParseQuantities(_machineOpCostEdit.Text, allowEmpty: true);
-            var previous = _machineDraftSource;
             int maxPerPlot = (int)_machineForm.ReadNumber(_machineMaxPlotSpin);
 
             var boxVol = size.X * size.Y * size.Z;
@@ -1112,7 +1452,7 @@ box.AddChild(MakeTitle("Distribuição das saídas"));
             }
 
             string? previousId = _machineForm.Id;
-            string newId = TagSet.NormalizeId(name);
+            string newId = _machineForm.IdForSave(name);
             if (!string.Equals(previousId, newId, StringComparison.OrdinalIgnoreCase) && _session.Catalog.Machines.ContainsKey(newId))
                 throw new ArgumentException("Já existe uma máquina cadastrada com esse nome.");
 
@@ -1125,16 +1465,16 @@ box.AddChild(MakeTitle("Distribuição das saídas"));
                 ports: _draftPorts,
                 buildCost: buildCosts,
                 tags: ParseCsvTokens(_machineTagsEdit.Text),
-                allowedRecipes: previous?.AllowedRecipes,
+                allowedRecipes: new TagFilter(ParseCsvTokens(_machineAllowedRecipes.Text), ParseCsvTokens(_machineBlockedRecipes.Text)),
                 isPassThrough: _machinePassThroughCheck.ButtonPressed,
-                requiresFloorSupport: previous?.RequiresFloorSupport ?? true,
+                requiresFloorSupport: _machineSupportCheck.ButtonPressed,
                 occupiedLocalVoxels: mask,
                 passThrough: ptSpec,
                 purchasePrice: purchasePrice,
                 operatingCosts: opCosts,
                 maxCountPerPlot: maxPerPlot > 0 ? maxPerPlot : null,
                 supportsMultiRecipePassThrough: _machineSharedPtCheck.ButtonPressed,
-                objectCount: previous?.ObjectCount ?? 1,
+                objectCount: (int)_machineForm.ReadNumber(_machineObjectsSpin),
                 buffers: ParseMachineBuffers(_machineBuffers.Text),
                 inputPaths: ParseMachinePaths(_machinePaths.Text),
                 outputPriority: ReadMachinePriority(),
@@ -1142,42 +1482,94 @@ box.AddChild(MakeTitle("Distribuição das saídas"));
                 colorHex: _machineColor.ColorHex,
                 paint: _studio.Paint.Select(entry => new VoxelPaint(entry.Key, entry.Value)));
 
+            if (_machineOverlay is { } overlay)
+            {
+                var edited = _machineForm.SelectedIds.Select(id => CatalogEdits.Machine(overlay, machine,
+                    _session.Catalog.Machines[id], _dropEdits, _beltEdits, _ensurePorts, _copiedPortFields,
+                    _editedPaths, _recipeInputs, _studio.PaintEdits)).ToArray();
+                _session.ReplaceCatalogBatch(edited);
+                _machineForm.ClearDirty();
+                UpdateMachineAdvancedCount();
+                return true;
+            }
+            _machineForm.LoadedDefinition = machine;
             _session.UpsertMachine(machine, previousId);
-            _machineDraftSource = machine;
-            _machineForm.SetEditing(machine.Id, machine.DisplayName);
+            _machineForm.SetEditing(machine.Id, machine.DisplayName, machine);
+            UpdateMachineAdvancedCount();
             SyncStudioAndPortsList();
+            return true;
         }
-        catch (Exception ex) { _reportError($"Máquina inválida: {ex.Message}"); }
+        catch (Exception ex) { _reportError($"Máquina inválida: {ex.Message}"); return false; }
     }
 
     private void ClearMachineForm()
     {
-        _machineDraftSource = null;
-        _machineForm.SetEditing(null);
-        _machineForm.ResetNumbers();
-        _machinesList.DeselectAll();
-        _machineNameEdit.Text = "";
-        _machineColor.LoadColor(null);
-        _machineBuffers.Text = "";
-        _machinePaths.Text = "";
-        _machineOutputPriority.Text = "";
-        if (_machineOutputDistOpt is not null) _machineOutputDistOpt.Selected = 0;
-        _machineSizeX.SetValueNoSignal(2);
-        _machineSizeY.SetValueNoSignal(1);
-        _machineSizeZ.SetValueNoSignal(2);
-        _machineSpeedSpin.Value = 1.0;
-        _machineBuildCostEdit.Text = "";
-        _machineOpCostEdit.Text = "";
-        _machinePassThroughCheck.ButtonPressed = false;
-        _draftPassThrough = null;
-        _machineSharedPtCheck.ButtonPressed = false;
-        _machineMaxPlotSpin.Value = 0;
-        _machineTagsEdit.Text = "";
-        _draftPorts.Clear();
-        ResetPortSettings();
-        _studio.LoadPaint(null);
-        FillAllSolidVoxels();
-        SyncStudioAndPortsList();
+        _machineForm.SuppressDirty = true;
+        try
+        {
+            ResetMachineOverlay([]);
+            _machineForm.SetEditing(null);
+            _machinesList.DeselectAll();
+            _machineNameEdit.Text = "";
+            _machineColor.LoadColor(null);
+            _machineBuffers.Text = "";
+            _machinePaths.Text = "";
+            _machineOutputPriority.Text = "";
+            if (_machineOutputDistOpt is not null) _machineOutputDistOpt.Selected = 0;
+            _machineForm.LoadNumber(_machineSizeX, 2);
+            _machineForm.LoadNumber(_machineSizeY, 1);
+            _machineForm.LoadNumber(_machineSizeZ, 2);
+            _machineForm.LoadNumber(_machineSpeedSpin, 1);
+            _machineBuildCostEdit.Text = "";
+            _machineOpCostEdit.Text = "";
+            _machinePassThroughCheck.ButtonPressed = false;
+            _draftPassThrough = null;
+            _machineSharedPtCheck.ButtonPressed = false;
+            _machineForm.LoadNumber(_machineMaxPlotSpin, 0);
+            _machineForm.LoadNumber(_machineObjectsSpin, 1);
+            _machineSupportCheck.ButtonPressed = true;
+            _machineAllowedRecipes.Text = "";
+            _machineBlockedRecipes.Text = "";
+            _machineTagsEdit.Text = "";
+            _draftPorts.Clear();
+            ResetPortSettings();
+            _loadBatchDropSight?.Invoke(true);
+            _studio.LoadPaint(null);
+            FillAllSolidVoxels();
+            SyncStudioAndPortsList();
+            UpdateMachineAdvancedCount();
+        }
+        finally { _machineForm.SuppressDirty = false; }
+    }
+
+    private void UpdateMachineAdvancedCount()
+    {
+        int count = 0;
+        if (_machineMaxPlotSpin.Value > 0) count++;
+        if ((int)_machineObjectsSpin.Value != 1) count++;
+        if (!_machineSupportCheck.ButtonPressed) count++;
+        if (!string.IsNullOrWhiteSpace(_machineAllowedRecipes.Text)) count++;
+        if (!string.IsNullOrWhiteSpace(_machineBlockedRecipes.Text)) count++;
+        if (!string.IsNullOrWhiteSpace(_machineOpCostEdit.Text)) count++;
+        if (_machinePassThroughCheck.ButtonPressed) count++;
+        if (_machineSharedPtCheck.ButtonPressed) count++;
+        if (!string.IsNullOrWhiteSpace(_machineBuffers.Text)) count++;
+        if (_machineOutputDistOpt.Selected != 0) count++;
+        if (!string.IsNullOrWhiteSpace(_machineOutputPriority.Text)) count++;
+        if (!string.IsNullOrWhiteSpace(_machinePaths.Text)) count++;
+        _machineLayout?.SetAdvancedCount(count);
+    }
+
+    private void ResetMachineOverlay(MachineDef[] selected)
+    {
+        _machineOverlay = selected.Length > 1 ? CatalogEdits.OverlayMachines(selected) : null;
+        _overlayDropSight = _machineOverlay is { } overlay ? CatalogEdits.MachineDropHeights(overlay, selected) : null;
+        _dropEdits.Clear();
+        _beltEdits.Clear();
+        _ensurePorts.Clear();
+        _copiedPortFields.Clear();
+        _editedPaths.Clear();
+        _recipeInputs.Clear();
     }
 
     private void DeleteSelectedMachine()
@@ -1191,21 +1583,28 @@ box.AddChild(MakeTitle("Distribuição das saídas"));
         string id = _recipesList.GetItemMetadata((int)index).AsString();
         if (!_session.Catalog.Recipes.TryGetValue(id, out var r)) return;
 
-        _recipeForm.SetEditing(r.Id, r.DisplayName);
-        _recipeNameEdit.Text = r.DisplayName;
-        _recipeTime.Text = r.DurationSeconds.ToString(CultureInfo.InvariantCulture);
-        _recipePreserveStacks.ButtonPressed = r.PreserveStacks;
-        _recipeMachineRefEdit.Text = r.MachineReference;
-        _recipeTagsEdit.Text = string.Join(", ", r.Tags.Values);
-        _recipeInputsEdit.Text = FormatQuantities(r.Inputs);
-        _recipeOutputsEdit.Text = FormatQuantities(r.Outputs);
-        _recipeOpCostsEdit.Text = FormatQuantities(r.OperatingCosts);
-        _recipeOpOutputsEdit.Text = FormatQuantities(r.OperatingOutputs);
-        _recipePositions.Text = string.Join("\n", r.InputPositions.Select(position => $"{position.BufferId} | {position.ItemId} | {position.Quantity}"));
-        _recipeOutputPorts.Text = string.Join("\n", r.OutputPorts.Select(entry => $"{entry.Key} | {entry.Value}"));
+        _recipeForm.SuppressDirty = true;
+        try
+        {
+            _recipeForm.SetEditing(r.Id, r.DisplayName, r);
+            _recipeForm.RememberSelection(_session.Catalog.Recipes);
+            _recipeNameEdit.Text = r.DisplayName;
+            _recipeTime.Text = r.DurationSeconds.ToString(CultureInfo.InvariantCulture);
+            _recipePreserveStacks.ButtonPressed = r.PreserveStacks;
+            _recipeMachineRefEdit.Text = r.MachineReference;
+            _recipeTagsEdit.Text = string.Join(", ", r.Tags.Values);
+            _recipeInputsEdit.Text = FormatQuantities(r.Inputs);
+            _recipeOutputsEdit.Text = FormatQuantities(r.Outputs);
+            _recipeOpCostsEdit.Text = FormatQuantities(r.OperatingCosts);
+            _recipeOpOutputsEdit.Text = FormatQuantities(r.OperatingOutputs);
+            _recipePositions.Text = string.Join("\n", r.InputPositions.Select(position => $"{position.BufferId} | {position.ItemId} | {position.Quantity}"));
+            _recipeOutputPorts.Text = string.Join("\n", r.OutputPorts.Select(entry => $"{entry.Key} | {entry.Value}"));
+            UpdateRecipeAdvancedCount();
+        }
+        finally { _recipeForm.SuppressDirty = false; }
     }
 
-    private void SaveRecipeFromForm()
+    private bool SaveRecipeFromForm()
     {
         try
         {
@@ -1229,7 +1628,7 @@ box.AddChild(MakeTitle("Distribuição das saídas"));
             var outputPorts = ParseRows(_recipeOutputPorts.Text, 2, 2).ToDictionary(row => row[0], row => row[1]);
 
             string? previousId = _recipeForm.Id;
-            string newId = TagSet.NormalizeId(name);
+            string newId = _recipeForm.IdForSave(name);
             if (!string.Equals(previousId, newId, StringComparison.OrdinalIgnoreCase) && _session.Catalog.Recipes.ContainsKey(newId))
                 throw new ArgumentException("Já existe uma receita cadastrada com esse nome.");
 
@@ -1247,27 +1646,55 @@ box.AddChild(MakeTitle("Distribuição das saídas"));
                 inputPositions: positions,
                 outputPorts: outputPorts,
                 preserveStacks: _recipePreserveStacks.ButtonPressed);
+            if (_recipeForm.IsMultiple && _recipeForm.LoadedDefinition is RecipeDef recipeBefore)
+            {
+                _session.ReplaceCatalogBatch(_recipeForm.SelectedIds.Select(id => CatalogEdits.Recipe(recipeBefore, recipe,
+                    _session.Catalog.Recipes[id])).ToArray());
+                _recipeForm.ClearDirty();
+                UpdateRecipeAdvancedCount();
+                return true;
+            }
+            _recipeForm.LoadedDefinition = recipe;
             _session.UpsertRecipe(recipe, previousId);
-            _recipeForm.SetEditing(recipe.Id, recipe.DisplayName);
+            _recipeForm.SetEditing(recipe.Id, recipe.DisplayName, recipe);
+            UpdateRecipeAdvancedCount();
+            return true;
         }
-        catch (Exception ex) { _reportError($"Receita inválida: {ex.Message}"); }
+        catch (Exception ex) { _reportError($"Receita inválida: {ex.Message}"); return false; }
     }
 
     private void ClearRecipeForm()
     {
-        _recipeForm.SetEditing(null);
-        _recipesList.DeselectAll();
-        _recipeNameEdit.Text = "";
-        _recipeTime.Text = "2";
-        _recipePreserveStacks.ButtonPressed = false;
-        _recipeMachineRefEdit.Text = "";
-        _recipeInputsEdit.Text = "";
-        _recipeOutputsEdit.Text = "";
-        _recipeOpCostsEdit.Text = "";
-        _recipeOpOutputsEdit.Text = "";
-        _recipeTagsEdit.Text = "";
-        _recipePositions.Text = "";
-        _recipeOutputPorts.Text = "";
+        _recipeForm.SuppressDirty = true;
+        try
+        {
+            _recipeForm.SetEditing(null);
+            _recipesList.DeselectAll();
+            _recipeNameEdit.Text = "";
+            _recipeTime.Text = "2";
+            _recipePreserveStacks.ButtonPressed = false;
+            _recipeMachineRefEdit.Text = "";
+            _recipeInputsEdit.Text = "";
+            _recipeOutputsEdit.Text = "";
+            _recipeOpCostsEdit.Text = "";
+            _recipeOpOutputsEdit.Text = "";
+            _recipeTagsEdit.Text = "";
+            _recipePositions.Text = "";
+            _recipeOutputPorts.Text = "";
+            UpdateRecipeAdvancedCount();
+        }
+        finally { _recipeForm.SuppressDirty = false; }
+    }
+
+    private void UpdateRecipeAdvancedCount()
+    {
+        int count = 0;
+        if (!string.IsNullOrWhiteSpace(_recipePositions.Text)) count++;
+        if (!string.IsNullOrWhiteSpace(_recipeOutputPorts.Text)) count++;
+        if (!string.IsNullOrWhiteSpace(_recipeOpCostsEdit.Text)) count++;
+        if (!string.IsNullOrWhiteSpace(_recipeOpOutputsEdit.Text)) count++;
+        if (!string.IsNullOrWhiteSpace(_recipeTagsEdit.Text)) count++;
+        _recipeLayout?.SetAdvancedCount(count);
     }
 
 private string[] ReadMachinePriority()
@@ -1351,50 +1778,138 @@ private string[] ReadMachinePriority()
         _deleteDialog.PopupCentered();
     }
 
+    internal static void WireDirtyTracking(CatalogForm form, params Control[] controls)
+    {
+        foreach (var ctrl in controls)
+        {
+            switch (ctrl)
+            {
+                case LineEdit le:
+                    le.TextChanged += _ => form.MarkDirty();
+                    break;
+                case TextEdit te:
+                    te.TextChanged += () => form.MarkDirty();
+                    break;
+                case SpinBox sb:
+                    sb.ValueChanged += _ => form.MarkDirty();
+                    break;
+                case CheckBox cb:
+                    cb.Toggled += _ => form.MarkDirty();
+                    break;
+                case OptionButton ob:
+                    ob.ItemSelected += _ => form.MarkDirty();
+                    break;
+            }
+        }
+    }
+
     internal sealed class CatalogForm
     {
         private readonly string _kind;
         private readonly Label _mode;
         private readonly Button _save;
+        private readonly Button _saveAndNew;
         private readonly Button _delete;
         private readonly Button _duplicate;
-        private readonly Dictionary<SpinBox, (double Displayed, double Original)?> _loadedNumbers = new();
+        private readonly Func<bool> _saveAction;
+        private readonly Dictionary<SpinBox, FormNumber> _numbers = new();
+        private string? _originalName;
+        private string _baseModeText = "";
+        private object[] _loadedSelection = [];
 
         public string? Id { get; private set; }
+        public object? LoadedDefinition { get; set; }
+        public string[] SelectedIds { get; private set; } = [];
+        public bool IsMultiple => SelectedIds.Length > 1;
+        public bool IsDirty { get; private set; }
+        public bool SuppressDirty { get; set; }
         public Control Actions { get; }
 
-        public CatalogForm(VBoxContainer box, string kind, string newLabel, Action startNew, Action duplicate, Action save, Action delete)
+        public CatalogForm(VBoxContainer box, string kind, string newLabel, Action startNew, Action duplicate, Func<bool> save, Action delete)
         {
             _kind = kind;
+            _saveAction = save;
             _mode = MakeTitle("");
             _mode.MaxLinesVisible = 2;
             box.AddChild(_mode);
             var entryActions = MakeButtonRow(2);
             var newButton = MakeButton(newLabel, startNew, "Abre um formulário vazio.");
             _duplicate = MakeButton($"Duplicar {kind}", duplicate, "Abre uma cópia dos campos atuais para salvar como um novo cadastro.");
-            newButton.CustomMinimumSize = _duplicate.CustomMinimumSize = new Vector2(0, 40);
+            newButton.CustomMinimumSize = _duplicate.CustomMinimumSize = new Vector2(0, 38);
             entryActions.AddChild(newButton);
             entryActions.AddChild(_duplicate);
             box.AddChild(entryActions);
 
-            var actions = MakeButtonRow(2);
-            _save = MakeButton("", save, "Aplica o cadastro ao projeto. O arquivo é gravado automaticamente.");
+            var actions = MakeButtonRow(3);
+            _save = MakeButton("", () => _saveAction(), "Aplica o cadastro ao projeto (atalho: Ctrl+S). O arquivo é gravado automaticamente.");
+            _saveAndNew = MakeButton("Salvar e Novo", () => { if (_saveAction()) startNew(); },
+                "Salva o cadastro atual e já limpa o formulário para criar o próximo.");
             _delete = MakeButton("Excluir", delete, "Exclui o cadastro selecionado após confirmação.");
             actions.AddChild(_save);
+            actions.AddChild(_saveAndNew);
             actions.AddChild(_delete);
             Actions = actions;
             SetEditing(null);
         }
 
-        public void SetEditing(string? id, string? displayName = null)
+        public bool TriggerSave() => _saveAction();
+
+        public void MarkDirty()
+        {
+            if (SuppressDirty || IsDirty) return;
+            IsDirty = true;
+            _mode.Text = $"{_baseModeText} • não salvo";
+        }
+
+        public void ClearDirty()
+        {
+            if (!IsDirty) return;
+            IsDirty = false;
+            _mode.Text = _baseModeText;
+        }
+
+        public void SetEditing(string? id, string? displayName = null, object? definition = null)
         {
             Id = id;
-            _mode.Text = id is null ? $"Criando {_kind}" : $"Editando {_kind} · {displayName}";
+            LoadedDefinition = definition;
+            _originalName = displayName;
+            IsDirty = false;
+            if (id is null) { SelectedIds = []; _loadedSelection = []; }
+            else if (!SelectedIds.Contains(id)) SelectedIds = [id];
+            _baseModeText = id is null ? $"Criando {_kind}" : IsMultiple ? $"{SelectedIds.Length} selecionados · {displayName}" : $"Editando {_kind} · {displayName}";
+            _mode.Text = _baseModeText;
             _mode.TooltipText = id is null ? _mode.Text : $"{_mode.Text}\nID do cadastro: {id}";
             _save.Text = id is null ? $"Criar {_kind}" : "Salvar alterações";
-            _delete.Disabled = id is null;
-            _duplicate.Disabled = id is null;
+            _delete.Disabled = id is null || IsMultiple;
+            _duplicate.Disabled = id is null || IsMultiple;
         }
+
+        public void BindSelection(ItemList list, Action<long> load, Action clear)
+        {
+            BindStandardSelection(list, Select);
+            void Select()
+            {
+                var indices = list.GetSelectedItems();
+                if (indices.Length == 0) { clear(); return; }
+                int primary = indices.FirstOrDefault(index => list.GetItemMetadata(index).AsString() == Id, indices[0]);
+                var order = indices.Where(index => index != primary).Prepend(primary);
+                var ids = order.Select(index => list.GetItemMetadata(index).AsString()).ToArray();
+                if (SelectedIds.SequenceEqual(ids)) return;
+                SelectedIds = ids;
+                load(primary);
+            }
+        }
+
+        public T[] RememberSelection<T>(IReadOnlyDictionary<string, T> catalog) where T : class
+        {
+            var definitions = SelectedIds.Select(id => catalog.GetValueOrDefault(id)).OfType<T>().ToArray();
+            _loadedSelection = definitions;
+            return definitions;
+        }
+
+        public bool SelectionChanged<T>(IReadOnlyDictionary<string, T> catalog) where T : class =>
+            IsMultiple ? !_loadedSelection.SequenceEqual(SelectedIds.Select(id => catalog.GetValueOrDefault(id))) :
+            Id is { } id && !ReferenceEquals(LoadedDefinition, catalog.GetValueOrDefault(id));
 
         public void Duplicate<T>(LineEdit name, ItemList list, IReadOnlyDictionary<string, T> entries)
         {
@@ -1413,27 +1928,47 @@ private string[] ReadMachinePriority()
 
         public void LoadNumber(SpinBox field, double value)
         {
-            if (_loadedNumbers.TryAdd(field, null))
-                field.ValueChanged += _ => _loadedNumbers[field] = null;
-            field.SetValueNoSignal(value);
-            _loadedNumbers[field] = (field.Value, value);
+            if (!_numbers.TryGetValue(field, out var number))
+            {
+                number = new FormNumber(field);
+                _numbers.Add(field, number);
+            }
+            number.Load(value);
         }
 
-        // Valores carregados podem ter mais precisão do que o passo do controle.
-        public double ReadNumber(SpinBox field) =>
-            _loadedNumbers.GetValueOrDefault(field) is { } loaded && field.Value == loaded.Displayed ? loaded.Original : field.Value;
-        public void ResetNumbers()
-        {
-            foreach (var field in _loadedNumbers.Keys.ToArray()) _loadedNumbers[field] = null;
-        }
+        public double ReadNumber(SpinBox field) => _numbers[field].Read();
 
-        public string SaveId<T>(string name, IReadOnlyDictionary<string, T> entries)
+        public void LoadIntegerSelection(SpinBox field, IEnumerable<int> values) => _numbers[field].LoadIntegerSelection(values);
+
+        public bool TryReadEditedInteger(SpinBox field, out int value) => _numbers[field].TryReadEditedInteger(out value);
+
+        public string IdForSave(string name)
         {
-            if (Id is { } current) return current;
             string id = TagSet.NormalizeId(name);
-            if (entries.ContainsKey(id))
-                throw new ArgumentException("Já existe um cadastro com esse identificador. Selecione-o na lista para editar ou use outro nome.");
-            return id;
+            // Cadastros importados podem usar um ID diferente do nome exibido.
+            return Id is { } current && (IsMultiple || (_originalName is { } original && id == TagSet.NormalizeId(original))) ? current : id;
+        }
+    }
+
+    internal static void BindStandardSelection(ItemList list, Action selected)
+    {
+        list.SelectMode = ItemList.SelectModeEnum.Multi;
+        list.FocusMode = Control.FocusModeEnum.All;
+        list.TooltipText += "\nClique para selecionar um registro. Use Ctrl para adicionar ou tirar, e Shift para selecionar um intervalo.";
+        bool pending = false;
+        list.ItemSelected += _ => QueueSelection();
+        list.MultiSelected += (_, _) => QueueSelection();
+
+        void QueueSelection()
+        {
+            if (pending) return;
+            pending = true;
+            // Um gesto com Shift emite um sinal por item. Leia a seleção quando a lista terminar de atualizá-la.
+            Callable.From(() =>
+            {
+                pending = false;
+                if (GodotObject.IsInstanceValid(list) && list.IsInsideTree()) selected();
+            }).CallDeferred();
         }
     }
 
@@ -1516,6 +2051,21 @@ private string[] ReadMachinePriority()
         SizeFlagsHorizontal = Control.SizeFlags.ExpandFill
     };
 
+    internal static void DescribeOptions(OptionButton option, params string[] descriptions)
+    {
+        var popup = option.GetPopup();
+        for (int i = 0; i < descriptions.Length; i++) popup.SetItemTooltip(i, descriptions[i]);
+    }
+
+    internal static readonly string[] FlowChannelDescriptions =
+    [
+        "Itens sólidos transportados em volumes, como minério solto ou pilhas.",
+        "Líquidos transferidos por portas e peças do canal de fluido.",
+        "Gases transferidos por portas e peças do canal de gás.",
+        "Energia usada ou gerada pelas máquinas.",
+        "Sinais enviados e recebidos pelas portas do canal de sinais."
+    ];
+
     private static OptionButton MakeEnumOption<TEnum>(string tooltip) where TEnum : struct, Enum
     {
         var opt = new OptionButton
@@ -1526,6 +2076,7 @@ private string[] ReadMachinePriority()
             TooltipText = tooltip
         };
         foreach (var name in Enum.GetNames<TEnum>()) opt.AddItem(name);
+        if (typeof(TEnum) == typeof(FlowChannel)) DescribeOptions(opt, FlowChannelDescriptions);
         return opt;
     }
 

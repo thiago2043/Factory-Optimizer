@@ -12,7 +12,7 @@ using FactoryOptimizer.Core.Validation;
 
 namespace FactoryOptimizer.Core.Application;
 
-public sealed class FactorySession
+public sealed partial class FactorySession
 {
     private readonly FactoryOptimizationPipeline _pipeline;
     private readonly IRoutingSolver _router;
@@ -28,13 +28,26 @@ public sealed class FactorySession
     public BoundingBox3D BuildArea => BuildSpace.OverallBounds;
     public IReadOnlyList<TransportPieceDef> ActiveTransportPieces => Catalog.TransportPieces.Values.ToList();
     public double MaxBeltRatePerSecond => Physics.MaxBeltRatePerSecond;
+    public IReadOnlyList<ActiveMachineMinimum> MinimumActiveMachines { get; private set; } = [];
 
-    public CommandHistory History { get; } = new(100);
+    public CommandHistory History { get; } = new();
     public FullOptimizationReport? LastReport { get; private set; }
     public PlotProfitReport? LastPlotProfitReport { get; private set; }
     public FactoryLayout? ActiveLayout { get; private set; }
     public LayoutValidationReport? LatestValidation { get; private set; }
-    public string? SelectedEntityId { get; private set; }
+    private string? _selectedEntityId;
+    private readonly HashSet<string> _selectedMapEntities = new(StringComparer.OrdinalIgnoreCase);
+    public IReadOnlySet<string> SelectedMapEntities => _selectedMapEntities;
+    public string? SelectedEntityId
+    {
+        get => _selectedEntityId;
+        private set
+        {
+            _selectedEntityId = value;
+            _selectedMapEntities.Clear();
+            if (value is not null) _selectedMapEntities.Add(value);
+        }
+    }
     public GridCoord3D? SelectedRouteCell { get; private set; }
 
     public void SelectRouteCell(GridCoord3D? cell)
@@ -110,6 +123,7 @@ public sealed class FactorySession
 
         BuildSpace = BuildSpace.FromBox(box);
         Physics = PhysicsConfig.Default with { AllowDirectCoupling = false };
+        MinimumActiveMachines = [];
         ActiveProfileName = cleanName;
         IsBuiltInPreset = false;
         CurrentFilePath = null;
@@ -144,6 +158,7 @@ public sealed class FactorySession
         Ruleset = preset.DefaultRuleset;
         BuildSpace = preset.EffectiveBuildSpace;
         Physics = preset.DefaultPhysics ?? (PhysicsConfig.Default with { MaxBeltRatePerSecond = preset.DefaultMaxBeltRate });
+        MinimumActiveMachines = [];
         ActiveProfileName = preset.DisplayName;
         IsBuiltInPreset = true;
         CurrentFilePath = null;
@@ -259,11 +274,9 @@ public void ResizePrimaryPlot(int sizeX, int sizeY, int sizeZ, GameRuleset? upda
         }
 
         anchors[idx] = updatedAnchor;
-        BuildSpace = new BuildSpace(BuildSpace.AllowedRegions, BuildSpace.BlockedRegions, anchors, BuildSpace.Platforms);
+        ApplyAnchorChange(anchors, $"Atualizar {updatedAnchor.DisplayName}");
         if (string.Equals(SelectedEntityId, existingInstanceId, StringComparison.OrdinalIgnoreCase))
             SelectedEntityId = updatedAnchor.InstanceId;
-        HasUnsavedChanges = true;
-        RebuildActiveLayoutPreservingEntities();
         Notify($"Âncora '{updatedAnchor.DisplayName}' atualizada em {updatedAnchor.Origin} ({updatedAnchor.Bounds.Size.X}x{updatedAnchor.Bounds.Size.Y}x{updatedAnchor.Bounds.Size.Z}).");
         return true;
     }
@@ -364,9 +377,7 @@ public void ResizePrimaryPlot(int sizeX, int sizeY, int sizeZ, GameRuleset? upda
             .Where(a => !string.Equals(a.InstanceId, anchor.InstanceId, StringComparison.OrdinalIgnoreCase))
             .Append(anchor)
             .ToList();
-        BuildSpace = new BuildSpace(BuildSpace.AllowedRegions, BuildSpace.BlockedRegions, anchors, BuildSpace.Platforms);
-        HasUnsavedChanges = true;
-        RebuildActiveLayoutPreservingEntities();
+        ApplyAnchorChange(anchors, $"Salvar {anchor.DisplayName}");
         Notify($"Âncora fixa salva: {anchor.DisplayName} ({anchor.Kind}) em {anchor.Origin}.");
     }
 
@@ -378,11 +389,19 @@ public void ResizePrimaryPlot(int sizeX, int sizeY, int sizeZ, GameRuleset? upda
             .ToList();
         if (anchors.Count == BuildSpace.FixedAnchors.Count) return false;
 
-        BuildSpace = new BuildSpace(BuildSpace.AllowedRegions, BuildSpace.BlockedRegions, anchors, BuildSpace.Platforms);
-        HasUnsavedChanges = true;
-        RebuildActiveLayoutPreservingEntities();
+        ApplyAnchorChange(anchors, $"Remover {instanceId}");
         Notify($"Âncora fixa removida: {instanceId}.");
         return true;
+    }
+
+    private void ApplyAnchorChange(IEnumerable<FixedAnchor> anchors, string description)
+    {
+        ActiveLayout ??= new FactoryLayout(BuildSpace, Ruleset, Physics);
+        var next = BuildSpace.WithReplacedAnchors(anchors);
+        History.Execute(new ReplaceAnchorSpaceCommand(ActiveLayout, next, description));
+        BuildSpace = next;
+        HasUnsavedChanges = true;
+        LatestValidation = _validator.Validate(ActiveLayout, Catalog.TransportPieces.Values, Catalog);
     }
 
     public void UpsertPlatformFloor(PlatformFloor platform)
@@ -427,6 +446,13 @@ public void ResizePrimaryPlot(int sizeX, int sizeY, int sizeZ, GameRuleset? upda
 
     public bool DeleteChannel(string channelId)
     {
+        string id = TagSet.NormalizeId(channelId);
+        if (Catalog.Items.Values.Any(item => References(item.ChannelId, id)) ||
+            Catalog.TransportPieces.Values.Any(piece => References(piece.ChannelId, id)) ||
+            Catalog.Machines.Values.Any(machine => machine.Ports.Any(port => References(port.ChannelId, id))) ||
+            BuildSpace.FixedAnchors.Any(anchor => anchor.GetExternalPorts().Any(port => References(port.Definition.ChannelId, id))) ||
+            ActiveLayout?.Routes.Values.Any(route => References(route.ChannelId, id)) == true)
+            return RejectReferencedDeletion("Canal", id);
         if (!Catalog.RemoveChannel(channelId))
         {
             StatusMessage?.Invoke($"Não é possível remover o canal padrão '{channelId}'.");
@@ -457,10 +483,28 @@ public void ResizePrimaryPlot(int sizeX, int sizeY, int sizeZ, GameRuleset? upda
 
     public bool DeleteItem(string itemId)
     {
+        string id = TagSet.NormalizeId(itemId);
+        if (IsItemReferenced(id)) return RejectReferencedDeletion("Item", id);
         if (!Catalog.RemoveItem(itemId)) return false;
         HasUnsavedChanges = true;
         Notify($"Item removido: {itemId}.");
         return true;
+    }
+
+    private bool IsItemReferenced(string id)
+    {
+        bool Matches(IEnumerable<string> values) => values.Any(value => References(value, id));
+        return Catalog.Items.Values.Any(item => item.Id != id &&
+                (item.Package?.ItemId == id || Matches(item.ResourceValues.Keys))) ||
+            Catalog.Recipes.Values.Any(recipe => Matches(recipe.Inputs.Keys.Concat(recipe.Outputs.Keys)
+                .Concat(recipe.OperatingCosts.Keys).Concat(recipe.OperatingOutputs.Keys)
+                .Concat(recipe.InputPositions.Select(position => position.ItemId)).Concat(recipe.OutputPorts.Keys))) ||
+            Catalog.Machines.Values.Any(machine => Matches(machine.BuildCost.Keys.Concat(machine.OperatingCosts.Keys)) ||
+                machine.Ports.Any(port => FilterReferences(port.ItemFilter, id)) ||
+                machine.Buffers.Values.Any(buffer => buffer.InitialItems?.Any(item => References(item.ItemId, id)) == true)) ||
+            Catalog.TransportPieces.Values.Any(piece => Matches(piece.BuildCost.Keys)) ||
+            BuildSpace.FixedAnchors.Any(anchor => anchor.Ports.Any(port => FilterReferences(port.ItemFilter, id))) ||
+            ActiveLayout?.Routes.Values.Any(route => route.ItemId == id || route.Package?.ItemId == id) == true;
     }
 
     public void UpsertMachine(MachineDef machine, string? previousId = null)
@@ -473,9 +517,15 @@ public void ResizePrimaryPlot(int sizeX, int sizeY, int sizeZ, GameRuleset? upda
 
         if (isRename) Catalog.RemoveMachine(oldId!);
         Catalog.RegisterMachine(machine);
-        if (isRename) CascadeRenameMachine(oldId!, machine);
+        if (isRename)
+        {
+            CascadeRenameMachine(oldId!, machine);
+            MinimumActiveMachines = MinimumActiveMachines.Select(minimum => minimum.MachineId == oldId
+                ? new ActiveMachineMinimum(machine.Id, minimum.Count) : minimum).ToArray();
+        }
         else RefreshActiveLayoutMachineDef(machine);
 
+        if (ActiveLayout is not null) LatestValidation = _validator.Validate(ActiveLayout, Catalog.TransportPieces.Values, Catalog);
         HasUnsavedChanges = true;
         Notify(isRename
             ? $"Máquina renomeada: {oldId} → {machine.DisplayName}."
@@ -484,6 +534,12 @@ public void ResizePrimaryPlot(int sizeX, int sizeY, int sizeZ, GameRuleset? upda
 
     public bool DeleteMachine(string machineId)
     {
+        string id = TagSet.NormalizeId(machineId);
+        if (MinimumActiveMachines.Any(minimum => minimum.MachineId == id) ||
+            Catalog.Recipes.Values.Any(recipe => References(recipe.MachineReference, id)) ||
+            ActiveLayout?.Placeables.Values.OfType<MachineInstance>().Any(machine => machine.Definition.Id == id) == true ||
+            Physics.FactoryRules?.Any(rule => References(rule.SubjectId, id) || References(rule.NeighborId, id)) == true)
+            return RejectReferencedDeletion("Máquina", id);
         if (!Catalog.RemoveMachine(machineId)) return false;
         HasUnsavedChanges = true;
         Notify($"Máquina removida: {machineId}.");
@@ -498,14 +554,7 @@ public void ResizePrimaryPlot(int sizeX, int sizeY, int sizeZ, GameRuleset? upda
         if (isRename && Catalog.Recipes.ContainsKey(recipe.Id))
             throw new ArgumentException($"Já existe uma receita cadastrada com o nome '{recipe.DisplayName}'.");
 
-        foreach (var token in recipe.Inputs.Keys.Concat(recipe.Outputs.Keys))
-        {
-            foreach (var concreteId in TagSet.ExtractConcreteIds(token))
-            {
-                if (!Catalog.Items.ContainsKey(concreteId))
-                    Catalog.RegisterItem(new ItemDef(concreteId));
-            }
-        }
+        foreach (var item in MissingRecipeItems([recipe])) Catalog.RegisterItem(item);
 
         if (isRename) Catalog.RemoveRecipe(oldId!);
         Catalog.RegisterRecipe(recipe);
@@ -519,11 +568,21 @@ public void ResizePrimaryPlot(int sizeX, int sizeY, int sizeZ, GameRuleset? upda
 
     public bool DeleteRecipe(string recipeId)
     {
+        string id = TagSet.NormalizeId(recipeId);
+        if (Catalog.Machines.Values.Any(machine => FilterReferences(machine.AllowedRecipes, id)) ||
+            ActiveLayout?.Placeables.Values.OfType<MachineInstance>().Any(machine => machine.AssignedRecipeIds.Contains(id)) == true ||
+            Physics.FactoryRules?.Any(rule => rule.Effect == FactoryRuleEffect.DisableRecipe && References(rule.SubjectId, id)) == true)
+            return RejectReferencedDeletion("Receita", id);
         if (!Catalog.RemoveRecipe(recipeId)) return false;
         HasUnsavedChanges = true;
         Notify($"Receita removida: {recipeId}.");
         return true;
     }
+
+    private ItemDef[] MissingRecipeItems(IEnumerable<RecipeDef> recipes) => recipes
+        .SelectMany(recipe => recipe.Inputs.Keys.Concat(recipe.Outputs.Keys)).SelectMany(TagSet.ExtractConcreteIds)
+        .Distinct(StringComparer.OrdinalIgnoreCase).Where(id => !Catalog.Items.ContainsKey(id))
+        .Select(id => new ItemDef(id)).ToArray();
 
     public void UpsertTransportPiece(TransportPieceDef piece, string? previousId = null)
     {
@@ -543,6 +602,18 @@ public void ResizePrimaryPlot(int sizeX, int sizeY, int sizeZ, GameRuleset? upda
             ? $"Transportador renomeado: {oldId} → {piece.DisplayName}."
             : $"Transportador salvo: {piece.DisplayName} ({piece.ChannelId}, saída {piece.ExitLocalOffset}).");
     }
+
+    private bool RejectReferencedDeletion(string kind, string id)
+    {
+        StatusMessage?.Invoke($"{kind} '{id}' em uso. Remova as referências no catálogo, no mapa ou nas regras para excluir.");
+        return false;
+    }
+
+    private static bool References(string expression, string id) =>
+        TagSet.ExtractConcreteIds(expression).Contains(id, StringComparer.OrdinalIgnoreCase);
+
+    private static bool FilterReferences(TagFilter filter, string id) =>
+        filter.Whitelist.Concat(filter.Blacklist).Any(expression => References(expression, id));
 
     private static string ReplaceRef(string value, string oldId, string newId, string separator = " / ") =>
         TagSet.ReplaceConcreteIdInExpression(value, oldId, newId, separator);
@@ -586,7 +657,7 @@ public void ResizePrimaryPlot(int sizeX, int sizeY, int sizeZ, GameRuleset? upda
         if (!changed) return p;
         return new PortDef(
             p.Id, p.LocalOffset, p.Face, p.Direction, p.Channel, p.MaxRatePerSecond, p.Required,
-            nf, p.CapturesAirborne, p.CaptureHeight, p.CustomChannelId, p.AcceptsMultipleItems, p.MaxDropSightHeight);
+            nf, p.CapturesAirborne, p.CaptureHeight, p.CustomChannelId, p.AcceptsMultipleItems, p.MaxDropSightHeight, p.IsBeltInput);
     }
 
     private static MachineDef RebuildMachine(
@@ -595,12 +666,15 @@ public void ResizePrimaryPlot(int sizeX, int sizeY, int sizeZ, GameRuleset? upda
         IReadOnlyDictionary<string, double>? buildCost = null,
         IReadOnlyDictionary<string, double>? operatingCosts = null,
         TagFilter? allowedRecipes = null,
-        IEnumerable<MachineBuffer>? buffers = null) =>
+        IEnumerable<MachineBuffer>? buffers = null,
+        IEnumerable<string>? tags = null,
+        double? speed = null,
+        double? purchasePrice = null) =>
         new(
-            m.Id, m.Size, m.DisplayName, m.SpeedMultiplier, 0.0,
-            ports ?? m.Ports, buildCost ?? m.BuildCost, m.Tags.Values, allowedRecipes ?? m.AllowedRecipes,
+            m.Id, m.Size, m.DisplayName, speed ?? m.SpeedMultiplier, 0.0,
+            ports ?? m.Ports, buildCost ?? m.BuildCost, tags ?? m.Tags.Values, allowedRecipes ?? m.AllowedRecipes,
             m.IsPassThrough, m.RequiresFloorSupport, m.OccupiedLocalVoxels, m.PassThrough,
-            m.PurchasePrice, operatingCosts ?? m.OperatingCosts, m.MaxCountPerPlot,
+            purchasePrice ?? m.PurchasePrice, operatingCosts ?? m.OperatingCosts, m.MaxCountPerPlot,
             m.SupportsMultiRecipePassThrough, m.ObjectCount, buffers ?? m.Buffers.Values,
             m.InputPaths.Values, m.OutputPriority, m.ColorHex,
             m.Paint.Select(e => new VoxelPaint(e.Key, e.Value)), m.OutputDistribution);
@@ -694,7 +768,7 @@ public void ResizePrimaryPlot(int sizeX, int sizeY, int sizeZ, GameRuleset? upda
                 tp.IsSplitter, tp.IsMerger, tp.IsFilter, tp.IsTeleporter, tp.OutputRateCap, tp.AllowsTurns,
                 tp.Connections, tp.AllowedHeadings, tp.MaxPackedRatePerSecond, tp.MaxMixedRatePerSecond,
                 tp.ColorHex, tp.StackSize, tp.Paint.Select(e => new VoxelPaint(e.Key, e.Value)),
-                tp.BufferCapacity, tp.TakeUnitsPerVolume));
+                tp.BufferCapacity, tp.TakeUnitsPerVolume, tp.Tags.Values));
         }
 
         // 5. Ancoras fixas (filtros de portas)
@@ -715,7 +789,7 @@ public void ResizePrimaryPlot(int sizeX, int sizeY, int sizeZ, GameRuleset? upda
                 a.RotationQuarterTurns, a.PlacementMode, a.MinSize, a.MaxSize, a.AutoGenerateEdgePorts,
                 a.AutoPortFace, a.AutoPortChannel, a.AutoPortCustomChannelId, a.AutoPortMaxRate,
                 a.AutoPortCapturesAirborne, a.AutoPortCaptureHeight, a.AutoPortAcceptsMultipleItems,
-                a.PurchasePrice, a.UseManualPorts);
+                a.PurchasePrice, a.UseManualPorts, a.Tags.Values);
         }).ToList();
         if (anyAnchorChanged)
         {
@@ -755,31 +829,21 @@ public void ResizePrimaryPlot(int sizeX, int sizeY, int sizeZ, GameRuleset? upda
 
         RemapFactoryRules(oldId, newId);
 
-        if (ActiveLayout is not null)
-        {
-            foreach (var mi in ActiveLayout.Placeables.Values.OfType<MachineInstance>()
-                .Where(m => string.Equals(m.Definition.Id, oldId, StringComparison.OrdinalIgnoreCase)).ToList())
-            {
-                ActiveLayout.RemovePlaceable(mi.InstanceId);
-                ActiveLayout.AddPlaceable(new MachineInstance(
-                    mi.InstanceId, updatedMachine, mi.Origin, mi.RotationQuarterTurns,
-                    mi.AssignedRecipeId, mi.AssignedRecipeIds.Skip(1)));
-            }
-            LatestValidation = _validator.Validate(ActiveLayout, Catalog.TransportPieces.Values, Catalog);
-        }
+        RefreshActiveLayoutMachineDef(updatedMachine, previousId: oldId);
     }
 
-    private void RefreshActiveLayoutMachineDef(MachineDef updatedMachine)
+    private void RefreshActiveLayoutMachineDef(MachineDef updatedMachine, bool refreshEndpoints = true, string? previousId = null)
     {
         if (ActiveLayout is null) return;
         foreach (var mi in ActiveLayout.Placeables.Values.OfType<MachineInstance>()
-            .Where(m => string.Equals(m.Definition.Id, updatedMachine.Id, StringComparison.OrdinalIgnoreCase)).ToList())
+            .Where(m => string.Equals(m.Definition.Id, previousId ?? updatedMachine.Id, StringComparison.OrdinalIgnoreCase)).ToList())
         {
             ActiveLayout.RemovePlaceable(mi.InstanceId);
             ActiveLayout.AddPlaceable(new MachineInstance(
                 mi.InstanceId, updatedMachine, mi.Origin, mi.RotationQuarterTurns,
                 mi.AssignedRecipeId, mi.AssignedRecipeIds.Skip(1)));
         }
+        if (refreshEndpoints) ActiveLayout.RefreshRouteEndpoints();
     }
 
     private void CascadeRenameRecipe(string oldId, string newId)
@@ -807,6 +871,8 @@ public void ResizePrimaryPlot(int sizeX, int sizeY, int sizeZ, GameRuleset? upda
                     mapped[0], mapped.Skip(1)));
             }
         }
+
+        RemapFactoryRules(oldId, newId);
     }
 
     private void CascadeRenameTransportPiece(string oldId, string newId)
@@ -864,6 +930,11 @@ public void ResizePrimaryPlot(int sizeX, int sizeY, int sizeZ, GameRuleset? upda
 
     public bool DeleteTransportPiece(string pieceId)
     {
+        string id = TagSet.NormalizeId(pieceId);
+        if (ActiveLayout?.Routes.Values.SelectMany(route => route.Cells).Any(cell =>
+                cell.Kind != TransportSegmentKind.MachineBypass && cell.PieceId == id) == true ||
+            Physics.FactoryRules?.Any(rule => References(rule.SubjectId, id) || References(rule.NeighborId, id)) == true)
+            return RejectReferencedDeletion("Transportador", id);
         if (!Catalog.RemoveTransportPiece(pieceId)) return false;
         if (ActiveLayout is not null) LatestValidation = _validator.Validate(ActiveLayout, Catalog.TransportPieces.Values, Catalog);
         HasUnsavedChanges = true;
@@ -881,7 +952,10 @@ public void ResizePrimaryPlot(int sizeX, int sizeY, int sizeZ, GameRuleset? upda
         if (checkForExternalChanges && fullPath == CurrentFilePath && _savedFileVersion is { } saved &&
             ReadFileVersion(fullPath) != saved)
             throw new IOException("O arquivo mudou fora desta janela. Use Salvar arquivo para gravar suas alterações em outra cópia.");
-        var doc = new ProjectDocument(ActiveProfileName, Catalog, Ruleset, BuildSpace, ActiveLayout, Physics);
+        var doc = new ProjectDocument(ActiveProfileName, Catalog, Ruleset, BuildSpace, ActiveLayout, Physics)
+        {
+            MinimumActiveMachines = MinimumActiveMachines
+        };
         _repository.SaveToFile(fullPath, doc);
         CurrentFilePath = fullPath;
         _savedFileVersion = ReadFileVersion(fullPath);
@@ -900,6 +974,7 @@ public void ResizePrimaryPlot(int sizeX, int sizeY, int sizeZ, GameRuleset? upda
         Ruleset = doc.Ruleset;
         BuildSpace = doc.BuildSpace;
         Physics = doc.Physics;
+        MinimumActiveMachines = doc.MinimumActiveMachines;
         IsBuiltInPreset = false;
         CurrentFilePath = fullPath;
         _savedFileVersion = ReadFileVersion(fullPath);
@@ -927,6 +1002,40 @@ public void ResizePrimaryPlot(int sizeX, int sizeY, int sizeZ, GameRuleset? upda
     // --------------------------------------------------------------------------
     // OTIMIZAÇÃO (META FIXA E ENCHER PLOT / MÁXIMO LUCRO)
     // --------------------------------------------------------------------------
+
+    public void ConfigureMinimumActiveMachines(IReadOnlyList<ActiveMachineMinimum> minimum)
+    {
+        if (MinimumActiveMachines.SequenceEqual(minimum)) return;
+        foreach (var entry in minimum)
+            if (!Catalog.Machines.ContainsKey(entry.MachineId))
+                throw new ArgumentException($"Máquina '{entry.MachineId}' precisa estar cadastrada.", nameof(minimum));
+        MinimumActiveMachines = minimum.ToArray();
+        HasUnsavedChanges = true;
+        StateChanged?.Invoke();
+    }
+
+    public FactorySession CreateOptimizationSnapshot(bool includeExistingLayout = false)
+    {
+        var snapshot = new FactorySession
+        {
+            Catalog = Catalog.Clone(),
+            BuildSpace = BuildSpace,
+            Ruleset = Ruleset,
+            Physics = Physics,
+            MinimumActiveMachines = MinimumActiveMachines
+        };
+        if (includeExistingLayout && ActiveLayout is { } current && current.Routes.Count > 0)
+        {
+            // As poses da sessão podem mudar enquanto a otimização usa o layout inicial.
+            var starting = new FactoryLayout(BuildSpace, Ruleset, Physics);
+            foreach (var machine in current.Placeables.Values.OfType<MachineInstance>())
+                starting.AddPlaceable(new MachineInstance(machine.InstanceId, machine.Definition, machine.Origin,
+                    machine.RotationQuarterTurns, additionalRecipeIds: machine.AssignedRecipeIds));
+            foreach (var route in current.Routes.Values) starting.SetRoute(route);
+            snapshot.ActiveLayout = starting;
+        }
+        return snapshot;
+    }
 
     public RoutingOptions BuildDefaultRoutingOptions() => RoutingOptions.FromPhysics(Physics) with
     {
@@ -957,11 +1066,7 @@ public void ResizePrimaryPlot(int sizeX, int sizeY, int sizeZ, GameRuleset? upda
     public Task<IReadOnlyList<RecipeTreeNode>> ComputeRecipeTreeAsync(
         IReadOnlyDictionary<string, double> targetRates, ProductionObjective objective)
     {
-        // As definições são imutáveis, mas o editor pode trocar entradas nos dicionários durante o cálculo.
-        var catalog = new FactoryCatalog();
-        foreach (var item in Catalog.Items.Values) catalog.RegisterItem(item);
-        foreach (var recipe in Catalog.Recipes.Values) catalog.RegisterRecipe(recipe);
-        foreach (var machine in Catalog.Machines.Values) catalog.RegisterMachine(machine);
+        var catalog = Catalog.Clone();
         var filter = FactoryRuleEvaluator.RecipeFilter(catalog, TagFilter.AllowAll, Ruleset, Physics);
         var request = new ProductionRequest(targetRates, objective, recipeFilter: filter);
         return Task.Run(() =>
@@ -1002,8 +1107,10 @@ public void ResizePrimaryPlot(int sizeX, int sizeY, int sizeZ, GameRuleset? upda
         PlacementOptions? placementOptions = null,
         RoutingOptions? routingOptions = null)
     {
-        return _plotProfitOptimizer.OptimizeForMaxProfit(
-            Catalog, request, BuildSpace, Ruleset, placementOptions, routingOptions ?? BuildDefaultRoutingOptions(), Physics);
+        if (request.MinimumActiveMachines.Count == 0)
+            request = request with { MinimumActiveMachines = MinimumActiveMachines };
+        return _plotProfitOptimizer.OptimizeForMaxProfit(Catalog, request, BuildSpace, Ruleset, placementOptions,
+            routingOptions ?? BuildDefaultRoutingOptions(), Physics, request.MinimumActiveMachines.Count == 0 ? null : ActiveLayout);
     }
 
     public void ApplyPlotProfitReport(PlotProfitReport report)
@@ -1050,9 +1157,18 @@ public void ResizePrimaryPlot(int sizeX, int sizeY, int sizeZ, GameRuleset? upda
     // CONSTRUÇÃO E EDIÇÃO MANUAL NA PLOT (COM UNDO / REDO)
     // --------------------------------------------------------------------------
 
-    public void SelectEntity(string? entityId)
+    public void SelectEntity(string? entityId) => SelectMapElement(entityId);
+
+    public void SelectMapElement(string? entityId, GridCoord3D? routeCell = null, bool toggle = false)
     {
-        SelectedEntityId = entityId;
+        if (toggle && entityId is not null)
+        {
+            if (_selectedMapEntities.Add(entityId)) _selectedEntityId ??= entityId;
+            else if (_selectedMapEntities.Remove(entityId) && string.Equals(_selectedEntityId, entityId, StringComparison.OrdinalIgnoreCase))
+                _selectedEntityId = _selectedMapEntities.FirstOrDefault();
+        }
+        else SelectedEntityId = entityId;
+        SelectedRouteCell = entityId is null ? routeCell : null;
         StateChanged?.Invoke();
     }
 
@@ -1114,6 +1230,7 @@ public void ResizePrimaryPlot(int sizeX, int sizeY, int sizeZ, GameRuleset? upda
     public bool TryRemoveSelected()
     {
         if (ActiveLayout is null) return false;
+        if (_selectedMapEntities.Count > 1) return RemoveMapSelection();
         if (string.IsNullOrEmpty(SelectedEntityId))
             return SelectedRouteCell.HasValue && TryRemoveTransportAt(SelectedRouteCell.Value);
         if (!ActiveLayout.Placeables.TryGetValue(SelectedEntityId, out var entity))
@@ -1133,24 +1250,14 @@ public void ResizePrimaryPlot(int sizeX, int sizeY, int sizeZ, GameRuleset? upda
     public bool TryMoveSelected(GridCoord3D delta)
     {
         if (ActiveLayout is null) return false;
+        if (_selectedMapEntities.Count > 1) return TransformMapSelection(delta);
         if (string.IsNullOrEmpty(SelectedEntityId))
             return SelectedRouteCell.HasValue && TryTransformSelectedManualTransport(delta, 0);
         if (!ActiveLayout.Placeables.TryGetValue(SelectedEntityId, out var entity))
             return TryMoveAnchor(SelectedEntityId, delta);
 
         var newOrigin = entity.Origin + delta;
-        if (!ActiveLayout.Ruleset.Is3D && newOrigin.Y != 0)
-        {
-            StatusMessage?.Invoke("No modo 2D não é possível mover no eixo vertical Y.");
-            return false;
-        }
-
-        var testBounds = new BoundingBox3D(newOrigin, entity.Bounds.Size);
-        if (!ActiveLayout.Space.Contains(testBounds) || ActiveLayout.Space.IntersectsAnyAnchor(testBounds))
-        {
-            StatusMessage?.Invoke("Movimento bloqueado: fora da plot ou colidindo com âncora fixa.");
-            return false;
-        }
+        if (!CanTransformMachine(entity, newOrigin, entity.RotationQuarterTurns)) return false;
 
         History.Execute(new MoveEntityCommand(ActiveLayout, entity, newOrigin));
         HasUnsavedChanges = true;
@@ -1162,11 +1269,13 @@ public void ResizePrimaryPlot(int sizeX, int sizeY, int sizeZ, GameRuleset? upda
     public bool TryRotateSelected(int quarterTurns = 1)
     {
         if (ActiveLayout is null) return false;
+        if (_selectedMapEntities.Count > 1) return TransformMapSelection(GridCoord3D.Zero, quarterTurns);
         if (string.IsNullOrEmpty(SelectedEntityId))
             return SelectedRouteCell.HasValue && TryTransformSelectedManualTransport(null, quarterTurns);
         if (!ActiveLayout.Placeables.TryGetValue(SelectedEntityId, out var entity))
             return TryRotateAnchor(SelectedEntityId, quarterTurns);
 
+        if (!CanTransformMachine(entity, entity.Origin, entity.RotationQuarterTurns + quarterTurns)) return false;
         History.Execute(new RotateEntityCommand(ActiveLayout, entity, quarterTurns));
         HasUnsavedChanges = true;
         LatestValidation = _validator.Validate(ActiveLayout, Catalog.TransportPieces.Values, Catalog);
@@ -1174,11 +1283,43 @@ public void ResizePrimaryPlot(int sizeX, int sizeY, int sizeZ, GameRuleset? upda
         return true;
     }
 
+    private bool CanTransformMachine(IPlaceable entity, GridCoord3D origin, int rotation)
+    {
+        if (ActiveLayout is not { } layout || entity is not MachineInstance machine) return false;
+        var candidate = new MachineInstance(machine.InstanceId, machine.Definition, origin, rotation,
+            additionalRecipeIds: machine.AssignedRecipeIds);
+        if (CanTransformMachine(layout, candidate, out string? reason)) return true;
+        StatusMessage?.Invoke(reason!);
+        return false;
+    }
+
+    private bool CanTransformMachine(FactoryLayout layout, MachineInstance candidate, out string? reason)
+    {
+        var rules = Ruleset.ValidatePlacement(candidate, layout.Space);
+        var voxels = candidate.GetOccupiedWorldVoxels().ToArray();
+        bool blocked = voxels.Any(cell => layout.Space.IsCellOccupiedByAnchor(cell) ||
+            layout.GetPlaceableIdsAt(cell).Any(id => id != candidate.InstanceId) ||
+            layout.GetRouteIdsAt(cell).Any(id => layout.Routes[id].Cells.Any(segment => segment.Cell == cell &&
+                (segment.Kind != TransportSegmentKind.MachineBypass || segment.PieceId != candidate.InstanceId))));
+        bool needsSupport = Ruleset is Voxel3DRuleset { RequireGroundOrSupport: true } &&
+            candidate.Definition.RequiresFloorSupport && candidate.Bounds.Min.Y > 0;
+        bool supported = !needsSupport || voxels.Any(cell => cell.Y == candidate.Bounds.Min.Y &&
+            (layout.Space.HasPlatformSupportAt(cell) || layout.GetPlaceableIdsAt(cell.Step(Direction3D.Down))
+                .Any(id => id != candidate.InstanceId)));
+
+        reason = rules.IsValid && !blocked && supported ? null :
+            rules.Reason ?? (blocked ? "Posição ocupada por máquina, âncora ou transporte."
+                : "A máquina precisa de apoio abaixo da base.");
+        return reason is null;
+    }
+
     public bool Undo()
     {
-        if (ActiveLayout is null || !History.Undo()) return false;
-        if (!string.IsNullOrEmpty(SelectedEntityId) && !ActiveLayout.Placeables.ContainsKey(SelectedEntityId))
-            SelectedEntityId = null;
+        if (ActiveLayout is null) return false;
+        try { if (!History.Undo()) return false; }
+        catch (InvalidOperationException ex) { StatusMessage?.Invoke(ex.Message); return false; }
+        BuildSpace = ActiveLayout.Space;
+        PruneMapSelection();
         if (SelectedRouteCell.HasValue && !ActiveLayout.IsCellOccupiedByRoute(SelectedRouteCell.Value))
             SelectedRouteCell = null;
         LatestValidation = _validator.Validate(ActiveLayout, Catalog.TransportPieces.Values, Catalog);
@@ -1189,15 +1330,25 @@ public void ResizePrimaryPlot(int sizeX, int sizeY, int sizeZ, GameRuleset? upda
 
     public bool Redo()
     {
-        if (ActiveLayout is null || !History.Redo()) return false;
-        if (!string.IsNullOrEmpty(SelectedEntityId) && !ActiveLayout.Placeables.ContainsKey(SelectedEntityId))
-            SelectedEntityId = null;
+        if (ActiveLayout is null) return false;
+        try { if (!History.Redo()) return false; }
+        catch (InvalidOperationException ex) { StatusMessage?.Invoke(ex.Message); return false; }
+        BuildSpace = ActiveLayout.Space;
+        PruneMapSelection();
         if (SelectedRouteCell.HasValue && !ActiveLayout.IsCellOccupiedByRoute(SelectedRouteCell.Value))
             SelectedRouteCell = null;
         LatestValidation = _validator.Validate(ActiveLayout, Catalog.TransportPieces.Values, Catalog);
         HasUnsavedChanges = true;
         Notify("Ação refeita (Redo).");
         return true;
+    }
+
+    private void PruneMapSelection()
+    {
+        _selectedMapEntities.RemoveWhere(id => ActiveLayout?.Placeables.ContainsKey(id) != true &&
+            !BuildSpace.FixedAnchors.Any(anchor => string.Equals(anchor.InstanceId, id, StringComparison.OrdinalIgnoreCase)));
+        if (_selectedEntityId is { } primary && !_selectedMapEntities.Contains(primary))
+            _selectedEntityId = _selectedMapEntities.FirstOrDefault();
     }
 
 public bool TryPlaceManualTransport(
@@ -1220,6 +1371,12 @@ public bool TryPlaceManualTransport(
         }
 
         if (heading.IsVertical()) heading = Direction3D.East;
+        bool headingAdjusted = false;
+        if (piece.AllowedHeadings.Count > 0 && !piece.AllowedHeadings.Contains(heading))
+        {
+            heading = piece.AllowedHeadings[0];
+            headingAdjusted = true;
+        }
         var (pieceOrigin, worldCells) = ComputeAnchoredTransportCells(piece, origin, heading);
         if (worldCells.Count == 0)
         {
@@ -1242,7 +1399,7 @@ public bool TryPlaceManualTransport(
             .FirstOrDefault(it => string.Equals(it.ChannelId, piece.ChannelId, StringComparison.OrdinalIgnoreCase))?.Id
             ?? "manual";
 
-        var route = BuildManualTransportRoute(netId, itemId, piece, pieceOrigin, heading, worldCells);
+        var route = BuildManualTransportRoute(netId, itemId, piece, pieceOrigin, heading, worldCells, ActiveLayout);
         History.Execute(new ReplaceRoutesCommand(
             ActiveLayout,
             Array.Empty<TransportRoute>(),
@@ -1253,7 +1410,9 @@ public bool TryPlaceManualTransport(
         SelectedRouteCell = worldCells[0];
         HasUnsavedChanges = true;
         LatestValidation = _validator.Validate(ActiveLayout, Catalog.TransportPieces.Values, Catalog);
-        Notify($"Inserido transporte '{piece.DisplayName}' em {origin} ({heading}).");
+        Notify(headingAdjusted
+            ? $"Inserido transporte '{piece.DisplayName}' em {origin} (orientação ajustada para {heading}, única permitida)."
+            : $"Inserido transporte '{piece.DisplayName}' em {origin} ({heading}).");
         return true;
     }
 
@@ -1347,7 +1506,33 @@ public bool TryPlaceManualTransport(
 
         var curHeading = firstSeg.PieceHeading ?? Direction3D.East;
         if (curHeading.IsVertical()) curHeading = Direction3D.East;
-        var newHeading = rotateQuarterTurns != 0 ? curHeading.RotateClockwiseY(rotateQuarterTurns) : curHeading;
+        var newHeading = curHeading;
+        if (rotateQuarterTurns != 0)
+        {
+            if (piece.AllowedHeadings.Count == 1)
+            {
+                StatusMessage?.Invoke($"A peça '{piece.DisplayName}' possui orientação fixa ({piece.AllowedHeadings[0]}) no mapa.");
+                return false;
+            }
+            if (piece.AllowedHeadings.Count > 1)
+            {
+                int step = rotateQuarterTurns > 0 ? 1 : -1;
+                var candidateHeading = curHeading;
+                for (int attempt = 0; attempt < 4; attempt++)
+                {
+                    candidateHeading = candidateHeading.RotateClockwiseY(step);
+                    if (piece.AllowedHeadings.Contains(candidateHeading))
+                    {
+                        newHeading = candidateHeading;
+                        break;
+                    }
+                }
+            }
+            else
+            {
+                newHeading = curHeading.RotateClockwiseY(rotateQuarterTurns);
+            }
+        }
 
         var (pieceOrigin, newCells) = ComputeAnchoredTransportCells(piece, newOrigin, newHeading);
         if (!ValidateTransportCellsFree(ActiveLayout, newCells, ignoreNetId: route.NetId, out string reason))
@@ -1356,7 +1541,7 @@ public bool TryPlaceManualTransport(
             return false;
         }
 
-        var updated = BuildManualTransportRoute(route.NetId, route.ItemId, piece, pieceOrigin, newHeading, newCells);
+        var updated = BuildManualTransportRoute(route.NetId, route.ItemId, piece, pieceOrigin, newHeading, newCells, ActiveLayout);
         History.Execute(new ReplaceRoutesCommand(
             ActiveLayout,
             [route],
@@ -1399,14 +1584,24 @@ public bool TryPlaceManualTransport(
         TransportPieceDef piece,
         GridCoord3D pieceOrigin,
         Direction3D heading,
-        IReadOnlyList<GridCoord3D> worldCells)
+        IReadOnlyList<GridCoord3D> worldCells,
+        FactoryLayout? layout = null)
     {
         var outputByCell = new Dictionary<GridCoord3D, (int Index, Direction3D Face)>();
         bool hasExplicitOutputs = piece.Connections is { Outputs.Count: > 0 };
+        int primary = 0;
+        var lastCell = worldCells[^1];
+        var exitFace = heading;
         if (hasExplicitOutputs)
         {
             var outputs = piece.Connections!.Outputs;
-            for (int oi = 0; oi < outputs.Count; oi++)
+            // A peça manual ainda não tem um destino roteado. Use a primeira
+            // saída da orientação atual como referência, mantendo as demais faces.
+            var order = layout is null ? Enumerable.Range(0, outputs.Count) : TransportTopology.OrderTransportOutputs(layout, piece, heading);
+            primary = order.First();
+            lastCell = pieceOrigin + TransportPieceDef.OrientOffset(outputs[primary].ExitCell, heading);
+            exitFace = TransportPieceDef.OrientFace(outputs[primary].Face, heading);
+            foreach (int oi in order)
             {
                 var outCell = pieceOrigin + TransportPieceDef.OrientOffset(outputs[oi].Cell, heading);
                 var outFace = TransportPieceDef.OrientFace(outputs[oi].Face, heading);
@@ -1430,7 +1625,7 @@ public bool TryPlaceManualTransport(
                 }
                 else
                 {
-                    outputIndex = 0;
+                    outputIndex = primary;
                 }
             }
 
@@ -1443,13 +1638,12 @@ public bool TryPlaceManualTransport(
         double rate = double.IsFinite(piece.MaxRatePerSecond)
             ? System.Math.Min(0.001, System.Math.Max(1e-6, piece.MaxRatePerSecond * 0.5))
             : 0.001;
-        var lastCell = worldCells[^1];
         var srcPort = new WorldPort(
             new PortDef("manual-in", GridCoord3D.Zero, heading, PortDirection.Output, piece.Channel, customChannelId: piece.CustomChannelId),
             entryCell.Step(heading.Opposite()), heading);
         var dstPort = new WorldPort(
-            new PortDef("manual-out", GridCoord3D.Zero, heading.Opposite(), PortDirection.Input, piece.Channel, customChannelId: piece.CustomChannelId),
-            lastCell.Step(heading), heading.Opposite());
+            new PortDef("manual-out", GridCoord3D.Zero, exitFace.Opposite(), PortDirection.Input, piece.Channel, customChannelId: piece.CustomChannelId),
+            lastCell.Step(exitFace), exitFace.Opposite());
 
         return new TransportRoute(
             netId, itemId, piece.Channel, rate, srcPort, dstPort, cells, piece.RoutingCost,
@@ -1495,44 +1689,87 @@ public bool TryPlaceManualTransport(
 
     public RoutingResult? ReRouteActiveLayout(RoutingOptions? options = null)
     {
-        if (ActiveLayout is null || LastReport is not { IsFullyValid: true })
-        {
-            StatusMessage?.Invoke("Execute 'Otimizar fábrica' primeiro para gerar o plano de fluxos antes de re-rotear.");
-            return null;
-        }
-
-        var byRecipeMutable = new Dictionary<string, List<MachineInstance>>(StringComparer.OrdinalIgnoreCase);
-        foreach (var m in ActiveLayout.Placeables.Values.OfType<MachineInstance>())
-        {
-            foreach (var rId in m.AssignedRecipeIds)
-            {
-                if (!byRecipeMutable.TryGetValue(rId, out var list))
-                {
-                    list = new List<MachineInstance>();
-                    byRecipeMutable[rId] = list;
-                }
-                list.Add(m);
-            }
-        }
-        var byRecipe = byRecipeMutable.ToDictionary(kv => kv.Key, kv => (IReadOnlyList<MachineInstance>)kv.Value, StringComparer.OrdinalIgnoreCase);
+        if (ActiveLayout is not { } layout) return null;
+        var before = layout.Routes.Values.ToArray();
+        var manual = before.Where(route => route.NetId.StartsWith("manual-transport:", StringComparison.OrdinalIgnoreCase)).ToArray();
+        var routingSpace = new BuildSpace(layout.Space.AllowedRegions, layout.Space.BlockedRegions.Concat(
+            manual.SelectMany(route => route.Cells).Select(cell => new BoundingBox3D(cell.Cell, GridCoord3D.One))),
+            layout.Space.FixedAnchors, layout.Space.Platforms);
+        var working = new FactoryLayout(routingSpace, Ruleset, Physics);
+        foreach (var entity in layout.Placeables.Values) working.AddPlaceable(entity);
 
         var effectiveOptions = options ?? BuildDefaultRoutingOptions();
-        var (result, notes) = FlowPortMatcher.RouteProduction(Catalog, LastReport.Production, byRecipe, ActiveLayout, effectiveOptions, _router,
-            includeSurplus: LastPlotProfitReport is null);
-        if (!result.CongestionResolved || notes.Count > 0)
+        RoutingResult result;
+        var pickups = before.Where(route => route.IsSidePickup).ToArray();
+        if (pickups.Length == 0 && LastReport is { IsFullyValid: true } report)
+        {
+            var byRecipe = layout.Placeables.Values.OfType<MachineInstance>()
+                .SelectMany(machine => machine.AssignedRecipeIds.Select(id => (id, machine)))
+                .GroupBy(pair => pair.id, StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(group => group.Key, group => (IReadOnlyList<MachineInstance>)group.Select(pair => pair.machine).ToArray(),
+                    StringComparer.OrdinalIgnoreCase);
+            var (planRoutes, notes) = FlowPortMatcher.RouteProduction(Catalog, report.Production, byRecipe, working, effectiveOptions, _router,
+                includeSurplus: LastPlotProfitReport is null);
+            if (notes.Count > 0)
+            {
+                StatusMessage?.Invoke(notes[0]);
+                return planRoutes;
+            }
+            result = planRoutes;
+        }
+        else
+        {
+            var ports = TransportTopology.BuildPortLookup(layout).Values.SelectMany(group => group).DistinctBy(port => port.Key).ToDictionary(port => port.Key);
+            var nets = new List<RouteNetRequest>();
+            foreach (var route in before.Except(manual).Except(pickups))
+            {
+                if (!ports.TryGetValue(route.SourcePort.Key, out var from) || !ports.TryGetValue(route.TargetPort.Key, out var to))
+                {
+                    StatusMessage?.Invoke($"A rota '{route.NetId}' perdeu uma porta. Otimize a fábrica para recalcular as ligações.");
+                    return null;
+                }
+                nets.Add(new RouteNetRequest(route.NetId, route.ItemId, route.Channel, route.RequiredRatePerSecond, from, to,
+                    route.CustomChannelId, Catalog.Items.GetValueOrDefault(route.ItemId)?.Tags, route.Package));
+            }
+            if (nets.Count == 0)
+            {
+                StatusMessage?.Invoke("A fábrica não tem rotas conectadas para recalcular.");
+                return null;
+            }
+            result = _router.RouteAll(working, nets, effectiveOptions);
+        }
+        if (!result.CongestionResolved)
         {
             StatusMessage?.Invoke("As peças cadastradas não atenderam a todos os fluxos. As rotas anteriores foram preservadas.");
             return result;
         }
-        ActiveLayout.ClearRoutes();
-        foreach (var route in result.Routes)
-            ActiveLayout.SetRoute(route);
 
+        working.UpdateSpace(layout.Space);
+        foreach (var route in result.Routes.Concat(manual)) working.SetRoute(route);
+        if (pickups.Length > 0)
+        {
+            // Retiradas dependem do trajeto da esteira e não são novas saídas do produtor.
+            SidePickupPlanner.Connect(working, Catalog, effectiveOptions.TransportPieces ?? ActiveTransportPieces);
+            if (pickups.Any(previous => !working.Routes.TryGetValue(previous.NetId, out var replacement) ||
+                !replacement.IsSidePickup || replacement.ItemId != previous.ItemId))
+            {
+                StatusMessage?.Invoke("A nova esteira não alcança todas as retiradas laterais. As rotas anteriores foram preservadas.");
+                return null;
+            }
+            result = new RoutingResult(result.NegotiationIterations, result.RemainingConflicts,
+                working.Routes.Values.Except(manual).ToArray(), result.FailedNetIds, result.JunctionCells);
+        }
+        var validated = _validator.Validate(working, Catalog.TransportPieces.Values, Catalog);
+        if (!validated.IsValid)
+        {
+            StatusMessage?.Invoke(validated.Errors[0].Message);
+            return null;
+        }
+
+        History.Execute(new ReplaceRoutesCommand(layout, before, working.Routes.Values.ToArray(), "Re-rotear fábrica"));
         HasUnsavedChanges = true;
-        LatestValidation = _validator.Validate(ActiveLayout, Catalog.TransportPieces.Values, Catalog);
-        Notify(result.CongestionResolved
-            ? $"Re-roteamento sem conflitos ({result.Routes.Count} rotas, {result.JunctionCells.Count} junções)."
-            : $"Re-roteamento com {result.RemainingConflicts} conflito(s).");
+        LatestValidation = validated;
+        Notify($"Re-roteamento concluído com {result.Routes.Count} rotas.");
         return result;
     }
 

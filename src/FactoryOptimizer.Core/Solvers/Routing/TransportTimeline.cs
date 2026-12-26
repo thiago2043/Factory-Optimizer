@@ -1,11 +1,18 @@
 using FactoryOptimizer.Core.Domain;
 using FactoryOptimizer.Core.Geometry;
 using FactoryOptimizer.Core.Layout;
+using FactoryOptimizer.Core.Rules;
 
 namespace FactoryOptimizer.Core.Solvers.Routing;
 
-public sealed record TransportDelivery(string RouteId, string ItemId, int Volumes, long Units);
-public sealed record MachineBufferReading(string MachineId, bool WrongItemAtFront, int WaitingOutside, string Contents);
+public sealed record TransportDelivery(string RouteId, string ItemId, int Volumes, long Units)
+{
+    public bool ProducedByRecipe { get; init; }
+}
+public sealed record MachineBufferReading(string MachineId, bool WrongItemAtFront, int WaitingOutside, string Contents)
+{
+    public long WaitingUnitsOutside { get; init; }
+}
 public sealed record TransportTimelineResult(double Seconds, bool Truncated, bool MixedCapacityUnmeasured,
     int PeakTransportQueue, int PeakPackingQueue, IReadOnlyList<TransportDelivery> Deliveries,
     IReadOnlyList<MachineBufferReading> Machines);
@@ -45,6 +52,7 @@ public static class TransportTimeline
         public bool BufferReleaseScheduled { get; set; }
         public List<(Track Track, int Stage, int Length)> OutputTracks { get; } = new();
         public int RoundRobinCursor { get; set; }
+        public List<(int Position, Track Pickup)> SidePickups { get; } = [];
     }
 
     private sealed class PackingQueue
@@ -62,6 +70,7 @@ public static class TransportTimeline
         public long DeliveredUnits { get; set; }
         public int Emitted { get; set; }
         public long EmittedUnits { get; set; }
+        public bool ProducedByRecipe { get; set; }
     }
 
     private sealed class Packer(PackageContents contents, double cycleSeconds, Track[] outputTracks)
@@ -73,21 +82,56 @@ public static class TransportTimeline
         public long PendingUnits { get; set; }
     }
 
-    private sealed class Processor(RecipeDef recipe, MachineInstance machine, Track[] outputs)
+    private sealed class Processor(RecipeDef recipe, MachineInstance machine, Track[] outputs, double speedBonus)
     {
         public RecipeDef Recipe { get; } = recipe;
         public Track[] Outputs { get; } = outputs;
-        public double CycleSeconds { get; } = 1 / recipe.CyclesPerSecond(machine.Definition);
+        public double CycleSeconds { get; } = 1 / recipe.CyclesPerSecond(machine.Definition, speedBonus);
         public Timetable Schedule { get; } = new();
         public Dictionary<string, long> Stock { get; } = new();
     }
 
-    public static TransportTimelineResult Run(FactoryLayout layout, FactoryCatalog catalog, double seconds = 30)
+    /// <summary>Conta só as entregas da janela de medição, mantendo a fila inicial para comparação.</summary>
+    public static (TransportTimelineResult Warmup, TransportTimelineResult Measured) MeasureProduction(
+        FactoryLayout layout, FactoryCatalog catalog, double slowestCycle = 1)
+    {
+        double warmup = System.Math.Max(120, 2 * slowestCycle);
+        double minWindow = System.Math.Max(300, 3 * slowestCycle);
+        // Alinha a janela a um múltiplo inteiro do ciclo mais lento para comparar início e fim na mesma fase,
+        // evitando falsos positivos de fila oscilante e erro de quantização na taxa medida.
+        double window = double.IsFinite(slowestCycle) && slowestCycle >= 1e-6
+            ? System.Math.Ceiling(minWindow / slowestCycle) * slowestCycle
+            : minWindow;
+        // As primeiras pilhas preenchem os ramais em sequência antes de alcançar o último consumidor.
+        if (layout.Routes.Values.Any(r => r.IsSidePickup)) warmup += window;
+        int entityCount = System.Math.Max(layout.Placeables.Count, layout.Routes.Count);
+        int maxEvents = System.Math.Max(400_000, entityCount * 10_000);
+        var before = Run(layout, catalog, warmup, maxEvents: maxEvents);
+        var after = Run(layout, catalog, warmup + window, maxEvents: maxEvents);
+        var initial = before.Deliveries.ToDictionary(d => d.RouteId, StringComparer.OrdinalIgnoreCase);
+        var delivered = after.Deliveries.Select(d => initial.TryGetValue(d.RouteId, out var start)
+            ? d with { Units = d.Units - start.Units, Volumes = d.Volumes - start.Volumes }
+            : d).ToArray();
+        return (before, after with { Seconds = after.Seconds - before.Seconds, Deliveries = delivered });
+    }
+
+    public static TransportTimelineResult Run(FactoryLayout layout, FactoryCatalog catalog, double seconds = 30,
+        double globalSpeedBonus = 1, int maxEvents = MaxEvents)
     {
         if (!double.IsFinite(seconds) || seconds <= 0) throw new ArgumentOutOfRangeException(nameof(seconds));
+        if (!double.IsFinite(globalSpeedBonus) || globalSpeedBonus <= 0)
+            throw new ArgumentOutOfRangeException(nameof(globalSpeedBonus));
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxEvents);
         var lanes = new Dictionary<(string? Id, GridCoord3D Origin, Direction3D? Heading), Lane>();
         var portSchedules = new Dictionary<(GridCoord3D Cell, Direction3D Face, string Id), Timetable>();
         var tracks = new List<Track>();
+        // Mantenha os vínculos de entrada mesmo se uma saída ficou inválida. Sem
+        // esses vínculos, o simulador poderia tratar a máquina seguinte como fonte.
+        var priorities = TransportTopology.ResolveOutputPriorities(layout, catalog.TransportPieces.Values.ToArray(), catalog.TransportPieces, catalog);
+        var blocked = priorities.Conflicts.Select(conflict => conflict.NetId).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        blocked.UnionWith(priorities.MissingInputs.Select(issue => issue.NetId));
+        blocked.UnionWith(layout.Routes.Values.Where(route => TransportTopology.ExcessiveDrops(layout, route,
+            catalog.TransportPieces, priorities).Any()).Select(route => route.NetId));
         foreach (var route in layout.Routes.Values.Where(route => route.RequiredRatePerSecond > 0 && double.IsFinite(route.RequiredRatePerSecond)))
         {
             var tags = catalog.Items.GetValueOrDefault(route.ItemId)?.Tags ?? TagSet.Empty;
@@ -106,12 +150,14 @@ public static class TransportTimeline
                     lanes.Add(key, lane);
                 }
                 var cell = group.First();
+                if (priorities.SkippedStages.Contains((route.NetId, cell))) continue;
                 if ((cell.UnitsPerVolume ?? route.SourceUnitsPerVolume) == 1) lane.CarriesLoose = true;
                 else lane.CarriesPackages = true;
                 stages.Add((lane, cell, group.Count()));
             }
             var createdTrack = new Track(route, stages);
             tracks.Add(createdTrack);
+            if (blocked.Contains(route.NetId)) continue;
             for (int si = 0; si < stages.Count; si++)
                 stages[si].Item1.OutputTracks.Add((createdTrack, si, stages[si].Item3));
         }
@@ -120,7 +166,10 @@ public static class TransportTimeline
         var releaseTracks = CollectReleaseTracks(layout, catalog, tracks);
         var packedOutputs = releaseTracks.Values.SelectMany(destinations => destinations).ToHashSet();
         var incoming = tracks.ToLookup(track => track.Route.TargetPort.Key);
-        var outgoing = tracks.ToLookup(track => track.Route.SourcePort.Key);
+        // A retirada compartilha a pilha que já está na esteira. Emitir outra pilha
+        // na porta de origem duplicaria a produção a cada consumidor acrescentado.
+        var outgoing = tracks.Where(track => !track.Route.IsSidePickup && !blocked.Contains(track.Route.NetId))
+            .ToLookup(track => track.Route.SourcePort.Key);
         var bufferInputs = new Dictionary<Track, (MachineBufferState State, string Buffer)>();
         var bufferMachines = new Dictionary<MachineBufferState, Track[]>();
         var statesById = new Dictionary<string, MachineBufferState>(StringComparer.OrdinalIgnoreCase);
@@ -142,7 +191,13 @@ public static class TransportTimeline
             }
             foreach (string recipeId in machine.AssignedRecipeIds)
             {
-                if (!catalog.Recipes.TryGetValue(recipeId, out var recipe) || recipe.Outputs.Count != 1 || recipe.Inputs.Count != 1)
+                if (!catalog.Recipes.TryGetValue(recipeId, out var recipe)) continue;
+                if (recipe.IsExtractionRecipe)
+                    foreach (var track in ports.SelectMany(key => outgoing[key]))
+                        if (recipe.Outputs.Keys.Any(item => MatchesOutput(track, recipe, item)))
+                            track.ProducedByRecipe = true;
+
+                if (recipe.Outputs.Count != 1 || recipe.Inputs.Count != 1)
                     continue;
                 if (recipe.InputPositions.Count > 0) continue;
                 var output = recipe.Outputs.Single();
@@ -151,7 +206,7 @@ public static class TransportTimeline
                 {
                     var outputTracks = ports.SelectMany(key => outgoing[key]).Where(track => track.Route.ItemId == output.Key).ToArray();
                     if (outputTracks.Length == 0) continue;
-                    var packer = new Packer(contents, 1 / recipe.CyclesPerSecond(machine.Definition), outputTracks);
+                    var packer = new Packer(contents, 1 / recipe.CyclesPerSecond(machine.Definition, globalSpeedBonus), outputTracks);
                     foreach (var source in ports.SelectMany(key => incoming[key]).Where(track => track.MaterialId == contents.ItemId))
                         packers.TryAdd(source, packer);
                     packedOutputs.UnionWith(outputTracks);
@@ -170,11 +225,63 @@ public static class TransportTimeline
                 if (feeds.Length == 0) continue;
                 var outputs = ports.SelectMany(key => outgoing[key]).Where(track => !packedOutputs.Contains(track) &&
                     recipe.Outputs.Keys.Any(item => MatchesOutput(track, recipe, item))).ToArray();
-                var processor = new Processor(recipe, machine, outputs);
+                var processor = new Processor(recipe, machine, outputs, globalSpeedBonus);
                 foreach (var feed in feeds)
                     processorInputs.TryAdd(feed.Track, (processor, feed.Ingredient!));
                 packedOutputs.UnionWith(outputs);
             }
+        }
+
+        foreach (var pickup in tracks.Where(t => t.Route.IsSidePickup && !blocked.Contains(t.Route.NetId)))
+        {
+            if (!bufferInputs.ContainsKey(pickup) || !SidePickupPlanner.IsConnected(layout, pickup.Route, catalog.TransportPieces)) continue;
+            var inlet = pickup.Stages[0].Cell;
+            if (inlet.PieceEntryCell is not { } entry || inlet.PieceEntryDirection is not { } direction) continue;
+            int maxInDist = 1;
+            if (inlet.PieceId is { } tapId && catalog.TransportPieces.TryGetValue(tapId, out var tapPiece) &&
+                inlet.PieceOrigin is { } tapOrigin && inlet.PieceHeading is { } tapHeading &&
+                tapPiece.TryFindInputPort(tapOrigin, tapHeading, entry, direction.Opposite(), requireBelt: false, out _, out var tapInPort))
+            {
+                maxInDist = tapInPort.MaxHorizontalSight ?? 1;
+            }
+            bool matchedSupply = false;
+            for (int dist = 1; dist <= maxInDist && !matchedSupply; dist++)
+            {
+                if (dist > 1)
+                {
+                    var mid = entry.Step(direction.Opposite(), dist - 1);
+                    if (!layout.Space.Contains(mid) || layout.IsCellOccupiedByPlaceable(mid) ||
+                        layout.Space.IsCellOccupiedByAnchor(mid) || layout.GetRouteIdsAt(mid).Count > 0)
+                        break;
+                }
+                var neighbor = entry.Step(direction.Opposite(), dist);
+                foreach (var supply in outgoing[pickup.Route.SourcePort.Key].Where(t => t.MaterialId == pickup.MaterialId))
+                {
+                    foreach (var cell in supply.Route.Cells.Where(c => c.Cell == neighbor))
+                    {
+                        var lane = lanes[(cell.PieceId, cell.PieceOrigin ?? cell.Cell, cell.PieceHeading)];
+                        // Uma peça longa pode passar por mais de um ramal. A ordem segue a
+                        // direção da correia mesmo se as máquinas forem cadastradas ao contrário.
+                        var flow = cell.OutgoingDirection.ToUnitVector();
+                        int position = neighbor.X * flow.X + neighbor.Z * flow.Z;
+                        if (!lane.SidePickups.Contains((position, pickup))) lane.SidePickups.Add((position, pickup));
+                        matchedSupply = true;
+                    }
+                }
+            }
+        }
+
+        foreach (var (key, lane) in lanes)
+        {
+            if (lane.SidePickups.Count > 1)
+                lane.SidePickups.Sort((a, b) => a.Position.CompareTo(b.Position));
+            if (lane.OutputTracks.Count < 2 || lane.Piece is not { BufferCapacity: > 0, Connections.Outputs.Count: > 1 } piece ||
+                key.Heading is not { } heading) continue;
+            // Calcule a ordem uma vez por peça, antes de liberar os itens do buffer.
+            var outputOrder = TransportTopology.OrderTransportOutputs(layout, piece, heading).ToList();
+            var sorted = lane.OutputTracks.OrderBy(o => outputOrder.IndexOf(o.Track.Stages[o.Stage].Cell.OutputIndex ?? 0)).ToList();
+            lane.OutputTracks.Clear();
+            lane.OutputTracks.AddRange(sorted);
         }
 
         var events = new PriorityQueue<Action<double>, (double At, int Order)>();
@@ -189,10 +296,11 @@ public static class TransportTimeline
 
         void Enqueue(Track track, int stage, double time, long units)
         {
+            if (blocked.Contains(track.Route.NetId)) return;
             Schedule(time, at => Move(track, stage, at, units));
         }
 
-        foreach (var track in tracks.Where(track => !packedOutputs.Contains(track)))
+        foreach (var track in tracks.Where(track => !track.Route.IsSidePickup && !packedOutputs.Contains(track)))
             Enqueue(track, -1, 1 / track.Route.RequiredRatePerSecond, track.Route.SourceUnitsPerVolume);
         foreach (var machine in bufferMachines.Keys)
         {
@@ -203,7 +311,7 @@ public static class TransportTimeline
 
         int processed = 0;
         double elapsed = 0;
-        while (processed < MaxEvents && events.TryDequeue(out var transfer, out var priority))
+        while (processed < maxEvents && events.TryDequeue(out var transfer, out var priority))
         {
             processed++;
             elapsed = priority.At;
@@ -215,7 +323,7 @@ public static class TransportTimeline
         {
             if (state.TryStart() is not { } batch) return;
             var (recipe, cycles) = batch;
-            Schedule(at + cycles / recipe.CyclesPerSecond(state.Machine.Definition), done =>
+            Schedule(at + cycles / recipe.CyclesPerSecond(state.Machine.Definition, globalSpeedBonus), done =>
             {
                 state.Finish();
                 Produce(recipe, cycles, bufferMachines[state], done, state);
@@ -263,7 +371,8 @@ public static class TransportTimeline
         void Emit(Track track, double at, long units)
         {
             track.EmittedUnits = SumUnits(track.EmittedUnits, units);
-            Enqueue(track, 0, ReservePort(track.Route.SourcePort, at), units);
+            var source = priorities.ChangedSources.GetValueOrDefault(track.Route.NetId, track.Route.SourcePort);
+            Enqueue(track, 0, ReservePort(source, at), units);
         }
 
         double ReservePort(WorldPort port, double at)
@@ -303,10 +412,11 @@ public static class TransportTimeline
                 if (recipe.PreserveStacks)
                 {
                     var output = outputs.MinBy(track => (double)track.EmittedUnits / track.Route.UnitsPerSecond)!;
+                    output.ProducedByRecipe = true;
                     Emit(output, at, produced);
                     continue;
                 }
-                if (produced > MaxEvents - events.Count)
+                if (produced > maxEvents - events.Count)
                 {
                     state?.HoldOutput(item, produced);
                     truncatedBatch = true;
@@ -315,6 +425,7 @@ public static class TransportTimeline
                 for (long i = 0; i < produced; i++)
                 {
                     var output = outputs.MinBy(track => (double)track.EmittedUnits / track.Route.UnitsPerSecond)!;
+                    output.ProducedByRecipe = true;
                     Emit(output, at, output.MaterialId == output.Route.ItemId ? 1 : output.Route.SourceUnitsPerVolume);
                 }
             }
@@ -339,7 +450,7 @@ public static class TransportTimeline
             }
             for (long i = 1; i <= cycles && begin + i * processor.CycleSeconds <= seconds; i++)
             {
-                if (events.Count >= MaxEvents) { truncatedBatch = true; break; }
+                if (events.Count >= maxEvents) { truncatedBatch = true; break; }
                 Schedule(begin + i * processor.CycleSeconds, time => Produce(recipe, 1, processor.Outputs, time));
             }
         }
@@ -405,7 +516,7 @@ public static class TransportTimeline
                 int size = lane.Piece.StackSize;
                 while (packing.Pending >= size)
                 {
-                    if (events.Count >= MaxEvents) { truncatedBatch = true; break; }
+                    if (events.Count >= maxEvents) { truncatedBatch = true; break; }
                     packing.Pending -= size;
                     var destination = packing.Destinations.MinBy(pair => (double)pair.Value.Released / pair.Key.Route.UnitsPerSecond);
                     packing.Destinations[destination.Key] = (destination.Value.Stage, SumUnits(destination.Value.Released, size));
@@ -420,7 +531,12 @@ public static class TransportTimeline
             {
                 bool expectsLegacy = track.MaterialId != track.Route.ItemId && input.State.ExpectsItem(input.Buffer, track.Route.ItemId);
                 input.State.Receive(input.Buffer, expectsLegacy ? track.Route.ItemId : track.MaterialId, expectsLegacy ? 1 : units,
-                    () => Delivered(track, units));
+                    () =>
+                    {
+                        // Se o buffer estiver cheio, a retirada continua ocupada e a próxima pilha segue viagem.
+                        if (track.Route.IsSidePickup) track.Stages[0].Lane.BufferedUnits -= units;
+                        Delivered(track, units);
+                    });
                 StartMachine(input.State, at);
                 ScheduleRelease(input.State, input.Buffer, at);
                 return;
@@ -433,13 +549,14 @@ public static class TransportTimeline
             packer.PendingUnits = SumUnits(packer.PendingUnits, units);
             while (packer.PendingUnits >= packer.Contents.Quantity)
             {
-                if (events.Count >= MaxEvents) { truncatedBatch = true; break; }
+                if (events.Count >= maxEvents) { truncatedBatch = true; break; }
                 packer.PendingUnits -= packer.Contents.Quantity;
                 double begin = System.Math.Max(at, packer.Schedule.AvailableAt);
                 packer.Schedule.Reserve(at, begin);
                 packer.Schedule.AvailableAt = begin + packer.CycleSeconds;
                 if (packer.Schedule.AvailableAt > seconds) break;
                 var next = packer.Outputs.MinBy(output => (double)output.EmittedUnits / output.Route.UnitsPerSecond)!;
+                next.ProducedByRecipe = true;
                 Emit(next, packer.Schedule.AvailableAt, packer.Contents.Quantity);
             }
         }
@@ -452,7 +569,7 @@ public static class TransportTimeline
 
         bool MoveThroughLane(Track track, int stage, double at, long units)
         {
-            var (lane, _, length) = track.Stages[stage];
+            var (lane, cell, length) = track.Stages[stage];
             bool packed = units > 1;
             if (packed) lane.CarriesPackages = true;
             else lane.CarriesLoose = true;
@@ -464,8 +581,33 @@ public static class TransportTimeline
             lane.Schedule.AvailableAt = begin + 1 / limit;
             if (packed && lane.Piece?.MaxPackedRatePerSecond is { } packedLimit)
                 lane.NextPacked = begin + 1 / packedLimit;
-            double transit = length / System.Math.Max(0.1, layout.Physics.BeltSpeedCellsPerSecond);
-            Enqueue(track, stage + 1, begin + transit, units);
+            double transit = cell.Kind == TransportSegmentKind.TeleportJump ? 0
+                : length / System.Math.Max(0.1, layout.Physics.BeltSpeedCellsPerSecond);
+            if (lane.SidePickups.Count == 0)
+                Enqueue(track, stage + 1, begin + transit, units);
+            else
+                Schedule(begin + transit, time =>
+                {
+                    foreach (var (_, pickup) in lane.SidePickups)
+                    {
+                        // A esteira pode receber o mesmo material de vários produtores.
+                        if (pickup.MaterialId != track.MaterialId) continue;
+                        var tap = pickup.Stages[0].Lane;
+                        if (tap.Piece is not { TakeUnitsPerVolume: > 0 } piece) continue;
+                        long free = piece.BufferCapacity - tap.BufferedUnits;
+                        long taken = System.Math.Min(units, System.Math.Min(free, piece.TakeUnitsPerVolume));
+                        if (taken <= 0) continue;
+                        units -= taken;
+                        tap.BufferedUnits += taken;
+                        double ready = System.Math.Max(time, tap.BufferAvailableAt) + 1 / tap.Capacity;
+                        tap.BufferAvailableAt = ready;
+                        pickup.ProducedByRecipe = track.ProducedByRecipe;
+                        // A primeira etapa é a própria retirada, que já contou seu tempo de liberação.
+                        Enqueue(pickup, 1, ready, taken);
+                        if (units == 0) return;
+                    }
+                    Enqueue(track, stage + 1, time, units);
+                });
             return begin + transit <= seconds;
         }
 
@@ -484,10 +626,9 @@ public static class TransportTimeline
 
                 var candidates = lane.OutputTracks
                     .Where(o => string.Equals(o.Track.MaterialId, mat, StringComparison.OrdinalIgnoreCase))
-                    .OrderBy(o => o.Track.Stages[o.Stage].Cell.OutputIndex ?? 0)
                     .ToList();
                 if (candidates.Count == 0)
-                    candidates = lane.OutputTracks.OrderBy(o => o.Track.Stages[o.Stage].Cell.OutputIndex ?? 0).ToList();
+                    candidates = lane.OutputTracks;
 
                 if (candidates.Count > 0)
                 {
@@ -513,13 +654,17 @@ public static class TransportTimeline
         }
 
         bool truncated = events.Count > 0 || truncatedBatch;
-        var deliveries = tracks.Select(track => new TransportDelivery(track.Route.NetId, track.Route.ItemId, track.Delivered, track.DeliveredUnits)).ToArray();
+        var deliveries = tracks.Select(track => new TransportDelivery(track.Route.NetId, track.Route.ItemId, track.Delivered, track.DeliveredUnits)
+            { ProducedByRecipe = track.ProducedByRecipe }).ToArray();
         return new TransportTimelineResult(truncated ? elapsed : seconds, truncated,
             lanes.Values.Any(lane => lane.IsMixed && lane.Piece?.MaxMixedRatePerSecond is null),
             lanes.Values.Select(lane => lane.Schedule.PeakQueue).Concat(portSchedules.Values.Select(port => port.PeakQueue)).DefaultIfEmpty(0).Max(),
             packers.Values.Select(packer => packer.Schedule.PeakQueue).DefaultIfEmpty(0).Max(),
             deliveries, bufferMachines.Keys.Select(state => new MachineBufferReading(state.Machine.InstanceId,
-                state.BlockedByWrongItem, state.PendingOutside, state.Contents)).ToArray());
+                state.BlockedByWrongItem, state.PendingOutside, state.Contents)
+            {
+                WaitingUnitsOutside = state.PendingUnitsOutside
+            }).ToArray());
     }
 
     private static Dictionary<(string Machine, string Buffer, string Item), Track[]> CollectReleaseTracks(
@@ -529,7 +674,7 @@ public static class TransportTimeline
         var machines = layout.Placeables.Values.OfType<MachineInstance>().ToArray();
         var items = tracks.Select(track => track.MaterialId).Concat(machines.SelectMany(machine => machine.Definition.Buffers.Values
             .SelectMany(buffer => buffer.InitialItems ?? []).Select(item => item.ItemId))).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-        var bySource = tracks.ToLookup(track => track.Route.SourcePort.Key);
+        var bySource = tracks.Where(track => !track.Route.IsSidePickup).ToLookup(track => track.Route.SourcePort.Key);
         foreach (var machine in machines)
         foreach (var buffer in machine.Definition.Buffers.Values.Where(buffer => buffer.ReleasePortId is not null))
         {
@@ -540,9 +685,11 @@ public static class TransportTimeline
                 : Array.Empty<WorldPort>();
             if (releasePorts.Length == 0) releasePorts = [output];
             var neighbor = output.ExternalNeighborCell;
+            bool requiresBelt = FactoryRuleEvaluator.SourceRequiresBeltInput(layout, output);
             var ports = layout.GetPlaceableIdsAt(neighbor).SelectMany(id => layout.Placeables[id].GetExternalPorts())
                 .Concat(layout.Space.FindAnchorAt(neighbor)?.GetExternalPorts() ?? [])
-                .Where(port => port.Definition.Direction != PortDirection.Output && output.IsDirectlyConnectedTo(port)).ToArray();
+                .Where(port => port.Definition.Direction != PortDirection.Output && (!requiresBelt || port.Definition.IsBeltInput) &&
+                    output.IsDirectlyConnectedTo(port)).ToArray();
             foreach (string item in items)
             {
                 var planned = releasePorts.SelectMany(o => bySource[o.Key]).Where(track => track.Route.ItemId == item).Distinct().ToArray();

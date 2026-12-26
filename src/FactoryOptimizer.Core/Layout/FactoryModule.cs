@@ -4,9 +4,9 @@ using FactoryOptimizer.Core.Geometry;
 namespace FactoryOptimizer.Core.Layout;
 
 /// <summary>
-/// Composto (Composite) do PadrÃ£o Composite: agrupa mÃºltiplas entidades (mÃ¡quinas ou sub-mÃ³dulos)
-/// em um Ãºnico bloco posicionÃ¡vel e rotacionÃ¡vel.
-/// Reduz drasticamente o espaÃ§o de busca do otimizador ao tratar blocos repetÃ­veis como uma sÃ³ unidade.
+/// Composto (Composite) do Padrão Composite: agrupa múltiplas entidades (máquinas ou sub-módulos)
+/// em um único bloco posicionável e rotacionável.
+/// Reduz drasticamente o espaço de busca do otimizador ao tratar blocos repetíveis como uma só unidade.
 /// </summary>
 public sealed class FactoryModule : IPlaceable
 {
@@ -22,7 +22,7 @@ public sealed class FactoryModule : IPlaceable
         new(Origin, GridTransform.RotateSizeY(UnrotatedSize, RotationQuarterTurns));
 
     /// <summary>
-    /// Cria um mÃ³dulo a partir de filhos definidos em coordenadas locais positivas (relativas a (0,0,0)).
+    /// Cria um módulo a partir de filhos definidos em coordenadas locais positivas (relativas a (0,0,0)).
     /// </summary>
     public FactoryModule(
         string instanceId,
@@ -37,7 +37,7 @@ public sealed class FactoryModule : IPlaceable
         if (_children.Count == 0)
             throw new ArgumentException("Um FactoryModule precisa conter pelo menos um filho.", nameof(localChildren));
 
-        // Valida coordenadas locais nÃ£o-negativas e ausÃªncia de colisÃ£o interna
+        // Valida coordenadas locais não-negativas e ausência de colisão interna
         int maxX = 0, maxY = 0, maxZ = 0;
         for (int i = 0; i < _children.Count; i++)
         {
@@ -49,7 +49,7 @@ public sealed class FactoryModule : IPlaceable
             {
                 if (box.Intersects(_children[j].Bounds))
                     throw new InvalidOperationException(
-                        $"ColisÃ£o interna no mÃ³dulo '{instanceId}' entre '{_children[i].InstanceId}' e '{_children[j].InstanceId}'.");
+                        $"Colisão interna no módulo '{instanceId}' entre '{_children[i].InstanceId}' e '{_children[j].InstanceId}'.");
             }
 
             var max = box.MaxExclusive;
@@ -70,8 +70,8 @@ public sealed class FactoryModule : IPlaceable
         RotationQuarterTurns = GridTransform.NormalizeQuarterTurns(RotationQuarterTurns + deltaQuarterTurns);
 
     /// <summary>
-    /// ExpÃµe apenas as portas que NÃƒO estÃ£o conectadas internamente entre filhos do prÃ³prio mÃ³dulo,
-    /// jÃ¡ transformadas para o espaÃ§o global do mÃ³dulo.
+    /// Expõe apenas as portas que NÃO estão conectadas internamente entre filhos do próprio módulo,
+    /// já transformadas para o espaço global do módulo.
     /// </summary>
     public IReadOnlyList<WorldPort> GetExternalPorts()
     {

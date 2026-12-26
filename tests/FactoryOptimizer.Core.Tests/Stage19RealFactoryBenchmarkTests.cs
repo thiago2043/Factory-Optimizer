@@ -172,6 +172,7 @@ public class Stage19RealFactoryBenchmarkTests
     }
 
     [Fact]
+    [Trait("Category", "Integration")]
     public void PlotProfitOptimizer_HandlesExtreme500To1RecipeRatiosWithoutModuleBlowup()
     {
         var catalog = CreateRealCopperCatalog(out var space, out var rules, out var physics);
@@ -205,6 +206,7 @@ public class Stage19RealFactoryBenchmarkTests
         Assert.Equal(66, plan.TotalRoundedMachines);
     }
     [Fact]
+    [Trait("Category", "Integration")]
     public void PlotProfitOptimizer_WithRequireAdjacentInput_FillsBeyond40MinesUsingPerpendicularStrip()
     {
         var catalog = CreateRealCopperCatalog(out var space, out var rules, out var basePhysics);
@@ -241,6 +243,7 @@ public class Stage19RealFactoryBenchmarkTests
     }
 
     [Fact]
+    [Trait("Category", "Integration")]
     public void PlotProfitOptimizer_WithRequireAdjacentInput_Reaches60MinesUsingVerticalColumnStaggering()
     {
         var catalog = CreateRealCopperCatalog(out var space, out var rules, out var basePhysics);

@@ -436,8 +436,10 @@ public sealed partial class PlotProfitOptimizer
         const double warmupSeconds = 120.0;
         const double sampleSeconds = 480.0;
 
-        var warmup = TransportTimeline.Run(mergedLayout, catalog, seconds: warmupSeconds);
-        var simulation = TransportTimeline.Run(mergedLayout, catalog, seconds: warmupSeconds + sampleSeconds);
+        // Fábricas com muitos ramais podem atingir o limite da prévia antes de completar a janela de medição.
+        const int validationEvents = 400_000;
+        var warmup = TransportTimeline.Run(mergedLayout, catalog, seconds: warmupSeconds, maxEvents: validationEvents);
+        var simulation = TransportTimeline.Run(mergedLayout, catalog, seconds: warmupSeconds + sampleSeconds, maxEvents: validationEvents);
         if (warmup.Truncated || simulation.Truncated || simulation.Machines.Any(m => m.WrongItemAtFront))
         {
             OptimizationRunContext.Log($"RESIDUAL_SIM_REJECTED trunc={warmup.Truncated}/{simulation.Truncated} wrongFront={simulation.Machines.Any(m => m.WrongItemAtFront)}");

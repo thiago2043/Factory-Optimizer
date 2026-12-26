@@ -6,6 +6,8 @@
     <LangVersion>12</LangVersion>
     <TieredPGO>true</TieredPGO>
     <ServerGarbageCollection>true</ServerGarbageCollection>
+    <Optimize>true</Optimize>
+    <DebugType>portable</DebugType>
   </PropertyGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="FactoryOptimizer.Core.Tests" />

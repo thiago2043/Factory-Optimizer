@@ -13,7 +13,8 @@ public enum StudioToolMode
     RemovePort = 3,
     SculptVox  = 4,
     Paint      = 5,
-    EditPort   = 6
+    EditPort   = 6,
+    ToggleBelt = 7
 }
 
 public enum StudioPurpose { Machine, Transport, SellZone }
@@ -36,6 +37,8 @@ public partial class MachinePreviewStudio : VBoxContainer
     private MeshInstance3D _floorGridMesh = null!;
     private Node3D _compassRoot = null!;
     private Label _hintLabel = null!;
+    private OptionButton? _sliceAxis;
+    private SpinBox? _sliceLayer;
 
     private readonly Dictionary<StudioToolMode, Button> _toolButtons = new();
     private StudioToolMode _activeTool = StudioToolMode.AddInput;
@@ -60,6 +63,7 @@ public partial class MachinePreviewStudio : VBoxContainer
     public event Action<GridCoord3D>? VoxelToggled;
     public StudioPurpose Purpose { get; init; }
     public IReadOnlyDictionary<PaintTarget, string> Paint => _paintPanel.Paint;
+    public IReadOnlySet<PaintTarget> PaintEdits => _paintPanel.Edits;
 
     public override void _Ready()
     {
@@ -67,6 +71,7 @@ public partial class MachinePreviewStudio : VBoxContainer
         AddThemeConstantOverride("separation", 4);
 
         BuildToolbar();
+        if (Purpose != StudioPurpose.SellZone) BuildLayerControls();
         BuildSubViewport();
         _paintPanel.Name = "VoxelPaintPanel";
         _paintPanel.Changed += RebuildColoredVoxels;
@@ -95,6 +100,7 @@ public partial class MachinePreviewStudio : VBoxContainer
         _directInputs = directInputs ?? new HashSet<string>();
         _solidVoxels = new HashSet<GridCoord3D>(solidVoxels);
         _ports = ports;
+        UpdateLayerRange();
         _paintPanel.KeepCells(_solidVoxels, prunePaint, BaseColor);
 
         float maxDim = Mathf.Max(size.X, Mathf.Max(size.Y, size.Z));
@@ -128,6 +134,55 @@ public partial class MachinePreviewStudio : VBoxContainer
         UpdateCamera();
     }
 
+    private void BuildLayerControls()
+    {
+        var row = new HBoxContainer();
+        _sliceAxis = new OptionButton { Name = "PreviewSliceAxis", SizeFlagsHorizontal = SizeFlags.ExpandFill,
+            TooltipText = "Mostra uma camada para clicar nas entradas internas da peça." };
+        foreach (string option in new[] { "Peça inteira", "Corte em X", "Corte em Y", "Corte em Z" })
+            _sliceAxis.AddItem(option);
+        CatalogEditorTabs.DescribeOptions(_sliceAxis, "Mostra toda a geometria cadastrada na prévia.",
+            "Isola uma camada X para acessar faces internas ao longo do eixo oeste–leste.",
+            "Isola um andar Y para acessar faces internas acima ou abaixo dos voxels.",
+            "Isola uma camada Z para acessar faces internas ao longo do eixo norte–sul.");
+        _sliceLayer = new SpinBox { Name = "PreviewSliceLayer", Step = 1, Visible = false,
+            TooltipText = "Coordenada local da camada que aparece na prévia." };
+        row.AddChild(_sliceAxis);
+        row.AddChild(_sliceLayer);
+        _sliceAxis.ItemSelected += _ =>
+        {
+            UpdateLayerRange();
+            RebuildMeshes();
+        };
+        _sliceLayer.ValueChanged += _ => RebuildMeshes();
+        AddChild(row);
+    }
+
+    private int SliceCoordinate(GridCoord3D cell) => _sliceAxis?.Selected switch
+    {
+        1 => cell.X,
+        2 => cell.Y,
+        _ => cell.Z
+    };
+
+    private void UpdateLayerRange()
+    {
+        if (_sliceLayer is null || _sliceAxis is null) return;
+        _sliceLayer.Visible = _sliceAxis.Selected > 0;
+        if (!_sliceLayer.Visible) return;
+        int min = SliceCoordinate(_origin);
+        int max = SliceCoordinate(_origin + _size - GridCoord3D.One);
+        double previous = _sliceLayer.Value;
+        // Ajuste os dois extremos sem invalidar o intervalo ao trocar de eixo.
+        _sliceLayer.MinValue = System.Math.Min(min, _sliceLayer.MaxValue);
+        _sliceLayer.MaxValue = max;
+        _sliceLayer.MinValue = min;
+        _sliceLayer.SetValueNoSignal(System.Math.Clamp(previous, min, max));
+    }
+
+    private bool InPreviewSlice(GridCoord3D cell) => _sliceAxis?.Selected is not (> 0) ||
+        SliceCoordinate(cell) == (int)_sliceLayer!.Value;
+
     private void BuildToolbar()
     {
         var grid = new GridContainer { Columns = 3, SizeFlagsHorizontal = SizeFlags.ExpandFill };
@@ -152,6 +207,10 @@ public partial class MachinePreviewStudio : VBoxContainer
             AddToolBtn(grid, StudioToolMode.SculptVox, "Voxel",
                 "Toque num cubo sólido para abrir um espaço ou num cubo fantasma para preencher.");
         }
+
+        if (Purpose != StudioPurpose.SellZone)
+            AddToolBtn(grid, StudioToolMode.ToggleBelt, "Esteira",
+                "Marque ou desmarque uma entrada existente como esteira. A marca azul indica uma entrada de esteira.");
 
         var btnReset = new Button
         {
@@ -199,6 +258,7 @@ public partial class MachinePreviewStudio : VBoxContainer
                     : "Toque na face para marcar ou desmarcar a saída. Arraste para girar.",
                 StudioToolMode.AddBidi    => "Clique na face para adicionar porta BIDIRECIONAL (entrada e saída no mesmo lado).",
                 StudioToolMode.EditPort   => "Toque em uma face com porta para configurar quais itens passam por ela.",
+                StudioToolMode.ToggleBelt => "Toque em uma entrada para marcar ou desmarcar como esteira. As marcadas ficam azuis.",
                 StudioToolMode.RemovePort => "Clique na face de um cubo para remover portas daquela face.",
                 StudioToolMode.SculptVox  => "Clique em um cubo sólido para vazar ou em um cubo fantasma para preencher.",
                 StudioToolMode.Paint      => "Arraste a prévia para girar e alcançar outras faces.",
@@ -309,7 +369,7 @@ public partial class MachinePreviewStudio : VBoxContainer
                     for (int x = 0; x < _size.X; x++)
                     {
                         var c = new GridCoord3D(x, y, z);
-                        if (!_solidVoxels.Contains(c)) ghosts.Add(c);
+                        if (InPreviewSlice(c) && !_solidVoxels.Contains(c)) ghosts.Add(c);
                     }
         }
         _ghostVoxelsMm.Multimesh.InstanceCount = ghosts.Count;
@@ -321,9 +381,10 @@ public partial class MachinePreviewStudio : VBoxContainer
             _ghostVoxelsMm.Multimesh.SetInstanceColor(i, new Color(0.65f, 0.85f, 1.0f, 0.22f));
         }
 
-        _portsMm.Multimesh.InstanceCount = _ports.Count;
+        var visiblePorts = _ports.Where(p => InPreviewSlice(p.LocalOffset)).ToArray();
+        _portsMm.Multimesh.InstanceCount = visiblePorts.Length;
         int cursor = 0;
-        foreach (var group in _ports.GroupBy(p => (p.LocalOffset, p.Face)))
+        foreach (var group in visiblePorts.GroupBy(p => (p.LocalOffset, p.Face)))
         {
             var list = group.ToList();
             int count = list.Count;
@@ -354,7 +415,10 @@ public partial class MachinePreviewStudio : VBoxContainer
                     p.LocalOffset.Z + 0.5f + dirVec.Z * 0.50f) + t1 * u + t2 * v;
 
                 _portsMm.Multimesh.SetInstanceTransform(cursor, new Transform3D(Basis.Identity.Scaled(new Vector3(scale, scale, scale)), pos));
-                _portsMm.Multimesh.SetInstanceColor(cursor, _directInputs.Contains(p.Id) ? new Color(0.75f, 0.46f, 1.0f) : ColorForPort(p));
+                var color = _directInputs.Contains(p.Id) ? new Color(0.75f, 0.46f, 1.0f) : ColorForPort(p);
+                if (p.IsBeltInput && (_activeTool == StudioToolMode.ToggleBelt || !_directInputs.Contains(p.Id)))
+                    color = new Color(0.12f, 0.57f, 1.0f);
+                _portsMm.Multimesh.SetInstanceColor(cursor, color);
                 cursor++;
             }
         }
@@ -402,9 +466,10 @@ public partial class MachinePreviewStudio : VBoxContainer
         var patchInstances = new List<(Transform3D Transform, Color Color)>();
         var patches = Paint.Where(entry => entry.Key.Face.HasValue).ToLookup(entry => entry.Key.Cell);
         var size = Vector3.One * 0.94f;
-        _solidVoxelsMm.Multimesh.InstanceCount = _solidVoxels.Count;
+        var visibleVoxels = _solidVoxels.Where(InPreviewSlice).ToArray();
+        _solidVoxelsMm.Multimesh.InstanceCount = visibleVoxels.Length;
         int index = 0;
-        foreach (var voxel in _solidVoxels)
+        foreach (var voxel in visibleVoxels)
         {
             var center = new Vector3(voxel.X + 0.5f, voxel.Y + 0.5f, voxel.Z + 0.5f);
             _solidVoxelsMm.Multimesh.SetInstanceTransform(index, new Transform3D(Basis.Identity.Scaled(size), center));
@@ -509,7 +574,7 @@ public partial class MachinePreviewStudio : VBoxContainer
         Direction3D hitFace = Direction3D.East;
         float bestDist = float.MaxValue;
 
-        foreach (var v in candidates)
+        foreach (var v in candidates.Where(InPreviewSlice))
         {
             var min = new Vector3(v.X, v.Y, v.Z);
             var max = new Vector3(v.X + 1f, v.Y + 1f, v.Z + 1f);

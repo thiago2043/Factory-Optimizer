@@ -1,8 +1,8 @@
 namespace FactoryOptimizer.Core.Domain;
 
 /// <summary>
-/// Encapsula normalizaÃ§Ã£o e consulta de tags iniciadas por '@' (ex.: @madeira, @cutter).
-/// Evita erros de digitaÃ§Ã£o, espaÃ§os extras e diferenÃ§as entre maiÃºsculas/minÃºsculas.
+/// Encapsula normalização e consulta de tags iniciadas por '@' (ex.: @madeira, @cutter).
+/// Evita erros de digitação, espaços extras e diferenças entre maiúsculas/minúsculas.
 /// </summary>
 public sealed class TagSet
 {
@@ -31,11 +31,11 @@ public sealed class TagSet
         return !string.IsNullOrEmpty(normalized) && _tags.Contains(normalized);
     }
 
-    /// <summary>Verifica se um texto representa uma referÃªncia de tag (inicia com '@').</summary>
+    /// <summary>Verifica se um texto representa uma referência de tag (inicia com '@').</summary>
     public static bool IsTagToken(string? token) =>
         !string.IsNullOrWhiteSpace(token) && token.Trim().StartsWith('@');
 
-    /// <summary>Normaliza qualquer string para o formato canÃ´nico '@nome_da_tag'.</summary>
+    /// <summary>Normaliza qualquer string para o formato canônico '@nome_da_tag'.</summary>
     public static string NormalizeTag(string? raw)
     {
         if (string.IsNullOrWhiteSpace(raw)) return string.Empty;
@@ -43,7 +43,7 @@ public sealed class TagSet
         return string.IsNullOrEmpty(clean) ? string.Empty : $"@{clean}";
     }
 
-    /// <summary>Normaliza um identificador comum (item, mÃ¡quina ou receita) para comparaÃ§Ã£o consistente.</summary>
+    /// <summary>Normaliza um identificador comum (item, máquina ou receita) para comparação consistente.</summary>
     public static string NormalizeId(string? raw)
     {
         if (string.IsNullOrWhiteSpace(raw)) return string.Empty;
@@ -51,7 +51,7 @@ public sealed class TagSet
     }
 
     /// <summary>
-    /// Avalia se uma entidade (identificada por seu Id e suas Tags) casa com uma referÃªncia
+    /// Avalia se uma entidade (identificada por seu Id e suas Tags) casa com uma referência
     /// que pode ser um ID exato ou uma tag '@...'.
     /// </summary>
     private static readonly char[] ReferenceOrSeparators = [',', ';', '|', '/'];
@@ -203,7 +203,7 @@ public sealed class TagSet
 
 /// <summary>
 /// Filtro declarativo com suporte a Whitelist (permitidos) e Blacklist (bloqueados)
-/// aceitando tanto IDs especÃ­ficos quanto tags '@'.
+/// aceitando tanto IDs específicos quanto tags '@'.
 /// </summary>
 public sealed class TagFilter
 {
@@ -219,10 +219,10 @@ public sealed class TagFilter
     }
 
     /// <summary>
-    /// Regra de avaliaÃ§Ã£o:
+    /// Regra de avaliação:
     /// 1) Se bater na Blacklist -> bloqueado.
     /// 2) Se Whitelist estiver vazia -> permitido.
-    /// 3) Caso contrÃ¡rio -> permitido somente se bater em ao menos uma entrada da Whitelist.
+    /// 3) Caso contrário -> permitido somente se bater em ao menos uma entrada da Whitelist.
     /// </summary>
     public bool Allows(string entityId, TagSet entityTags)
     {

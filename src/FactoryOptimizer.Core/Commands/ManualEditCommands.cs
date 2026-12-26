@@ -90,3 +90,13 @@ public sealed class ReplaceRoutesCommand : ICommand
             _layout.SetRoute(oldRoute);
     }
 }
+
+public sealed class ReplaceAnchorSpaceCommand(FactoryLayout layout, BuildSpace next, string description) : ICommand
+{
+    private readonly BuildSpace _previous = layout.Space;
+    public string Description => description;
+
+    public void Execute() => layout.UpdateSpace(next);
+
+    public void Undo() => layout.UpdateSpace(_previous);
+}

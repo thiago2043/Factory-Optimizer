@@ -1,12 +1,13 @@
 using FactoryOptimizer.Core.Domain;
 using FactoryOptimizer.Core.Geometry;
 using FactoryOptimizer.Core.Layout;
+using FactoryOptimizer.Core.Solvers.Placement;
 using FactoryOptimizer.Core.Solvers.Production;
 using FactoryOptimizer.Core.Solvers.Routing;
 
 namespace FactoryOptimizer.Core.Optimization;
 
-public static class FlowPortMatcher
+public static partial class FlowPortMatcher
 {
     private readonly record struct OwnedPort(WorldPort Port, string OwnerId);
 
@@ -27,12 +28,12 @@ public static class FlowPortMatcher
         var usedCycles = new Dictionary<string, int>();
         for (int pass = 0; canBenefitFromStackRefinement && pass < grouped.Length; pass++)
         {
-            var cycles = EstimateCycles(result.Routes);
+            var cycles = EstimateCycles(catalog, instancesByRecipe, layout, grouped, result.Routes);
             if (!cycles.Any(pair => pair.Value > usedCycles.GetValueOrDefault(pair.Key, 1))) break;
             var (refinedNets, refinedNotes) = BuildRouteNets(catalog, plan, instancesByRecipe, layout.Space,
                 options.MaxChannelRatePerCell, layout, cycles, includeSurplus);
             var refined = router.RouteAll(layout, refinedNets, options);
-            var confirmed = EstimateCycles(refined.Routes);
+            var confirmed = EstimateCycles(catalog, instancesByRecipe, layout, grouped, refined.Routes);
             if (refined.FailedNetIds.Count > result.FailedNetIds.Count || refined.RemainingConflicts > result.RemainingConflicts ||
                 refinedNotes.Count > notes.Count || cycles.Any(pair => confirmed.GetValueOrDefault(pair.Key, 1) < pair.Value))
                 break;
@@ -41,23 +42,25 @@ public static class FlowPortMatcher
             usedCycles = cycles;
         }
         return (result, notes);
+    }
 
-        Dictionary<string, int> EstimateCycles(IReadOnlyList<TransportRoute> routes)
+    private static Dictionary<string, int> EstimateCycles(FactoryCatalog catalog,
+        IReadOnlyDictionary<string, IReadOnlyList<MachineInstance>> instancesByRecipe, FactoryLayout layout,
+        IEnumerable<RecipeDef> grouped, IReadOnlyList<TransportRoute> routes)
+    {
+        var byTarget = routes.ToLookup(route => route.TargetPort.Key);
+        var estimates = new Dictionary<string, int>();
+        foreach (var recipe in grouped)
         {
-            var byTarget = routes.ToLookup(route => (route.TargetPort.WorldCell, route.TargetPort.WorldFace, route.TargetPort.Definition.Id));
-            var estimates = new Dictionary<string, int>();
-            foreach (var recipe in grouped)
-            {
-                var ingredient = recipe.Inputs.Single();
-                int cycles = instancesByRecipe[recipe.Id].Select(machine => machine.GetExternalPorts()
-                    .SelectMany(port => byTarget[(port.WorldCell, port.WorldFace, port.Definition.Id)])
-                    .Where(route => TagSet.MatchesReference(route.ItemId, catalog.Items.GetValueOrDefault(route.ItemId)?.Tags ?? TagSet.Empty, ingredient.Key))
-                    .Select(route => ArrivesIntact(route) ? route.ArrivalUnitsPerVolume / (int)ingredient.Value : 1)
-                    .DefaultIfEmpty(1).Min()).DefaultIfEmpty(1).Min();
-                if (cycles > 1) estimates.Add(recipe.Id, cycles);
-            }
-            return estimates;
+            var ingredient = recipe.Inputs.Single();
+            int cycles = instancesByRecipe[recipe.Id].Select(machine => machine.GetExternalPorts()
+                .SelectMany(port => byTarget[port.Key])
+                .Where(route => TagSet.MatchesReference(route.ItemId, catalog.Items.GetValueOrDefault(route.ItemId)?.Tags ?? TagSet.Empty, ingredient.Key))
+                .Select(route => ArrivesIntact(route) ? route.ArrivalUnitsPerVolume / (int)ingredient.Value : 1)
+                .DefaultIfEmpty(1).Min()).DefaultIfEmpty(1).Min();
+            if (cycles > 1) estimates.Add(recipe.Id, cycles);
         }
+        return estimates;
 
         bool ArrivesIntact(TransportRoute route) =>
             (route.Package is null || route.Package.ItemId == route.ItemId) &&
@@ -65,6 +68,936 @@ public static class FlowPortMatcher
                 cell.PieceId is { } id && cell.MachineEntryPortId is { } input &&
                 layout.Placeables.GetValueOrDefault(id) is MachineInstance machine &&
                 machine.Definition.InputPaths.GetValueOrDefault(input)?.TakeUnitsPerVolume > 0);
+    }
+
+    internal static FactoryLayout? TryRouteThroughSidePickups(FactoryCatalog catalog, ProductionPlan plan,
+        PlacementResult placement, RoutingOptions options, IRoutingSolver router, SidePickupBusPlan? busPlan = null)
+    {
+        var registered = options.TransportPieces ?? [];
+        if (!registered.Any(piece => piece.TakeUnitsPerVolume > 0)) return null;
+        var current = placement.Layout;
+        var grouped = catalog.Recipes.Values.Where(recipe => recipe.PreserveStacks && recipe.Inputs.Count == 1 &&
+            placement.InstancesByRecipe.ContainsKey(recipe.Id)).ToArray();
+        if (busPlan?.UnifiedLSpec is { } unifiedSpec)
+            return TryRouteUnifiedLBus(catalog, plan, placement, options, busPlan, unifiedSpec);
+
+        // Se o plano multi-região é composto por tiles idênticos (ex.: fallback multi-tile),
+        // roteia apenas o tile 0 e replica as rotas transladadas para todos os clones.
+        if (busPlan?.IdenticalTileClones is { Count: > 0 } clones)
+        {
+            var tile0Machines = busPlan.Placement.Layout.Placeables.Values
+                .OfType<MachineInstance>()
+                .Where(m => !clones.Any(c => c.MachineIdMap.Values.Contains(m.InstanceId, StringComparer.OrdinalIgnoreCase)))
+                .ToArray();
+            var tile0Ids = tile0Machines.Select(m => m.InstanceId).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var tile0Anchors = busPlan.Placement.Layout.Space.FixedAnchors
+                .Where(a => !clones.Any(c => c.AnchorIdMap.Values.Contains(a.InstanceId, StringComparer.OrdinalIgnoreCase)))
+                .ToArray();
+            var tile0Box = tile0Machines.Select(m => m.Bounds)
+                .Concat(tile0Anchors.Select(a => a.Bounds))
+                .Aggregate((a, b) => a.Union(b));
+            var tile0Space = new BuildSpace([tile0Box], fixedAnchors: tile0Anchors);
+            var tile0Layout = new FactoryLayout(tile0Space, current.Ruleset, current.Physics);
+            foreach (var m in tile0Machines) tile0Layout.AddPlaceable(m);
+            var tile0ByRecipe = placement.InstancesByRecipe
+                .ToDictionary(kv => kv.Key, kv => (IReadOnlyList<MachineInstance>)kv.Value.Where(m => tile0Ids.Contains(m.InstanceId)).ToArray(), StringComparer.OrdinalIgnoreCase)
+                .Where(kv => kv.Value.Count > 0)
+                .ToDictionary(kv => kv.Key, kv => kv.Value, StringComparer.OrdinalIgnoreCase);
+            var tile0Trunks = busPlan.Trunks.Where(t => t.ZoneIndex == 0).ToArray();
+            var tile0Reserved = busPlan.ReservedBusZones.Where(z => tile0Box.Contains(z)).ToArray();
+            var tile0Placement = new PlacementResult(tile0Layout, tile0ByRecipe, [], 0, 0, 0, moduleTileCount: 1);
+            // Escala o plano de produção para 1 único tile (evita inflar taxas/empilhamento pelo número de clones).
+            double tileScale = 1.0 / (clones.Count + 1);
+            var tile0Allocs = plan.Allocations
+                .Where(a => tile0ByRecipe.ContainsKey(a.RecipeId))
+                .Select(a => a with
+                {
+                    ExactMachines = a.ExactMachines * tileScale,
+                    RoundedMachines = tile0ByRecipe[a.RecipeId].Count,
+                    CyclesPerSecond = a.CyclesPerSecond * tileScale,
+                    PowerUsage = a.PowerUsage * tileScale,
+                    ExactFootprintArea = a.ExactFootprintArea * tileScale,
+                    InputRates = a.InputRates.ToDictionary(kv => kv.Key, kv => kv.Value * tileScale, StringComparer.OrdinalIgnoreCase),
+                    OutputRates = a.OutputRates.ToDictionary(kv => kv.Key, kv => kv.Value * tileScale, StringComparer.OrdinalIgnoreCase)
+                })
+                .ToArray();
+            var tile0Raw = plan.RawMaterialRates.ToDictionary(kv => kv.Key, kv => kv.Value * tileScale, StringComparer.OrdinalIgnoreCase);
+            var tile0Surplus = plan.SurplusRates.ToDictionary(kv => kv.Key, kv => kv.Value * tileScale, StringComparer.OrdinalIgnoreCase);
+            var tile0Targets = plan.TargetRates.ToDictionary(kv => kv.Key, kv => kv.Value * tileScale, StringComparer.OrdinalIgnoreCase);
+            var tile0ExactByType = tile0Allocs
+                .GroupBy(a => a.MachineId, StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(g => g.Key, g => g.Sum(a => a.ExactMachines), StringComparer.OrdinalIgnoreCase);
+            var tile0RoundedByType = tile0Allocs
+                .GroupBy(a => a.MachineId, StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(g => g.Key, g => g.Sum(a => a.RoundedMachines), StringComparer.OrdinalIgnoreCase);
+            var tile0Flows = ProductionFlows.Build(tile0Allocs, tile0Raw, tile0Targets, tile0Surplus, 1e-9, null, catalog);
+            var tile0ProdPlan = new ProductionPlan(
+                plan.Status, plan.Message, plan.SimplexIterations, tile0Allocs,
+                tile0ExactByType, tile0RoundedByType, tile0Raw, tile0Surplus, tile0Flows,
+                plan.TotalPower * tileScale, plan.TotalFootprintArea * tileScale, plan.NetProfitPerSecond * tileScale,
+                targetRates: tile0Targets);
+            var tile0Plan = new SidePickupBusPlan(tile0Placement, tile0ProdPlan, tile0Trunks, tile0Reserved);
+            var routed0 = TryRouteThroughSidePickups(catalog, tile0ProdPlan, tile0Placement, options, router, tile0Plan);
+            if (routed0 is null) return null;
+
+            var merged = new FactoryLayout(current.Space, current.Ruleset, current.Physics);
+            foreach (var m in current.Placeables.Values) merged.AddPlaceable(m);
+            foreach (var r in routed0.Routes.Values) merged.SetRoute(r);
+
+            var anchorById = current.Space.FixedAnchors.ToDictionary(a => a.InstanceId, StringComparer.OrdinalIgnoreCase);
+            foreach (var clone in clones)
+            {
+                WorldPort MapPort(WorldPort wp)
+                {
+                    var shiftedCell = wp.WorldCell + clone.Offset;
+                    return new WorldPort(wp.Definition, shiftedCell, wp.WorldFace);
+                }
+
+                foreach (var r in routed0.Routes.Values)
+                {
+                    var shiftedCells = r.Cells.Select(c => c with
+                    {
+                        Cell = c.Cell + clone.Offset,
+                        PieceOrigin = c.PieceOrigin.HasValue ? c.PieceOrigin.Value + clone.Offset : null,
+                        PieceEntryCell = c.PieceEntryCell.HasValue ? c.PieceEntryCell.Value + clone.Offset : null,
+                        PieceId = c.Kind == TransportSegmentKind.MachineBypass && c.PieceId is not null && clone.MachineIdMap.TryGetValue(c.PieceId, out var mappedMid)
+                            ? mappedMid
+                            : c.PieceId
+                    }).ToArray();
+                    merged.SetRoute(new TransportRoute($"t{clone.ZoneIndex}_{r.NetId}", r.ItemId, r.Channel,
+                        r.RequiredRatePerSecond, MapPort(r.SourcePort), MapPort(r.TargetPort),
+                        shiftedCells, r.TotalCost, isDirectCoupling: r.IsDirectCoupling,
+                        customChannelId: r.CustomChannelId, package: r.Package));
+                }
+            }
+            return merged;
+        }
+
+        var (nets, notes) = Pair([]);
+        if (notes.Count > 0 && busPlan?.SupplyZones is not { Count: > 0 })
+        {
+            OptimizationRunContext.Log($"SIDE_PICKUP_TRUNKS notes={string.Join(" | ", notes.Take(3))}");
+            return null;
+        }
+
+        var buffers = current.Placeables.Values.OfType<MachineInstance>().SelectMany(machine => machine.GetExternalPorts()
+            .Where(port => machine.Definition.InputPaths.GetValueOrDefault(port.Definition.Id)?.BufferId is not null)
+            .Select(port => (port.Key, Buffer: (machine.InstanceId, machine.Definition.InputPaths[port.Definition.Id].BufferId!))))
+            .ToDictionary(entry => entry.Key, entry => entry.Buffer);
+        var groupedNets = FindSharedLines(nets);
+        if (groupedNets.Length == 0) return null;
+
+        var candidate = new FactoryLayout(current.Space, current.Ruleset, current.Physics);
+        foreach (var entity in current.Placeables.Values) candidate.AddPlaceable(entity);
+        var lineOptions = options with { TransportPieces = registered.Where(piece => piece.TakeUnitsPerVolume == 0).ToArray() };
+        var pieceById = registered.ToDictionary(piece => piece.Id);
+        var lockedCells = new HashSet<GridCoord3D>();
+        var salePorts = current.Space.FixedAnchors.Where(anchor => anchor.Kind == FixedAnchorKind.SellZone)
+            .Select(anchor => anchor.GetExternalPorts()).ToArray();
+        var sales = salePorts.SelectMany(ports => ports).Select(port => port.Key).ToHashSet();
+        var sharedIds = groupedNets.SelectMany(group => group).Select(net => net.NetId).ToHashSet();
+        var upstreamItems = nets.Where(net => !sharedIds.Contains(net.NetId)).GroupBy(net => net.ItemId)
+            .OrderByDescending(group => group.Count()).ToArray();
+        var saleItems = upstreamItems.Where(group => group.All(net => sales.Contains(net.TargetPort.Key))).ToArray();
+        var supplyItems = upstreamItems.Except(saleItems).Select(group => group.Key).ToArray();
+        var rawRecipes = catalog.Recipes.Values.Where(recipe => recipe.IsExtractionRecipe)
+            .Select(recipe => recipe.Id).ToHashSet();
+        var rawSources = placement.InstancesByRecipe.Where(entry => rawRecipes.Contains(entry.Key))
+            .SelectMany(entry => entry.Value).SelectMany(machine => machine.GetExternalPorts())
+            .Select(port => port.Key).ToHashSet();
+        var rawItems = upstreamItems.Where(group => group.All(net => rawSources.Contains(net.SourcePort.Key)))
+            .Select(group => group.Key).ToHashSet();
+        var cycles = new Dictionary<string, int>();
+        var reservedBusCells = new HashSet<GridCoord3D>();
+        var committedTransportCells = new HashSet<GridCoord3D>();
+
+        var ownerByPortKey = current.Placeables.Values.OfType<MachineInstance>()
+            .SelectMany(machine => machine.GetExternalPorts().Select(port => (port.Key, machine.InstanceId)))
+            .ToDictionary(entry => entry.Key, entry => entry.InstanceId);
+
+        if (busPlan?.SupplyZones is { Count: > 0 } supplyZones)
+        {
+            if (!RouteSales()) return null;
+            foreach (var zone in busPlan.ReservedBusZones)
+                for (int y = zone.Min.Y; y < zone.MaxExclusive.Y; y++)
+                    for (int z = zone.Min.Z; z < zone.MaxExclusive.Z; z++)
+                        for (int x = zone.Min.X; x < zone.MaxExclusive.X; x++)
+                        {
+                            var cell = new GridCoord3D(x, y, z);
+                            if (lockedCells.Add(cell)) reservedBusCells.Add(cell);
+                        }
+
+            // Pré-semeia fator de empilhamento para receitas PreserveStacks (evita duplicar linhas de lingote/fibra).
+            var seededCycles = ComputeSeededStackCycles(grouped, registered, nets, sharedIds, rawItems, plan, catalog, cycles);
+            if (seededCycles.Count > 0)
+            {
+                var (nextNets, nextNotes) = Pair(cycles);
+                if (nextNotes.Count > 0 && busPlan.SupplyZones is not { Count: > 0 }) return null;
+                nets = nextNets;
+                UpdateSharedLines();
+            }
+
+            // Roteia os suprimentos zona por zona, isolando extratores e processadores de cada barramento.
+            bool zonesOk = RouteSupplyZones(supplyZones, seededCycles);
+            foreach (var cell in reservedBusCells) lockedCells.Remove(cell);
+            if (!zonesOk) return null;
+        }
+        else if (busPlan is not null)
+        {
+            if (!RouteSales()) return null;
+            foreach (var zone in busPlan.ReservedBusZones)
+                for (int y = zone.Min.Y; y < zone.MaxExclusive.Y; y++)
+                    for (int z = zone.Min.Z; z < zone.MaxExclusive.Z; z++)
+                        for (int x = zone.Min.X; x < zone.MaxExclusive.X; x++)
+                        {
+                            var cell = new GridCoord3D(x, y, z);
+                            if (lockedCells.Add(cell)) reservedBusCells.Add(cell);
+                        }
+            // Prioriza cadeias completas de 2+ estágios (extrator -> intermediário) antes de minérios diretos.
+            var supplySet = new HashSet<string>(supplyItems, StringComparer.OrdinalIgnoreCase);
+            var supplySourceOwners = nets
+                .Where(n => !sharedIds.Contains(n.NetId) && supplySet.Contains(n.ItemId))
+                .Select(n => ownerByPortKey.GetValueOrDefault(n.SourcePort.Key))
+                .Where(id => !string.IsNullOrEmpty(id))
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var feedsIntermediate = nets
+                .Where(n => !sharedIds.Contains(n.NetId) && supplySet.Contains(n.ItemId) &&
+                            ownerByPortKey.TryGetValue(n.TargetPort.Key, out var dst) &&
+                            supplySourceOwners.Contains(dst))
+                .Select(n => n.ItemId)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            int SupplyOrder(string item) =>
+                !rawItems.Contains(item) ? 0
+                : feedsIntermediate.Contains(item) ? 1
+                : 2;
+            var orderedSupplies = supplyItems
+                .OrderBy(SupplyOrder)
+                .ThenBy(item => nets.Where(n => n.ItemId == item && !sharedIds.Contains(n.NetId))
+                    .Select(n => n.TargetPort.WorldCell.Y).DefaultIfEmpty(int.MaxValue).Min())
+                .ToArray();
+
+            var seededCycles = ComputeSeededStackCycles(grouped, registered, nets, sharedIds, rawItems, plan, catalog, cycles);
+            if (seededCycles.Count > 0)
+            {
+                var (nextNets, nextNotes) = Pair(cycles);
+                if (nextNotes.Count > 0 && busPlan.SupplyZones is not { Count: > 0 }) return null;
+                nets = nextNets;
+                UpdateSharedLines();
+            }
+
+            bool suppliesOk = RouteSupplies(orderedSupplies, seededCycles);
+            if (suppliesOk && seededCycles.Count > 0)
+            {
+                var confirmed = EstimateCycles(catalog, placement.InstancesByRecipe, candidate, grouped, candidate.Routes.Values.ToArray());
+                foreach (var kv in seededCycles)
+                {
+                    if (confirmed.GetValueOrDefault(kv.Key, 1) < kv.Value)
+                    {
+                        OptimizationRunContext.Log($"SIDE_PICKUP_BUS seeded stack not confirmed recipe={kv.Key} expected={kv.Value} got={confirmed.GetValueOrDefault(kv.Key, 1)}");
+                        suppliesOk = false;
+                        break;
+                    }
+                }
+            }
+            // Libera as células reservadas antes de construir os troncos guiados e as retiradas laterais.
+            foreach (var cell in reservedBusCells) lockedCells.Remove(cell);
+            if (!suppliesOk) return null;
+        }
+        else if (!RouteSales() || !RouteSupplies(supplyItems))
+        {
+            if (rawItems.Count == 0 || saleItems.Length == 0) return null;
+            // O corredor de venda pode bloquear uma coleta. Deixe as saídas procurarem outro caminho com a coleta montada.
+            foreach (var id in candidate.Routes.Keys.ToArray())
+                candidate.RemoveRoute(id);
+            lockedCells.Clear();
+            committedTransportCells.Clear();
+            cycles.Clear();
+            (nets, notes) = Pair(cycles);
+            UpdateSharedLines();
+            if (!RouteSupplies(supplyItems.Where(rawItems.Contains)) || !RouteSales() ||
+                !RouteSupplies(supplyItems.Where(item => !rawItems.Contains(item)))) return null;
+        }
+
+        var required = new HashSet<((string, string) Buffer, string ItemId)>();
+        var tails = new List<RouteNetRequest>();
+        foreach (var group in groupedNets)
+        {
+            var tail = group.MaxBy(net => net.SourcePort.WorldCell.ManhattanDistanceTo(net.TargetPort.WorldCell))!;
+            foreach (var net in group)
+                required.Add((buffers[net.TargetPort.Key], net.ItemId));
+            // Dimensione a linha pelo fluxo na origem. A simulação verifica a entrega após cada retirada.
+            tails.Add(tail with { NetId = $"trunk-{tail.NetId}", RequiredRatePerSecond = group.Sum(net => net.RequiredRatePerSecond) });
+        }
+
+        OptimizationRunContext.Log($"SIDE_PICKUP_TRUNKS lines={groupedNets.Length} buffers={required.Count} guided={busPlan is not null}");
+        if (busPlan is not null)
+        {
+            // Constrói cada tronco deterministicamente ao longo do barramento antes de encaixar as retiradas laterais.
+            foreach (var spec in busPlan.Trunks)
+            {
+                var matchingGroup = groupedNets.FirstOrDefault(g =>
+                    string.Equals(g[0].ItemId, spec.ItemId, StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(ownerByPortKey.GetValueOrDefault(g[0].SourcePort.Key), spec.Producer.InstanceId, StringComparison.OrdinalIgnoreCase))
+                    ?? groupedNets.FirstOrDefault(g =>
+                        string.Equals(g[0].ItemId, spec.ItemId, StringComparison.OrdinalIgnoreCase));
+                var prodNets = nets.Where(n =>
+                    string.Equals(n.ItemId, spec.ItemId, StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(ownerByPortKey.GetValueOrDefault(n.SourcePort.Key), spec.Producer.InstanceId, StringComparison.OrdinalIgnoreCase)).ToArray();
+                var sampleNet = prodNets.FirstOrDefault() ?? matchingGroup?[0] ?? nets.FirstOrDefault(n =>
+                    string.Equals(n.ItemId, spec.ItemId, StringComparison.OrdinalIgnoreCase));
+                if (sampleNet is null)
+                {
+                    OptimizationRunContext.Log($"SIDE_PICKUP_BUS missing net for item={spec.ItemId} zone={spec.ZoneIndex}");
+                    return null;
+                }
+                double totalRate = prodNets.Length > 0
+                    ? prodNets.Sum(n => n.RequiredRatePerSecond)
+                    : (matchingGroup is not null
+                        ? matchingGroup.Sum(n => n.RequiredRatePerSecond)
+                        : nets.Where(n => string.Equals(n.ItemId, spec.ItemId, StringComparison.OrdinalIgnoreCase))
+                            .Sum(n => n.RequiredRatePerSecond));
+                var guided = TryBuildGuidedBusTrunk(candidate, catalog, registered, spec, sampleNet, totalRate, lockedCells,
+                    uniqueTrunkId: busPlan.Trunks.Count > 2 ? $"trunk-z{spec.ZoneIndex}-{spec.ItemId}" : null);
+                if (guided is null)
+                {
+                    OptimizationRunContext.Log($"SIDE_PICKUP_BUS failed trunk item={spec.ItemId} zone={spec.ZoneIndex}");
+                    return null;
+                }
+                candidate.SetRoute(guided);
+                foreach (var step in guided.Cells)
+                {
+                    lockedCells.Add(step.Cell);
+                    if (step.PieceId is { } id && step.PieceOrigin is { } origin && step.PieceHeading is { } heading &&
+                        pieceById.TryGetValue(id, out var piece))
+                        lockedCells.UnionWith(piece.ProjectSweptCells(origin, heading));
+                }
+            }
+        }
+        else if (tails.Count == 0 || !RouteBatch("distribuição", tails))
+            return null;
+
+        SidePickupPlanner.Connect(candidate, catalog, registered);
+        foreach (var route in candidate.Routes.Values)
+            if (buffers.TryGetValue(route.TargetPort.Key, out var buffer))
+                required.Remove((buffer, route.ItemId));
+        OptimizationRunContext.Log($"SIDE_PICKUP_TRUNKS unserved={required.Count}" +
+            (required.Count > 0 ? " [" + string.Join(", ", required.Select(r => $"{r.Buffer.Item1}.{r.Buffer.Item2}:{r.ItemId}")) + "]" : ""));
+        return required.Count == 0 ? candidate : null;
+
+        bool RouteSales()
+        {
+            foreach (var sale in saleItems)
+            {
+                var deliveries = sale.ToArray();
+                if (RouteBatch(sale.Key, deliveries.Select(AllowNearbySale).ToArray())) continue;
+                var collectors = GroupSaleLines(deliveries);
+                if (ReferenceEquals(collectors, deliveries) || !RouteBatch(sale.Key, collectors, shortTrial: true)) return false;
+            }
+            return true;
+        }
+
+        static Dictionary<string, int> ComputeSeededStackCycles(
+            RecipeDef[] groupedRecipes,
+            IReadOnlyList<TransportPieceDef> allPieces,
+            List<RouteNetRequest> currentNets,
+            HashSet<string> currentSharedIds,
+            HashSet<string> currentRawItems,
+            ProductionPlan currentPlan,
+            FactoryCatalog cat,
+            Dictionary<string, int> targetCycles)
+        {
+            var supplySet = currentNets
+                .Where(n => !currentSharedIds.Contains(n.NetId))
+                .Select(n => n.ItemId)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var seeded = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            var unstackedFlatCaps = allPieces
+                .Where(p => p.IsFlatHorizontal && !p.IsTeleporter && p.StackSize == 1 &&
+                            p.TakeUnitsPerVolume == 0 && !p.IsJunctionOnly)
+                .GroupBy(p => p.ChannelId, StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(g => g.Key, g => g.Max(p => p.MaxRatePerSecond), StringComparer.OrdinalIgnoreCase);
+            var stackSizesByChannel = allPieces
+                .Where(p => p.StackSize > 1 && p.TakeUnitsPerVolume == 0)
+                .GroupBy(p => p.ChannelId, StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(g => g.Key, g => g.Select(p => p.StackSize).Where(s => s > 1).Distinct().OrderBy(s => s).ToArray(),
+                    StringComparer.OrdinalIgnoreCase);
+            foreach (var recipe in groupedRecipes)
+            {
+                bool outputsIntermediateSupply = recipe.Outputs.Keys.Any(outItem =>
+                    supplySet.Contains(outItem) && !currentRawItems.Contains(outItem));
+                if (!outputsIntermediateSupply) continue;
+                var ingredient = recipe.Inputs.Single();
+                string chId = cat.Items.GetValueOrDefault(ingredient.Key)?.ChannelId ?? "solid";
+                if (!unstackedFlatCaps.TryGetValue(chId, out double flatCap)) continue;
+                if (!stackSizesByChannel.TryGetValue(chId, out var stackSizes) || stackSizes.Length == 0) continue;
+                double incomingRate = currentPlan.FlowRequirements
+                    .Where(f => string.Equals(f.TargetId, recipe.Id, StringComparison.OrdinalIgnoreCase))
+                    .Sum(f => f.RatePerSecond);
+                if (incomingRate <= flatCap + 1e-9) continue;
+                int minStack = stackSizes[0];
+                seeded[recipe.Id] = minStack;
+                targetCycles[recipe.Id] = minStack;
+            }
+            return seeded;
+        }
+
+        void AddPendingSupplyGuards(
+            IReadOnlyList<RouteNetRequest> currentBatch,
+            IReadOnlyList<RouteNetRequest> pendingNets,
+            List<GridCoord3D> addedGuards)
+        {
+            if (pendingNets.Count == 0) return;
+            bool IsCellNavigableOnLayout(GridCoord3D c) =>
+                current.Space.Contains(c) && !current.IsCellOccupiedByPlaceable(c) && !current.Space.IsCellOccupiedByAnchor(c);
+
+            var batchPorts = new HashSet<GridCoord3D>();
+            foreach (var n in currentBatch)
+            {
+                batchPorts.Add(n.SourcePort.ExternalNeighborCell);
+                batchPorts.Add(n.TargetPort.ExternalNeighborCell);
+            }
+            // Protege a saída imediata de todas as rotas de suprimento ainda pendentes.
+            foreach (var pending in pendingNets)
+            {
+                var exitCell = pending.SourcePort.ExternalNeighborCell;
+                if (!batchPorts.Contains(exitCell) && lockedCells.Add(exitCell))
+                    addedGuards.Add(exitCell);
+            }
+            // Protege as faixas de aterrissagem de extratores em cânion de largura 1 (queda dy=1).
+            var canyonDrops = new List<(GridCoord3D Landing, GridCoord3D Partner, Direction3D OutFace)>();
+            foreach (var pending in pendingNets)
+            {
+                if (!rawSources.Contains(pending.SourcePort.Key)) continue;
+                var exitCell = pending.SourcePort.ExternalNeighborCell;
+                var outFace = pending.SourcePort.WorldFace;
+                if (outFace.IsVertical() || IsCellNavigableOnLayout(exitCell.Step(outFace))) continue;
+                var landing = exitCell.Step(Direction3D.Down);
+                if (IsCellNavigableOnLayout(landing))
+                    canyonDrops.Add((landing, landing.Step(outFace.Opposite()), outFace));
+            }
+            foreach (var grp in canyonDrops.GroupBy(d => (
+                d.Landing.Y,
+                d.OutFace,
+                FixedCoord: d.OutFace is Direction3D.East or Direction3D.West ? d.Landing.X : d.Landing.Z)))
+            {
+                bool alongX = grp.Key.OutFace is Direction3D.East or Direction3D.West;
+                int minPerp = grp.Min(d => alongX ? d.Landing.Z : d.Landing.X);
+                int maxPerp = grp.Max(d => alongX ? d.Landing.Z : d.Landing.X);
+                var sample = grp.First();
+                int partnerFixed = alongX ? sample.Partner.X : sample.Partner.Z;
+                for (int perp = minPerp; perp <= maxPerp; perp++)
+                {
+                    var landCell = alongX
+                        ? new GridCoord3D(grp.Key.FixedCoord, grp.Key.Y, perp)
+                        : new GridCoord3D(perp, grp.Key.Y, grp.Key.FixedCoord);
+                    if (IsCellNavigableOnLayout(landCell) && !batchPorts.Contains(landCell) && lockedCells.Add(landCell))
+                        addedGuards.Add(landCell);
+                    var partCell = alongX
+                        ? new GridCoord3D(partnerFixed, grp.Key.Y, perp)
+                        : new GridCoord3D(perp, grp.Key.Y, partnerFixed);
+                    if (IsCellNavigableOnLayout(partCell) && !batchPorts.Contains(partCell) && lockedCells.Add(partCell))
+                        addedGuards.Add(partCell);
+                }
+            }
+            // Protege os corredores internos de extratores ainda não roteados, deixando bordas em Z abertas.
+            var plotBounds = current.Space.OverallBounds;
+            int safeZMin = plotBounds.Min.Z + 2;
+            int safeZMax = plotBounds.MaxExclusive.Z - 3;
+            var lowerExtCols = pendingNets
+                .Where(n => rawSources.Contains(n.SourcePort.Key))
+                .GroupBy(n => (n.SourcePort.ExternalNeighborCell.X, n.SourcePort.ExternalNeighborCell.Y));
+            foreach (var col in lowerExtCols)
+            {
+                int zStart = System.Math.Max(safeZMin, col.Min(n => n.SourcePort.ExternalNeighborCell.Z));
+                int zEnd = System.Math.Min(safeZMax, col.Max(n => n.SourcePort.ExternalNeighborCell.Z));
+                for (int z = zStart; z <= zEnd; z++)
+                {
+                    var guard = new GridCoord3D(col.Key.X, col.Key.Y, z);
+                    if (!batchPorts.Contains(guard) && lockedCells.Add(guard))
+                        addedGuards.Add(guard);
+                }
+            }
+        }
+
+        bool RouteSupplyZones(IReadOnlyList<SidePickupSupplyZone> zones, IReadOnlyDictionary<string, int> seededCycles)
+        {
+            var rawRecipeSet = catalog.Recipes.Values.Where(r => r.IsExtractionRecipe).Select(r => r.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            foreach (var zone in zones)
+            {
+                var zoneMachineIds = new HashSet<string>(zone.AssignedExtractorIds, StringComparer.OrdinalIgnoreCase)
+                {
+                    zone.Final0InstanceId,
+                    zone.Final1InstanceId
+                };
+                if (zone.Pre1InstanceId is not null) zoneMachineIds.Add(zone.Pre1InstanceId);
+
+                var zoneByRecipe = new Dictionary<string, IReadOnlyList<MachineInstance>>(StringComparer.OrdinalIgnoreCase);
+                foreach (var kv in placement.InstancesByRecipe)
+                {
+                    var filtered = kv.Value.Where(m => zoneMachineIds.Contains(m.InstanceId)).ToArray();
+                    if (filtered.Length > 0) zoneByRecipe[kv.Key] = filtered;
+                }
+
+                // Monta um subplano proporcional apenas para a zona atual (evita misturar 84 minas de 4 zonas!).
+                var f0 = (MachineInstance)current.Placeables[zone.Final0InstanceId];
+                var f1 = (MachineInstance)current.Placeables[zone.Final1InstanceId];
+                var p1 = zone.Pre1InstanceId is not null ? (MachineInstance)current.Placeables[zone.Pre1InstanceId] : null;
+                var extMachines = zone.AssignedExtractorIds.Select(id => (MachineInstance)current.Placeables[id]).ToArray();
+                int zExt0Count = extMachines.Count(m =>
+                    catalog.Recipes.TryGetValue(m.AssignedRecipeIds[0], out var r) &&
+                    r.Outputs.Keys.Any(o => catalog.Recipes[f0.AssignedRecipeIds[0]].Inputs.ContainsKey(o)));
+                int zExt1Count = extMachines.Length - zExt0Count;
+                double ratePerExt = extMachines.Length > 0
+                    ? extMachines.Select(m => catalog.Recipes[m.AssignedRecipeIds[0]].CyclesPerSecond(m.Definition, 1) *
+                        catalog.Recipes[m.AssignedRecipeIds[0]].Outputs.Values.Max()).First()
+                    : 0.2;
+
+                var zoneAllocs = new List<RecipeAllocation>();
+                void AddAlloc(string rId, string mId, int count, double cyclesPerSec)
+                {
+                    var rec = catalog.Recipes[rId];
+                    var ins = rec.Inputs.ToDictionary(kv => kv.Key, kv => kv.Value * cyclesPerSec, StringComparer.OrdinalIgnoreCase);
+                    var outs = rec.Outputs.ToDictionary(kv => kv.Key, kv => kv.Value * cyclesPerSec, StringComparer.OrdinalIgnoreCase);
+                    zoneAllocs.Add(new RecipeAllocation(rId, mId, count, count, cyclesPerSec, 0, 0, ins, outs));
+                }
+                foreach (var grp in extMachines.GroupBy(m => (R: m.AssignedRecipeIds[0], M: m.Definition.Id)))
+                    AddAlloc(grp.Key.R, grp.Key.M, grp.Count(), grp.Count() * catalog.Recipes[grp.Key.R].CyclesPerSecond(grp.First().Definition, 1));
+                AddAlloc(f0.AssignedRecipeIds[0], f0.Definition.Id, 1, System.Math.Max(1e-3, zExt0Count * ratePerExt));
+                if (p1 is not null)
+                {
+                    AddAlloc(p1.AssignedRecipeIds[0], p1.Definition.Id, 1, System.Math.Max(1e-3, zExt1Count * ratePerExt));
+                    AddAlloc(f1.AssignedRecipeIds[0], f1.Definition.Id, 1, System.Math.Max(1e-3, zExt1Count * ratePerExt));
+                }
+                else
+                {
+                    AddAlloc(f1.AssignedRecipeIds[0], f1.Definition.Id, 1, System.Math.Max(1e-3, zExt1Count * ratePerExt));
+                }
+
+                var emptyRates = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+                var zoneFlows = ProductionFlows.Build(zoneAllocs, emptyRates, emptyRates, emptyRates, 1e-9, null, catalog);
+                var zonePlan = new ProductionPlan(ProductionSolveStatus.Optimal, "zone", 0, zoneAllocs,
+                    emptyRates, new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase), emptyRates, emptyRates, zoneFlows, 0, 0, 0);
+
+                var (zNets, zNotes) = BuildRouteNets(catalog, zonePlan, zoneByRecipe, current.Space,
+                    options.MaxChannelRatePerCell, current, seededCycles, includeSurplus: false);
+                if (zNotes.Count > 0)
+                {
+                    OptimizationRunContext.Log($"SIDE_PICKUP_ZONE z={zone.ZoneIndex} notes={string.Join(" | ", zNotes.Take(2))}");
+                    return false;
+                }
+
+                // Ordena lotes da zona: intermediários (pre1->f1) primeiro, depois matérias-primas de andares mais altos
+                // (evita que o lote inferior sele a descida dos extratores superiores para seus processadores).
+                var zItemOrder = zNets
+                    .GroupBy(n => n.ItemId, StringComparer.OrdinalIgnoreCase)
+                    .OrderBy(g => g.All(n => rawSources.Contains(n.SourcePort.Key)) ? 1 : 0)
+                    .ThenByDescending(g => g.Average(n => n.SourcePort.WorldCell.Y))
+                    .ThenBy(g => g.Min(n => n.TargetPort.WorldCell.Y))
+                    .Select(g => g.Key)
+                    .ToArray();
+
+                // Protege saídas, corredores, quedas de cânion e portas horizontais de processadores das outras zonas pendentes.
+                var pendingOtherOutputs = new List<GridCoord3D>();
+                var zoneNetKeys = zNets.Select(n => n.SourcePort.ExternalNeighborCell).ToHashSet();
+                var plotBounds = current.Space.OverallBounds;
+                int safeZMin = plotBounds.Min.Z + 2;
+                int safeZMax = plotBounds.MaxExclusive.Z - 3;
+                bool IsNavigableHere(GridCoord3D c) =>
+                    current.Space.Contains(c) && !current.IsCellOccupiedByPlaceable(c) && !current.Space.IsCellOccupiedByAnchor(c);
+                var otherExtExitsByCol = new Dictionary<(int X, int Y), (int MinZ, int MaxZ)>();
+                var otherCanyonDrops = new List<(GridCoord3D Landing, GridCoord3D Partner, Direction3D OutFace)>();
+                foreach (var other in zones)
+                {
+                    if (other.ZoneIndex <= zone.ZoneIndex) continue;
+                    foreach (var extId in other.AssignedExtractorIds)
+                    {
+                        var ext = (MachineInstance)current.Placeables[extId];
+                        foreach (var p in ext.GetExternalPorts().Where(p => p.Definition.Direction != PortDirection.Input))
+                        {
+                            var air = p.ExternalNeighborCell;
+                            if (!zoneNetKeys.Contains(air) && lockedCells.Add(air))
+                                pendingOtherOutputs.Add(air);
+                            var colKey = (air.X, air.Y);
+                            if (otherExtExitsByCol.TryGetValue(colKey, out var span))
+                                otherExtExitsByCol[colKey] = (System.Math.Min(span.MinZ, air.Z), System.Math.Max(span.MaxZ, air.Z));
+                            else
+                                otherExtExitsByCol[colKey] = (air.Z, air.Z);
+                            if (!p.WorldFace.IsVertical() && !IsNavigableHere(air.Step(p.WorldFace)))
+                            {
+                                var landing = air.Step(Direction3D.Down);
+                                if (IsNavigableHere(landing))
+                                    otherCanyonDrops.Add((landing, landing.Step(p.WorldFace.Opposite()), p.WorldFace));
+                            }
+                        }
+                    }
+                    // Protege vizinhos de entrada horizontal dos processadores de zonas futuras.
+                    var otherProcs = new[] { other.Final0InstanceId, other.Final1InstanceId, other.Pre1InstanceId }
+                        .Where(id => id is not null)
+                        .Select(id => (MachineInstance)current.Placeables[id!]);
+                    foreach (var proc in otherProcs)
+                    {
+                        foreach (var p in proc.GetExternalPorts().Where(p => p.Definition.Direction != PortDirection.Output && !p.WorldFace.IsVertical()))
+                        {
+                            var nCell = p.ExternalNeighborCell;
+                            if (IsNavigableHere(nCell) && !zoneNetKeys.Contains(nCell) && !reservedBusCells.Contains(nCell) && lockedCells.Add(nCell))
+                                pendingOtherOutputs.Add(nCell);
+                        }
+                    }
+                }
+                foreach (var grp in otherCanyonDrops.GroupBy(d => (
+                    d.Landing.Y,
+                    d.OutFace,
+                    FixedCoord: d.OutFace is Direction3D.East or Direction3D.West ? d.Landing.X : d.Landing.Z)))
+                {
+                    bool alongX = grp.Key.OutFace is Direction3D.East or Direction3D.West;
+                    int minPerp = grp.Min(d => alongX ? d.Landing.Z : d.Landing.X);
+                    int maxPerp = grp.Max(d => alongX ? d.Landing.Z : d.Landing.X);
+                    var sample = grp.First();
+                    int partnerFixed = alongX ? sample.Partner.X : sample.Partner.Z;
+                    for (int perp = minPerp; perp <= maxPerp; perp++)
+                    {
+                        var landCell = alongX
+                            ? new GridCoord3D(grp.Key.FixedCoord, grp.Key.Y, perp)
+                            : new GridCoord3D(perp, grp.Key.Y, grp.Key.FixedCoord);
+                        if (IsNavigableHere(landCell) && !zoneNetKeys.Contains(landCell) && lockedCells.Add(landCell))
+                            pendingOtherOutputs.Add(landCell);
+                        var partCell = alongX
+                            ? new GridCoord3D(partnerFixed, grp.Key.Y, perp)
+                            : new GridCoord3D(perp, grp.Key.Y, partnerFixed);
+                        if (IsNavigableHere(partCell) && !zoneNetKeys.Contains(partCell) && lockedCells.Add(partCell))
+                            pendingOtherOutputs.Add(partCell);
+                    }
+                }
+                foreach (var (colKey, span) in otherExtExitsByCol)
+                {
+                    int zStart = System.Math.Max(safeZMin, span.MinZ);
+                    int zEnd = System.Math.Min(safeZMax, span.MaxZ);
+                    for (int z = zStart; z <= zEnd; z++)
+                    {
+                        var guard = new GridCoord3D(colKey.X, colKey.Y, z);
+                        if (!zoneNetKeys.Contains(guard) && lockedCells.Add(guard))
+                            pendingOtherOutputs.Add(guard);
+                    }
+                }
+
+                // Roteia item por item dentro da zona com prefixo único no NetId.
+                for (int bi = 0; bi < zItemOrder.Length; bi++)
+                {
+                    string item = zItemOrder[bi];
+                    var batch = zNets
+                        .Where(n => string.Equals(n.ItemId, item, StringComparison.OrdinalIgnoreCase))
+                        .Select(n => n with { NetId = $"z{zone.ZoneIndex}-{n.NetId}" })
+                        .ToArray();
+
+                    var addedGuards = new List<GridCoord3D>();
+                    var pendingSet = zItemOrder.Skip(bi + 1).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                    var pendingInZone = zNets.Where(n => pendingSet.Contains(n.ItemId)).ToArray();
+                    AddPendingSupplyGuards(batch, pendingInZone, addedGuards);
+                    // Protege vizinhos de entrada horizontal dos destinos pendentes desta zona.
+                    var batchTargets = batch
+                        .SelectMany(n => n.TargetPortOptions ?? [n.TargetPort])
+                        .Select(p => ownerByPortKey.GetValueOrDefault(p.Key))
+                        .Where(id => !string.IsNullOrEmpty(id))
+                        .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                    var batchAirCells = batch
+                        .SelectMany(n => (n.SourcePortOptions ?? [n.SourcePort]).Concat(n.TargetPortOptions ?? [n.TargetPort]))
+                        .Select(p => p.ExternalNeighborCell)
+                        .ToHashSet();
+                    var pendingTargetIds = pendingInZone
+                        .SelectMany(n => n.TargetPortOptions ?? [n.TargetPort])
+                        .Select(p => ownerByPortKey.GetValueOrDefault(p.Key))
+                        .Where(id => !string.IsNullOrEmpty(id) && !batchTargets.Contains(id!))
+                        .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                    foreach (var targetId in pendingTargetIds)
+                    {
+                        var proc = (MachineInstance)current.Placeables[targetId!];
+                        foreach (var p in proc.GetExternalPorts().Where(p => p.Definition.Direction != PortDirection.Output && !p.WorldFace.IsVertical()))
+                        {
+                            var nCell = p.ExternalNeighborCell;
+                            if (IsNavigableHere(nCell) && !batchAirCells.Contains(nCell) && !reservedBusCells.Contains(nCell) && lockedCells.Add(nCell))
+                                addedGuards.Add(nCell);
+                        }
+                    }
+                    bool ok = RouteBatch($"z{zone.ZoneIndex}-{item}", batch);
+                    foreach (var g in addedGuards) lockedCells.Remove(g);
+                    if (!ok)
+                    {
+                        foreach (var g in pendingOtherOutputs) lockedCells.Remove(g);
+                        return false;
+                    }
+                }
+                foreach (var g in pendingOtherOutputs) lockedCells.Remove(g);
+            }
+            return true;
+        }
+
+        bool RouteSupplies(IEnumerable<string> items, IReadOnlyDictionary<string, int>? seededCycles = null)
+        {
+            // A coleta estabelece o tamanho real das pilhas antes de distribuir aos buffers.
+            var remaining = items.ToList();
+            while (remaining.Count > 0)
+            {
+                string item = remaining[0];
+                remaining.RemoveAt(0);
+                var batch = nets.Where(net => net.ItemId == item && !sharedIds.Contains(net.NetId)).ToArray();
+                List<GridCoord3D>? addedGuards = null;
+                if (busPlan is not null && remaining.Count > 0)
+                {
+                    addedGuards = [];
+                    var pendingItems = new HashSet<string>(remaining, StringComparer.OrdinalIgnoreCase);
+                    var pendingNets = nets.Where(n => !sharedIds.Contains(n.NetId) && pendingItems.Contains(n.ItemId)).ToArray();
+                    AddPendingSupplyGuards(batch, pendingNets, addedGuards);
+                }
+                bool ok = RouteBatch(item, batch);
+                if (addedGuards is not null)
+                    foreach (var cell in addedGuards)
+                        lockedCells.Remove(cell);
+                if (!ok) return false;
+                var arrivals = EstimateCycles(catalog, placement.InstancesByRecipe, candidate, grouped, candidate.Routes.Values.ToArray());
+                if (seededCycles is { Count: > 0 })
+                {
+                    var remainingSet = new HashSet<string>(remaining, StringComparer.OrdinalIgnoreCase);
+                    foreach (var kv in seededCycles)
+                    {
+                        var rec = grouped.FirstOrDefault(r => string.Equals(r.Id, kv.Key, StringComparison.OrdinalIgnoreCase));
+                        string? inKey = rec?.Inputs.Single().Key;
+                        bool stillPending = inKey is not null && remainingSet.Any(p =>
+                            TagSet.MatchesReference(p, catalog.Items.GetValueOrDefault(p)?.Tags ?? TagSet.Empty, inKey));
+                        if (stillPending)
+                        {
+                            if (arrivals.GetValueOrDefault(kv.Key, 1) < kv.Value)
+                                arrivals[kv.Key] = kv.Value;
+                        }
+                        else if (arrivals.GetValueOrDefault(kv.Key, 1) < kv.Value)
+                        {
+                            OptimizationRunContext.Log($"SIDE_PICKUP_BUS seeded stack failed after input route recipe={kv.Key} expected={kv.Value} got={arrivals.GetValueOrDefault(kv.Key, 1)}");
+                            return false;
+                        }
+                    }
+                }
+                if (!arrivals.Any(pair => pair.Value != cycles.GetValueOrDefault(pair.Key, 1))) continue;
+                cycles = arrivals;
+                (nets, notes) = Pair(cycles);
+                if (notes.Count > 0) return false;
+                UpdateSharedLines();
+            }
+            return true;
+        }
+
+        void UpdateSharedLines()
+        {
+            groupedNets = FindSharedLines(nets);
+            sharedIds = groupedNets.SelectMany(group => group).Select(net => net.NetId).ToHashSet();
+        }
+
+        (List<RouteNetRequest> Nets, List<string> Notes) Pair(Dictionary<string, int> stackCycles) =>
+            BuildRouteNets(catalog, plan, placement.InstancesByRecipe, current.Space,
+                options.MaxChannelRatePerCell, current, stackCycles, includeSurplus: false);
+
+        RouteNetRequest[][] FindSharedLines(List<RouteNetRequest> paired) => paired.Where(net => buffers.ContainsKey(net.TargetPort.Key))
+            .GroupBy(net => (net.SourcePort.Key, net.ItemId, net.Package))
+            .Where(group => group.Count() >= 3).Select(group => group.ToArray()).ToArray();
+
+        RouteNetRequest[] GroupSaleLines(RouteNetRequest[] batch)
+        {
+            var first = batch[0];
+            var belts = registered.Where(piece => piece.ChannelId == first.EffectiveChannelId && piece.IsFlatHorizontal &&
+                piece.StackSize == 1 && piece.TakeUnitsPerVolume == 0 && !piece.IsJunctionOnly).ToArray();
+            if (batch.Length < 2 || belts.Length == 0) return batch;
+
+            var faces = salePorts.SelectMany(ports => ports
+                .Where(port => port.Definition.AllowsItem(PortDirection.Input, first.EffectiveChannelId, first.ItemId,
+                    first.ItemTags ?? TagSet.Empty))
+                .GroupBy(port => port.WorldFace).Select(face => face.ToArray())).ToList();
+            var allTargets = faces.SelectMany(face => face).ToArray();
+            var connections = new List<RouteNetRequest>(batch.Length);
+            var toRoute = new List<RouteNetRequest>(batch.Length);
+            foreach (var net in batch)
+            {
+                var outputs = net.SourcePortOptions ?? [net.SourcePort];
+                var direct = allTargets.Where(port => outputs.Any(output => output.IsDirectlyConnectedTo(port))).ToArray();
+                if (options.AllowDirectCoupling && direct.Length > 0)
+                    connections.Add(net with { TargetPort = direct[0], TargetPortOptions = direct });
+                else
+                    toRoute.Add(net);
+            }
+            if (toRoute.Count < 2) return batch;
+
+            bool alongX = toRoute.Max(net => net.SourcePort.WorldCell.X) - toRoute.Min(net => net.SourcePort.WorldCell.X) >=
+                toRoute.Max(net => net.SourcePort.WorldCell.Z) - toRoute.Min(net => net.SourcePort.WorldCell.Z);
+            var ordered = toRoute.OrderBy(net => alongX ? net.SourcePort.WorldCell.X : net.SourcePort.WorldCell.Z).ToArray();
+            var line = new List<RouteNetRequest>();
+            double loose = 0;
+            double packed = 0;
+            foreach (var net in ordered)
+            {
+                double looseRate = net.Package is null ? net.RequiredRatePerSecond : 0;
+                double packedRate = net.Package is null ? 0 : net.RequiredRatePerSecond;
+                if (line.Count > 0 && (loose + packed + looseRate + packedRate > options.GetChannelRateCap(first.EffectiveChannelId) + 1e-9 ||
+                    !belts.Any(belt => belt.SupportsRates(loose + looseRate, packed + packedRate))))
+                    FinishLine();
+                line.Add(net);
+                loose += looseRate;
+                packed += packedRate;
+            }
+            FinishLine();
+            return connections.ToArray();
+
+            void FinishLine()
+            {
+                // Uma face dá às rotas da linha um destino em comum e deixa outras faces livres para outra linha.
+                var face = faces.Where(ports => ports.Any(port => port.Definition.MaxRatePerSecond >= loose + packed))
+                    .MinBy(ports => line.Sum(net => ports.Min(port => Distance(net, port))));
+                if (face is null)
+                    connections.AddRange(line);
+                else
+                {
+                    faces.Remove(face);
+                    foreach (var net in line)
+                        connections.Add(net with { TargetPort = face.MinBy(port => Distance(net, port)), TargetPortOptions = face });
+                }
+                loose = packed = 0;
+                line.Clear();
+            }
+
+            int Distance(RouteNetRequest net, WorldPort port) => (net.SourcePortOptions ?? [net.SourcePort])
+                .Min(output => output.ExternalNeighborCell.ManhattanDistanceTo(port.ExternalNeighborCell));
+        }
+
+        RouteNetRequest AllowNearbySale(RouteNetRequest net)
+        {
+            if (!sales.Contains(net.TargetPort.Key)) return net;
+            var outputs = net.SourcePortOptions ?? [net.SourcePort];
+            var alternatives = salePorts.Select(ports => ports.Where(port => port.Definition.AllowsItem(
+                    PortDirection.Input, net.EffectiveChannelId, net.ItemId, net.ItemTags ?? TagSet.Empty))
+                .OrderByDescending(port => outputs.Any(output => output.IsDirectlyConnectedTo(port)))
+                .ThenBy(port => outputs.Min(output => output.ExternalNeighborCell.ManhattanDistanceTo(port.ExternalNeighborCell)))
+                .FirstOrDefault()).Where(port => port.Definition is not null);
+            return net with { TargetPortOptions = (net.TargetPortOptions ?? [net.TargetPort]).Concat(alternatives).Distinct().ToArray() };
+        }
+
+        bool RouteBatch(string name, IReadOnlyList<RouteNetRequest> batch, bool shortTrial = false)
+        {
+            bool isSalesBatch = batch.All(net => sales.Contains(net.TargetPort.Key));
+            var space = current.Space;
+            if (lockedCells.Count > 0)
+                space = new BuildSpace(space.AllowedRegions,
+                    space.BlockedRegions.Concat(lockedCells.Select(cell => new BoundingBox3D(cell, GridCoord3D.One))),
+                    space.FixedAnchors, space.Platforms);
+            var working = new FactoryLayout(space, current.Ruleset, current.Physics);
+            // Mantém todas as máquinas em working.Placeables para que o roteador enxergue portas reais
+            // nas checagens de prioridade FirstCompatible, proibindo apenas MachineBypass não participante.
+            foreach (var entity in current.Placeables.Values)
+                working.AddPlaceable(entity);
+            var batchOptions = isSalesBatch
+                ? lineOptions with { SameItemSharingDiscount = System.Math.Max(lineOptions.SameItemSharingDiscount, lineOptions.StepCost) }
+                : lineOptions;
+            if (busPlan is not null && !isSalesBatch)
+            {
+                var participatingMachines = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var net in batch)
+                {
+                    foreach (var port in (net.SourcePortOptions ?? [net.SourcePort]))
+                        if (ownerByPortKey.TryGetValue(port.Key, out var srcOwner))
+                            participatingMachines.Add(srcOwner);
+                    foreach (var port in (net.TargetPortOptions ?? [net.TargetPort]))
+                        if (ownerByPortKey.TryGetValue(port.Key, out var dstOwner))
+                            participatingMachines.Add(dstOwner);
+                }
+                var nonParticipatingMachines = current.Placeables.Values
+                    .OfType<MachineInstance>()
+                    .Where(m => !participatingMachines.Contains(m.InstanceId))
+                    .Select(m => m.InstanceId)
+                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                var reservedOrCommitted = new HashSet<GridCoord3D>(reservedBusCells);
+                reservedOrCommitted.UnionWith(committedTransportCells);
+                batchOptions = batchOptions with
+                {
+                    ForbiddenBypassMachineIds = nonParticipatingMachines,
+                    ReservedFutureTransportCells = reservedOrCommitted,
+                    DisableNegotiationFastFail = busPlan.SupplyZones is { Count: > 0 }
+                };
+            }
+            if (shortTrial)
+                batchOptions = batchOptions with { MaxNodeExpansionsPerNet = System.Math.Min(batchOptions.MaxNodeExpansionsPerNet, 12_000) };
+            var routing = router.RouteAll(working, batch, batchOptions);
+            OptimizationRunContext.Log($"SIDE_PICKUP_ROUTE {name} {routing.Routes.Count}/{batch.Count} failed={routing.FailedNetIds.Count} conflicts={routing.RemainingConflicts}");
+            if (!routing.CongestionResolved)
+            {
+                int logged = 0;
+                foreach (string id in routing.FailedNetIds.Take(2))
+                    if (PathFinder3DRouter.LastNetDiagnostics.TryGetValue(id, out string? diagnostic))
+                    {
+                        OptimizationRunContext.Log($"SIDE_PICKUP_ROUTE {id} {diagnostic}");
+                        logged++;
+                    }
+                if (logged == 0)
+                    foreach (var entry in PathFinder3DRouter.LastNetDiagnostics.Take(3))
+                        OptimizationRunContext.Log($"SIDE_PICKUP_ROUTE {entry.Key} {entry.Value}");
+                foreach (var conflict in PathFinder3DRouter.LastNetDiagnostics.Where(entry => entry.Key.StartsWith("CONFLICT@", StringComparison.Ordinal)).Take(2))
+                    OptimizationRunContext.Log($"SIDE_PICKUP_ROUTE {conflict.Key} {conflict.Value}");
+                return false;
+            }
+            foreach (var route in routing.Routes)
+            {
+                candidate.SetRoute(route);
+                foreach (var step in route.Cells)
+                {
+                    lockedCells.Add(step.Cell);
+                    committedTransportCells.Add(step.Cell);
+                    if (step.PieceId is { } id && step.PieceOrigin is { } origin && step.PieceHeading is { } heading &&
+                        pieceById.TryGetValue(id, out var piece))
+                    {
+                        var swept = piece.ProjectSweptCells(origin, heading);
+                        lockedCells.UnionWith(swept);
+                        committedTransportCells.UnionWith(swept);
+                    }
+                }
+                if (busPlan is not null && !isSalesBatch)
+                {
+                    // Protege saídas-irmãs prioritárias não utilizadas de peças FirstCompatible comprometidas
+                    // para impedir que lotes posteriores capturem prioridade de rotas anteriores.
+                    foreach (var inst in route.Cells
+                        .Where(c => c.PieceId is not null && c.PieceOrigin.HasValue && c.PieceHeading.HasValue && c.OutputIndex.HasValue)
+                        .DistinctBy(c => (c.PieceId, c.PieceOrigin, c.PieceHeading, c.OutputIndex)))
+                    {
+                        if (!pieceById.TryGetValue(inst.PieceId!, out var piece) ||
+                            piece.Connections is not { Distribution: OutputDistribution.FirstCompatible, Outputs.Count: > 1 } conn)
+                            continue;
+                        var origin = inst.PieceOrigin!.Value;
+                        var heading = inst.PieceHeading!.Value;
+                        int usedOutIdx = inst.OutputIndex!.Value;
+                        foreach (int hiIdx in TransportTopology.OrderTransportOutputs(candidate, piece, heading))
+                        {
+                            if (hiIdx == usedOutIdx) break;
+                            var hiOut = conn.Outputs[hiIdx];
+                            var hiCell = origin + TransportPieceDef.OrientOffset(hiOut.ExitCell, heading);
+                            var hiFace = TransportPieceDef.OrientFace(hiOut.Face, heading);
+                            var airCell = hiCell.Step(hiFace);
+                            if (!current.Space.Contains(airCell) ||
+                                current.IsCellOccupiedByPlaceable(airCell) ||
+                                current.Space.IsCellOccupiedByAnchor(airCell))
+                                continue;
+                            lockedCells.Add(airCell);
+                            if (current.Ruleset.SupportsFreefall && hiFace != Direction3D.Up &&
+                                hiOut.MaxDropSightHeight is int sight && sight > 0)
+                            {
+                                for (int dy = 1; dy <= sight; dy++)
+                                {
+                                    var dropCell = new GridCoord3D(airCell.X, airCell.Y - dy, airCell.Z);
+                                    if (!current.Space.Contains(dropCell) ||
+                                        current.IsCellOccupiedByPlaceable(dropCell) ||
+                                        current.Space.IsCellOccupiedByAnchor(dropCell))
+                                        break;
+                                    lockedCells.Add(dropCell);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return true;
+        }
     }
 
     public static (List<RouteNetRequest> Nets, List<string> Notes) BuildRouteNets(
@@ -487,7 +1420,8 @@ public static class FlowPortMatcher
                     ItemTags: itemTags,
                     Package: package,
                     SourcePortOptions: sourcePriorities.GetValueOrDefault(src),
-                    TargetPortOptions: targetOptions));
+                    TargetPortOptions: targetOptions,
+                    PreferPackedDelivery: catalog.Recipes.GetValueOrDefault(flow.TargetId)?.PreserveStacks == true));
             }
         }
 
@@ -537,7 +1471,8 @@ public static class FlowPortMatcher
                 return !machine.Definition.IsBypassInput(port.Definition.Id) && path?.BufferId == bufferId;
             }).ToArray();
 
-            if (sourcePriorities is not null && outputPortId is null && machine.Definition.OutputPriority.Count > 0)
+            if (sourcePriorities is not null && outputPortId is null && machine.Definition.OutputPriority.Count > 0 &&
+                machine.Definition.OutputDistribution == OutputDistribution.FirstCompatible)
             {
                 var ordered = TransportTopology.OrderMachineOutputs(layout, machine, ports)
                     .Where(port => port.Definition.AcceptsMultipleItems ||
@@ -691,5 +1626,537 @@ public static class FlowPortMatcher
         }
 
         return bays;
+    }
+
+    /// <summary>
+    /// Constrói deterministicamente um tronco guiado de barramento duplo com peças registradas do catálogo,
+    /// respeitando a ordem de prioridade das saídas (PreferLeftOutput / PreferRightOutput) e o empilhamento real.
+    /// </summary>
+    private static TransportRoute? TryBuildGuidedBusTrunk(
+        FactoryLayout layout,
+        FactoryCatalog catalog,
+        IReadOnlyList<TransportPieceDef> registered,
+        SidePickupTrunkSpec spec,
+        RouteNetRequest sampleNet,
+        double requiredRate,
+        HashSet<GridCoord3D> lockedCells,
+        string? uniqueTrunkId = null)
+    {
+        var channelPieces = registered
+            .Where(p => p.ChannelId == sampleNet.EffectiveChannelId && !p.IsTeleporter && !p.IsJunctionOnly &&
+                        p.TakeUnitsPerVolume == 0 && p.StackSize == 1 && p.Connections is { Outputs.Count: > 0 })
+            .ToArray();
+        var flatByLen = channelPieces
+            .Where(p => p.IsFlatHorizontal)
+            .GroupBy(p => p.SweptLocalCells.Max(c => c.X) - p.SweptLocalCells.Min(c => c.X) + 1)
+            .ToDictionary(g => g.Key, g => g.OrderBy(p => p.RoutingCost).First());
+        if (!flatByLen.TryGetValue(1, out var belt1)) return null;
+        flatByLen.TryGetValue(3, out var belt3);
+
+        var descRamp = channelPieces
+            .Where(p => !p.IsFlatHorizontal && p.BeltInputs.Count > 0 &&
+                        p.Connections!.Outputs.All(o => !o.Face.IsVertical() && o.Cell.Y == 0))
+            .OrderBy(p => p.SweptLocalCells.Count)
+            .FirstOrDefault();
+
+        var stackPacer = registered
+            .Where(p => p.ChannelId == sampleNet.EffectiveChannelId && !p.IsTeleporter && !p.IsJunctionOnly &&
+                        p.TakeUnitsPerVolume == 0 && p.StackSize > 1 && p.Connections is { Outputs.Count: > 0 })
+            .OrderBy(p => p.SweptLocalCells.Count)
+            .ThenBy(p => p.RoutingCost)
+            .FirstOrDefault();
+        int stackLen = stackPacer is null ? 0
+            : stackPacer.SweptLocalCells.Max(c => c.X) - stackPacer.SweptLocalCells.Min(c => c.X) + 1;
+        int stackW = stackPacer is null ? 0
+            : stackPacer.SweptLocalCells.Max(c => c.Z) - stackPacer.SweptLocalCells.Min(c => c.Z) + 1;
+        int stackH = stackPacer is null ? 0
+            : stackPacer.SweptLocalCells.Max(c => c.Y) - stackPacer.SweptLocalCells.Min(c => c.Y) + 1;
+
+        int unitsPerVolume = sampleNet.SourceUnitsPerVolume;
+        var package = sampleNet.Package;
+        double volumeRate = package is not null && catalog.Items.GetValueOrDefault(sampleNet.ItemId)?.Package is null
+            ? requiredRate
+            : requiredRate;
+        var cells = new List<TransportCell>();
+        var usedCells = new HashSet<GridCoord3D>();
+        double totalCost = 0.0;
+
+        bool IsCellFree(GridCoord3D cell) =>
+            layout.Space.Contains(cell) &&
+            !layout.IsCellOccupiedByPlaceable(cell) &&
+            !layout.Space.IsCellOccupiedByAnchor(cell) &&
+            !lockedCells.Contains(cell) &&
+            !usedCells.Contains(cell);
+
+        bool TryFindOriginForBox(TransportPieceDef piece, Direction3D heading, BoundingBox3D targetBox, out GridCoord3D origin)
+        {
+            origin = default;
+            var minLocal = new GridCoord3D(
+                piece.SweptLocalCells.Min(c => c.X),
+                piece.SweptLocalCells.Min(c => c.Y),
+                piece.SweptLocalCells.Min(c => c.Z));
+            var sampleWorld = piece.ProjectSweptCells(GridCoord3D.Zero, heading);
+            var minSample = new GridCoord3D(
+                sampleWorld.Min(c => c.X),
+                sampleWorld.Min(c => c.Y),
+                sampleWorld.Min(c => c.Z));
+            var sizeSample = new GridCoord3D(
+                sampleWorld.Max(c => c.X) - minSample.X + 1,
+                sampleWorld.Max(c => c.Y) - minSample.Y + 1,
+                sampleWorld.Max(c => c.Z) - minSample.Z + 1);
+            if (sizeSample != targetBox.Size) return false;
+            origin = targetBox.Min - minSample;
+            var swept = piece.ProjectSweptCells(origin, heading);
+            return swept.All(c => targetBox.Contains(c) && IsCellFree(c));
+        }
+
+        bool AppendPiece(TransportPieceDef piece, Direction3D heading, BoundingBox3D box,
+            GridCoord3D entryCell, Direction3D entryDir, out WorldPort exitPort)
+        {
+            exitPort = default;
+            if (!TryFindOriginForBox(piece, heading, box, out var origin))
+            {
+                OptimizationRunContext.Log($"SIDE_PICKUP_BUS blocked piece={piece.Id} h={heading} box={box}");
+                return false;
+            }
+            if (!piece.AcceptsInputAt(origin, heading, entryCell, entryDir.Opposite(), requireBelt: false))
+            {
+                OptimizationRunContext.Log($"SIDE_PICKUP_BUS bad entry piece={piece.Id} h={heading} origin={origin} entry={entryCell} dir={entryDir}");
+                return false;
+            }
+            var ordered = TransportTopology.OrderTransportOutputs(layout, piece, heading).ToArray();
+            int outIdx = ordered[0];
+            var outDef = piece.Connections!.Outputs[outIdx];
+            var outWorldCell = origin + TransportPieceDef.OrientOffset(outDef.Cell, heading);
+            var outWorldFace = TransportPieceDef.OrientFace(outDef.Face, heading);
+            var swept = piece.ProjectSweptCells(origin, heading);
+            foreach (var c in swept.OrderBy(c => c == outWorldCell))
+            {
+                cells.Add(new TransportCell(c, entryDir, outWorldFace, piece.Channel, piece.SegmentKind,
+                    piece.Id, piece.CustomChannelId, origin, piece.ObjectCount, heading, outIdx,
+                    entryCell, entryDir, UnitsPerVolume: unitsPerVolume));
+                usedCells.Add(c);
+            }
+            totalCost += piece.RoutingCost;
+            exitPort = new WorldPort(new PortDef("out", outDef.Cell, outDef.Face, PortDirection.Output, piece.Channel,
+                customChannelId: piece.CustomChannelId), outWorldCell, outWorldFace);
+            return true;
+        }
+
+        bool AppendFreefall(GridCoord3D startAir, int endY, Direction3D incomingDir)
+        {
+            for (int y = startAir.Y; y >= endY; y--)
+            {
+                var air = new GridCoord3D(startAir.X, y, startAir.Z);
+                if (!IsCellFree(air))
+                {
+                    OptimizationRunContext.Log($"SIDE_PICKUP_BUS blocked drop air={air}");
+                    return false;
+                }
+                cells.Add(new TransportCell(air, y == startAir.Y ? incomingDir : Direction3D.Down, Direction3D.Down, sampleNet.Channel,
+                    TransportSegmentKind.FreefallDrop, PieceId: null, CustomChannelId: sampleNet.CustomChannelId,
+                    UnitsPerVolume: unitsPerVolume));
+                usedCells.Add(air);
+            }
+            totalCost += (startAir.Y - endY + 1) * 0.5;
+            return true;
+        }
+
+        bool AppendFlatRun(int startCoord, int endCoord, bool alongX, int fixedOther, int y,
+            Direction3D heading, GridCoord3D firstEntryCell, Direction3D firstEntryDir,
+            out WorldPort lastExit, bool forceFirstLen1 = false)
+        {
+            lastExit = default;
+            int dir = endCoord >= startCoord ? 1 : -1;
+            int cur = startCoord;
+            int remaining = System.Math.Abs(endCoord - startCoord) + 1;
+            var entryCell = firstEntryCell;
+            var entryDir = firstEntryDir;
+            bool first = true;
+            while (remaining > 0)
+            {
+                bool use3 = !forceFirstLen1 && belt3 is not null && remaining >= 3;
+                if (first && forceFirstLen1) first = false;
+                else first = false;
+                var piece = use3 ? belt3! : belt1;
+                int len = use3 ? 3 : 1;
+                int minC = dir > 0 ? cur : cur - len + 1;
+                var box = alongX
+                    ? new BoundingBox3D(new GridCoord3D(minC, y, fixedOther), new GridCoord3D(len, 1, 2))
+                    : new BoundingBox3D(new GridCoord3D(fixedOther, y, minC), new GridCoord3D(2, 1, len));
+                if (!AppendPiece(piece, heading, box, entryCell, entryDir, out lastExit))
+                    return false;
+                remaining -= len;
+                cur += dir * len;
+                entryCell = lastExit.ExternalNeighborCell;
+                entryDir = lastExit.WorldFace;
+                forceFirstLen1 = false;
+            }
+            return true;
+        }
+
+        // Seleciona a saída prioritária do produtor.
+        var prodOutputs = TransportTopology.OrderMachineOutputs(layout, spec.Producer, spec.Producer.GetExternalPorts())
+            .Where(p => p.Definition.Direction != PortDirection.Input && p.Definition.ChannelId == sampleNet.EffectiveChannelId)
+            .ToArray();
+        if (prodOutputs.Length == 0) return null;
+        var sourcePort = prodOutputs[0];
+        int spineWidth = spec.SpineZMax - spec.SpineZMin + 1;
+        if (spineWidth != 2) return null;
+
+        bool exitNorth = spec.ProducerExitHeading == Direction3D.North;
+        bool spineEast = spec.SpineHeading == Direction3D.East;
+        string trunkNetId = uniqueTrunkId ?? $"trunk-{sampleNet.NetId}";
+
+        WorldPort spineEntryExit;
+        bool TryAppendVerticalHead(int zStart, int zEnd, int outMinX, int y, WorldPort srcPort, out WorldPort vertExit)
+        {
+            int spanZ = System.Math.Abs(zEnd - zStart) + 1;
+            var exitHeading = exitNorth ? Direction3D.North : Direction3D.South;
+            if (spec.PreferStackPacer && stackPacer is not null && stackW == spineWidth && spanZ >= stackLen)
+            {
+                int boxMinZ = exitNorth ? zStart - stackLen + 1 : zStart;
+                var pacerBox = new BoundingBox3D(new GridCoord3D(outMinX, y, boxMinZ),
+                    new GridCoord3D(spineWidth, stackH, stackLen));
+                if (!AppendPiece(stackPacer, exitHeading, pacerBox,
+                        srcPort.ExternalNeighborCell, srcPort.WorldFace, out var pacerExit))
+                {
+                    vertExit = default;
+                    return false;
+                }
+                unitsPerVolume = System.Math.Max(unitsPerVolume, stackPacer.StackSize);
+                if (spanZ == stackLen)
+                {
+                    if (pacerExit.WorldCell.Y > y)
+                    {
+                        var drop = pacerExit.ExternalNeighborCell;
+                        if (!AppendFreefall(drop, y + 1, pacerExit.WorldFace))
+                        {
+                            vertExit = default;
+                            return false;
+                        }
+                        vertExit = new WorldPort(new PortDef("out", GridCoord3D.Zero, Direction3D.Down, PortDirection.Output,
+                            sampleNet.Channel, customChannelId: sampleNet.CustomChannelId),
+                            new GridCoord3D(drop.X, y + 1, drop.Z), Direction3D.Down);
+                        return true;
+                    }
+                    vertExit = pacerExit;
+                    return true;
+                }
+                int nextZ = exitNorth ? zStart - stackLen : zStart + stackLen;
+                if (pacerExit.WorldCell.Y > y)
+                {
+                    var drop = pacerExit.ExternalNeighborCell;
+                    if (!AppendFreefall(drop, y + 1, pacerExit.WorldFace))
+                    {
+                        vertExit = default;
+                        return false;
+                    }
+                    return AppendFlatRun(nextZ, zEnd, alongX: false, fixedOther: outMinX, y: y,
+                        heading: exitHeading, firstEntryCell: new GridCoord3D(drop.X, y, drop.Z),
+                        firstEntryDir: Direction3D.Down, out vertExit, forceFirstLen1: true);
+                }
+                return AppendFlatRun(nextZ, zEnd, alongX: false, fixedOther: outMinX, y: y,
+                    heading: exitHeading, firstEntryCell: pacerExit.ExternalNeighborCell,
+                    firstEntryDir: pacerExit.WorldFace, out vertExit, forceFirstLen1: true);
+            }
+            return AppendFlatRun(zStart, zEnd, alongX: false, fixedOther: outMinX, y: y,
+                heading: exitHeading, firstEntryCell: srcPort.ExternalNeighborCell,
+                firstEntryDir: srcPort.WorldFace, out vertExit);
+        }
+
+        if (spec.HighStageProducerDropStart is null)
+        {
+            // Tronco inferior (Item0): sai verticalmente até a espinha, curva em direção à coluna de queda, cai até SpineY.
+            int vertStartZ = sourcePort.ExternalNeighborCell.Z;
+            int vertEndZ = exitNorth ? spec.SpineZMax + 1 : spec.SpineZMin - 1;
+            int outMinX = System.Math.Min(sourcePort.WorldCell.X, prodOutputs.Length > 1 ? prodOutputs[1].WorldCell.X : sourcePort.WorldCell.X);
+            WorldPort turnExit;
+            if (spec.OverflowConsumer is not null && spec.OverflowBeltX < outMinX && !exitNorth && vertEndZ - 2 >= vertStartZ)
+            {
+                if (!TryAppendVerticalHead(vertStartZ, vertEndZ - 2, outMinX, spec.UpperDropY, sourcePort, out var southExit))
+                    return null;
+                if (!AppendFlatRun(vertEndZ - 1, vertEndZ, alongX: false, fixedOther: spec.OverflowBeltX, y: spec.UpperDropY,
+                        heading: Direction3D.South, firstEntryCell: southExit.ExternalNeighborCell,
+                        firstEntryDir: southExit.WorldFace, out var shiftSouthExit, forceFirstLen1: true))
+                    return null;
+                if (!AppendFlatRun(spec.OverflowBeltX, spec.UpperDropX - 1, alongX: true, fixedOther: spec.SpineZMin, y: spec.UpperDropY,
+                        heading: Direction3D.East, firstEntryCell: shiftSouthExit.ExternalNeighborCell,
+                        firstEntryDir: shiftSouthExit.WorldFace, out turnExit, forceFirstLen1: true))
+                    return null;
+            }
+            else
+            {
+                if (!TryAppendVerticalHead(vertStartZ, vertEndZ, outMinX, spec.UpperDropY, sourcePort, out var vertExit))
+                    return null;
+
+                // Se a coluna de queda fica a Leste do produtor, desloca para Leste (ex.: Bus 1W/2/3);
+                // se fica a Oeste, desloca para Oeste (ex.: Bus 1E).
+                bool moveEastToDrop = spec.UpperDropX > outMinX + 1;
+                int xStart = vertExit.ExternalNeighborCell.X;
+                int xEnd = moveEastToDrop ? spec.UpperDropX - 1 : spec.UpperDropX + 1;
+                var hDir = moveEastToDrop ? Direction3D.East : Direction3D.West;
+                if (!AppendFlatRun(xStart, xEnd, alongX: true, fixedOther: spec.SpineZMin, y: spec.UpperDropY,
+                        heading: hDir, firstEntryCell: vertExit.ExternalNeighborCell,
+                        firstEntryDir: vertExit.WorldFace, out turnExit, forceFirstLen1: true))
+                    return null;
+            }
+
+            var dropStart = turnExit.ExternalNeighborCell;
+            if (!AppendFreefall(dropStart, spec.SpineY + 1, turnExit.WorldFace)) return null;
+
+            if (!AppendFlatRun(spec.SpineStartX, spec.SpineEndX, alongX: true, fixedOther: spec.SpineZMin, y: spec.SpineY,
+                    heading: spec.SpineHeading, firstEntryCell: new GridCoord3D(dropStart.X, spec.SpineY, dropStart.Z),
+                    firstEntryDir: Direction3D.Down, out spineEntryExit, forceFirstLen1: true))
+                return null;
+        }
+        else
+        {
+            // Tronco superior (Item1): sai em Y=final1Y, desloca horizontalmente até UpperDropX e cai para SpineY.
+            int upperY = spec.HighStageProducerDropStart.Value.Y;
+            int vertStartZ = sourcePort.ExternalNeighborCell.Z;
+            if (spec.OverflowConsumer is not null && !exitNorth && !spineEast && upperY >= spec.UpperDropY + 2 &&
+                spec.OverflowBeltX > spec.UpperDropX + 1 &&
+                spec.PreferStackPacer && stackPacer is not null && stackW == spineWidth && stackH >= 2 &&
+                vertStartZ < spec.SpineZMin && spec.SpineZMin - vertStartZ >= stackLen + 1)
+            {
+                int outMinX = System.Math.Min(sourcePort.WorldCell.X, prodOutputs.Length > 1 ? prodOutputs[1].WorldCell.X : sourcePort.WorldCell.X);
+                var pacerBox = new BoundingBox3D(new GridCoord3D(outMinX, upperY, vertStartZ),
+                    new GridCoord3D(spineWidth, stackH, stackLen));
+                if (!AppendPiece(stackPacer, Direction3D.South, pacerBox,
+                        sourcePort.ExternalNeighborCell, sourcePort.WorldFace, out var pacerExit))
+                    return null;
+                unitsPerVolume = System.Math.Max(unitsPerVolume, stackPacer.StackSize);
+                if (pacerExit.WorldCell.Y <= upperY) return null;
+                int pacerY = pacerExit.WorldCell.Y;
+
+                if (!AppendFlatRun(vertStartZ + stackLen, spec.SpineZMin - 1, alongX: false, fixedOther: outMinX, y: pacerY,
+                        heading: Direction3D.South, firstEntryCell: pacerExit.ExternalNeighborCell,
+                        firstEntryDir: pacerExit.WorldFace, out var southExit, forceFirstLen1: true))
+                    return null;
+
+                if (!AppendFlatRun(outMinX, spec.OverflowBeltX - 1, alongX: true, fixedOther: spec.SpineZMin, y: pacerY,
+                        heading: Direction3D.East, firstEntryCell: southExit.ExternalNeighborCell,
+                        firstEntryDir: southExit.WorldFace, out var highExit, forceFirstLen1: true))
+                    return null;
+
+                var drop1 = highExit.ExternalNeighborCell;
+                int ovY = upperY;
+                if (!AppendFreefall(drop1, ovY + 1, highExit.WorldFace)) return null;
+
+                if (!AppendFlatRun(spec.OverflowBeltX, spec.UpperDropX + 1, alongX: true, fixedOther: spec.SpineZMin, y: ovY,
+                        heading: Direction3D.West, firstEntryCell: new GridCoord3D(drop1.X, ovY, drop1.Z),
+                        firstEntryDir: Direction3D.Down, out var ovExit, forceFirstLen1: true))
+                    return null;
+
+                var drop2 = ovExit.ExternalNeighborCell;
+                if (!AppendFreefall(drop2, spec.SpineY + 1, ovExit.WorldFace)) return null;
+
+                if (!AppendFlatRun(spec.SpineStartX, spec.SpineEndX, alongX: true, fixedOther: spec.SpineZMin, y: spec.SpineY,
+                        heading: spec.SpineHeading, firstEntryCell: new GridCoord3D(drop2.X, spec.SpineY, drop2.Z),
+                        firstEntryDir: Direction3D.Down, out spineEntryExit, forceFirstLen1: true))
+                    return null;
+            }
+            else if (spec.OverflowConsumer is null)
+            {
+                // Barramento limpo sem consumidor excedente: cai diretamente em UpperDropX para SpineY.
+                WorldPort highExit;
+                bool approachingSpine = exitNorth ? vertStartZ > spec.SpineZMax : vertStartZ < spec.SpineZMin;
+                if (approachingSpine)
+                {
+                    int outMinX = System.Math.Min(sourcePort.WorldCell.X, prodOutputs.Length > 1 ? prodOutputs[1].WorldCell.X : sourcePort.WorldCell.X);
+                    int vertEndZ = exitNorth ? spec.SpineZMax + 1 : spec.SpineZMin - 1;
+                    if (!TryAppendVerticalHead(vertStartZ, vertEndZ, outMinX, upperY, sourcePort, out var vertExit))
+                        return null;
+                    bool moveEastToDrop = spec.UpperDropX > outMinX + 1;
+                    int xStart = vertExit.ExternalNeighborCell.X;
+                    int xEnd = moveEastToDrop ? spec.UpperDropX - 1 : spec.UpperDropX + 1;
+                    var hDir = moveEastToDrop ? Direction3D.East : Direction3D.West;
+                    if (!AppendFlatRun(xStart, xEnd, alongX: true, fixedOther: spec.SpineZMin, y: upperY,
+                            heading: hDir, firstEntryCell: vertExit.ExternalNeighborCell,
+                            firstEntryDir: vertExit.WorldFace, out highExit, forceFirstLen1: true))
+                        return null;
+                }
+                else
+                {
+                    int upperXStart = spineEast ? sourcePort.WorldCell.X : (prodOutputs.Length > 1 ? System.Math.Max(sourcePort.WorldCell.X, prodOutputs[1].WorldCell.X) : sourcePort.WorldCell.X);
+                    int upperXEnd = spineEast ? spec.UpperDropX - 1 : spec.UpperDropX + 1;
+                    if (!AppendFlatRun(upperXStart, upperXEnd, alongX: true, fixedOther: spec.SpineZMin, y: upperY,
+                            heading: spineEast ? Direction3D.East : Direction3D.West,
+                            firstEntryCell: sourcePort.ExternalNeighborCell, firstEntryDir: sourcePort.WorldFace, out highExit))
+                        return null;
+                }
+
+                var dropDirect = highExit.ExternalNeighborCell;
+                if (!AppendFreefall(dropDirect, spec.SpineY + 1, highExit.WorldFace)) return null;
+
+                if (!AppendFlatRun(spec.SpineStartX, spec.SpineEndX, alongX: true, fixedOther: spec.SpineZMin, y: spec.SpineY,
+                        heading: spec.SpineHeading, firstEntryCell: new GridCoord3D(dropDirect.X, spec.SpineY, dropDirect.Z),
+                        firstEntryDir: Direction3D.Down, out spineEntryExit, forceFirstLen1: true))
+                    return null;
+            }
+            else
+            {
+                WorldPort highExit;
+                if (vertStartZ < spec.SpineZMin)
+                {
+                    int outMinX = System.Math.Min(sourcePort.WorldCell.X, prodOutputs.Length > 1 ? prodOutputs[1].WorldCell.X : sourcePort.WorldCell.X);
+                    if (!TryAppendVerticalHead(vertStartZ, spec.SpineZMin - 1, outMinX, upperY, sourcePort, out var southExit))
+                        return null;
+                    if (!AppendFlatRun(southExit.ExternalNeighborCell.X, spec.OverflowBeltX + 1, alongX: true, fixedOther: spec.SpineZMin, y: upperY,
+                            heading: Direction3D.West, firstEntryCell: southExit.ExternalNeighborCell,
+                            firstEntryDir: southExit.WorldFace, out highExit, forceFirstLen1: true))
+                        return null;
+                }
+                else
+                {
+                    int upperXStart = sourcePort.WorldCell.X;
+                    if (prodOutputs.Length > 1) upperXStart = System.Math.Max(upperXStart, prodOutputs[1].WorldCell.X);
+                    int upperXEnd = spec.OverflowBeltX + 1;
+                    if (!AppendFlatRun(upperXStart, upperXEnd, alongX: true, fixedOther: spec.SpineZMin, y: upperY,
+                            heading: Direction3D.West, firstEntryCell: sourcePort.ExternalNeighborCell,
+                            firstEntryDir: sourcePort.WorldFace, out highExit))
+                        return null;
+                }
+
+                var drop1 = highExit.ExternalNeighborCell;
+                if (!AppendFreefall(drop1, spec.UpperDropY + 1, highExit.WorldFace)) return null;
+
+                var ovBox = new BoundingBox3D(new GridCoord3D(spec.OverflowBeltX, spec.UpperDropY, spec.SpineZMin),
+                    new GridCoord3D(1, 1, 2));
+                if (!AppendPiece(belt1, Direction3D.West, ovBox,
+                        new GridCoord3D(drop1.X, spec.UpperDropY, drop1.Z), Direction3D.Down, out var ovExit))
+                    return null;
+
+                var drop2 = ovExit.ExternalNeighborCell;
+                if (!AppendFreefall(drop2, spec.SpineY + 1, ovExit.WorldFace)) return null;
+
+                if (!AppendFlatRun(spec.SpineStartX, spec.SpineEndX, alongX: true, fixedOther: spec.SpineZMin, y: spec.SpineY,
+                        heading: spec.SpineHeading, firstEntryCell: new GridCoord3D(drop2.X, spec.SpineY, drop2.Z),
+                        firstEntryDir: Direction3D.Down, out spineEntryExit, forceFirstLen1: true))
+                    return null;
+            }
+        }
+
+        // Curva da cauda na extremidade do barramento (Oeste ou Leste) até a porta da máquina-cauda.
+        var wantedTailFace = spec.TailOnNorthRow ? Direction3D.South : Direction3D.North;
+        var tailCandidates = spec.TailPorts.Where(p => p.WorldFace == wantedTailFace && p.Definition.IsBeltInput).ToArray();
+        if (tailCandidates.Length == 0)
+            tailCandidates = spec.TailPorts.Where(p => p.WorldFace == wantedTailFace).ToArray();
+        if (tailCandidates.Length == 0) return null;
+        int tailXMin = tailCandidates.Min(p => p.WorldCell.X);
+        int tailZ = spec.TailOnNorthRow
+            ? tailCandidates.Max(p => p.WorldCell.Z)
+            : tailCandidates.Min(p => p.WorldCell.Z);
+        int tailY = tailCandidates[0].WorldCell.Y;
+        int turnStartZ = spineEntryExit.ExternalNeighborCell.Z;
+        if (spec.TailOnNorthRow)
+        {
+            int northEndZ = tailZ + 1;
+            if (spec.SpineY == tailY)
+            {
+                // Tronco térreo virando reto para Norte até a máquina-cauda (zero rampa).
+                if (!AppendFlatRun(turnStartZ, northEndZ, alongX: false, fixedOther: tailXMin, y: spec.SpineY,
+                        heading: Direction3D.North, firstEntryCell: spineEntryExit.ExternalNeighborCell,
+                        firstEntryDir: spineEntryExit.WorldFace, out var northExitFlat, forceFirstLen1: true))
+                    return null;
+
+                var tailPortFlat = tailCandidates.FirstOrDefault(p => p.WorldCell == northExitFlat.ExternalNeighborCell && p.WorldFace == northExitFlat.WorldFace.Opposite());
+                if (tailPortFlat.Definition is null) tailPortFlat = tailCandidates[0];
+                return new TransportRoute(trunkNetId, sampleNet.ItemId, sampleNet.Channel, volumeRate,
+                    sourcePort, tailPortFlat, cells, totalCost, customChannelId: sampleNet.CustomChannelId, package: package);
+            }
+
+            if (descRamp is null) return null;
+            int rampLen = descRamp.SweptLocalCells.Max(c => c.X) - descRamp.SweptLocalCells.Min(c => c.X) + 1;
+            int rampH = descRamp.SweptLocalCells.Max(c => c.Y) - descRamp.SweptLocalCells.Min(c => c.Y) + 1;
+            int rampMinZ = tailZ + 1;
+            int rampEntryZ = rampMinZ + rampLen;
+            var entryToRamp = spineEntryExit;
+            if (turnStartZ != rampEntryZ)
+            {
+                // Caso a cauda fique deslocada em X (ex.: Bus 3 X=4..5), alinha na espinha antes de descer.
+                if (tailXMin > spec.SpineEndX && !spineEast)
+                {
+                    if (!AppendFlatRun(spec.SpineEndX - 1, tailXMin, alongX: true, fixedOther: spec.SpineZMin, y: spec.SpineY,
+                            heading: Direction3D.East, firstEntryCell: spineEntryExit.ExternalNeighborCell,
+                            firstEntryDir: spineEntryExit.WorldFace, out entryToRamp, forceFirstLen1: true))
+                        return null;
+                }
+                if (entryToRamp.ExternalNeighborCell.Z != rampMinZ + rampLen - 1)
+                {
+                    var rampOutFaceProbe = descRamp.Connections!.Outputs[0].Face;
+                    var rampHeadingProbe = Direction3D.East.RotateClockwiseY((int)Direction3D.North - (int)rampOutFaceProbe);
+                    var rampBoxProbe = new BoundingBox3D(new GridCoord3D(tailXMin, spec.SpineY - (rampH - 1), rampMinZ),
+                        new GridCoord3D(2, rampH, rampLen));
+                    if (!AppendPiece(descRamp, rampHeadingProbe, rampBoxProbe,
+                            entryToRamp.ExternalNeighborCell, entryToRamp.WorldFace, out var rampExitDirect))
+                        return null;
+                    var tpDirect = tailCandidates.FirstOrDefault(p => p.WorldCell == rampExitDirect.ExternalNeighborCell && p.WorldFace == rampExitDirect.WorldFace.Opposite());
+                    if (tpDirect.Definition is null) tpDirect = tailCandidates[0];
+                    return new TransportRoute(trunkNetId, sampleNet.ItemId, sampleNet.Channel, volumeRate,
+                        sourcePort, tpDirect, cells, totalCost, customChannelId: sampleNet.CustomChannelId, package: package);
+                }
+            }
+            if (!AppendFlatRun(turnStartZ, rampEntryZ, alongX: false, fixedOther: tailXMin, y: spec.SpineY,
+                    heading: Direction3D.North, firstEntryCell: spineEntryExit.ExternalNeighborCell,
+                    firstEntryDir: spineEntryExit.WorldFace, out var northExit, forceFirstLen1: true))
+                return null;
+
+            var rampOutFace = descRamp.Connections!.Outputs[0].Face;
+            var rampHeading = Direction3D.East.RotateClockwiseY((int)Direction3D.North - (int)rampOutFace);
+            var rampBox = new BoundingBox3D(new GridCoord3D(tailXMin, spec.SpineY - (rampH - 1), rampMinZ),
+                new GridCoord3D(2, rampH, rampLen));
+            if (!AppendPiece(descRamp, rampHeading, rampBox,
+                    northExit.ExternalNeighborCell, northExit.WorldFace, out var rampExit))
+                return null;
+
+            var tailPort = tailCandidates.FirstOrDefault(p => p.WorldCell == rampExit.ExternalNeighborCell && p.WorldFace == rampExit.WorldFace.Opposite());
+            if (tailPort.Definition is null) tailPort = tailCandidates[0];
+            return new TransportRoute(trunkNetId, sampleNet.ItemId, sampleNet.Channel, volumeRate,
+                sourcePort, tailPort, cells, totalCost, customChannelId: sampleNet.CustomChannelId, package: package);
+        }
+        else
+        {
+            int southEndZ = tailZ - 1;
+            bool needReturnU = spec.SpineY > tailY && (spineEast ? tailXMin < spec.SpineEndX : tailXMin > spec.SpineEndX);
+            if (needReturnU)
+            {
+                // Retorno em U elevado (Oeste->Leste ou espelho Leste->Oeste) para alimentar a 2ª entrada da cauda.
+                var drop1 = spineEntryExit.ExternalNeighborCell;
+                int midY = spec.SpineY - 1;
+                if (!AppendFreefall(drop1, midY + 1, spineEntryExit.WorldFace)) return null;
+
+                int returnEndX = spineEast ? tailXMin + 2 : tailXMin - 1;
+                var returnHeading = spineEast ? Direction3D.West : Direction3D.East;
+                if (!AppendFlatRun(drop1.X, returnEndX, alongX: true, fixedOther: drop1.Z, y: midY,
+                        heading: returnHeading, firstEntryCell: new GridCoord3D(drop1.X, midY, drop1.Z),
+                        firstEntryDir: Direction3D.Down, out var returnExit, forceFirstLen1: true))
+                    return null;
+
+                var drop2 = returnExit.ExternalNeighborCell;
+                if (!AppendFreefall(drop2, tailY + 1, returnExit.WorldFace)) return null;
+
+                if (!AppendFlatRun(drop2.Z, southEndZ, alongX: false, fixedOther: tailXMin, y: tailY,
+                        heading: Direction3D.South, firstEntryCell: new GridCoord3D(drop2.X, tailY, drop2.Z),
+                        firstEntryDir: Direction3D.Down, out var southTailExit))
+                    return null;
+
+                var tailPort = tailCandidates.FirstOrDefault(p => p.WorldCell == southTailExit.ExternalNeighborCell && p.WorldFace == southTailExit.WorldFace.Opposite());
+                if (tailPort.Definition is null) tailPort = tailCandidates[0];
+                return new TransportRoute(trunkNetId, sampleNet.ItemId, sampleNet.Channel, volumeRate,
+                    sourcePort, tailPort, cells, totalCost, customChannelId: sampleNet.CustomChannelId, package: package);
+            }
+
+            if (!AppendFlatRun(turnStartZ, southEndZ, alongX: false, fixedOther: tailXMin, y: spec.SpineY,
+                    heading: Direction3D.South, firstEntryCell: spineEntryExit.ExternalNeighborCell,
+                    firstEntryDir: spineEntryExit.WorldFace, out var southTailExitFlat, forceFirstLen1: true))
+                return null;
+
+            var tailPortFlat = tailCandidates.FirstOrDefault(p => p.WorldCell == southTailExitFlat.ExternalNeighborCell && p.WorldFace == southTailExitFlat.WorldFace.Opposite());
+            if (tailPortFlat.Definition is null) tailPortFlat = tailCandidates[0];
+            return new TransportRoute(trunkNetId, sampleNet.ItemId, sampleNet.Channel, volumeRate,
+                sourcePort, tailPortFlat, cells, totalCost, customChannelId: sampleNet.CustomChannelId, package: package);
+        }
     }
 }

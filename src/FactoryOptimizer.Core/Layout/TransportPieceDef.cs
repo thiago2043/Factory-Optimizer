@@ -11,8 +11,12 @@ namespace FactoryOptimizer.Core.Layout;
 public sealed class TransportPieceDef
 {
     private readonly HashSet<GridCoord3D> _occupiedCells;
+    private readonly Dictionary<(GridCoord3D Cell, Direction3D Face), TransportPort> _inputPortByKey = new();
+    private readonly HashSet<(GridCoord3D Cell, Direction3D Face)> _beltInputKeys = new();
+    private readonly HashSet<GridCoord3D> _declaredPortCells = new();
     public string Id { get; }
     public string DisplayName { get; }
+    public TagSet Tags { get; }
     public string? ColorHex { get; }
     public IReadOnlyDictionary<PaintTarget, string> Paint { get; }
     public int StackSize { get; }
@@ -39,6 +43,10 @@ public sealed class TransportPieceDef
     public bool AllowsTurns { get; }
     public TransportConnections? Connections { get; }
     public IReadOnlySet<TransportPort> LocalInputPorts { get; } = new HashSet<TransportPort>();
+    public IReadOnlySet<TransportPort> BeltInputs { get; } = new HashSet<TransportPort>();
+    internal int MaxDropReceiveBonus { get; }
+    internal int MaxInputHorizontalSight { get; } = 1;
+    internal int MaxOutputHorizontalSight { get; } = 1;
     public IReadOnlyList<Direction3D> AllowedHeadings { get; }
 
     public bool IsPurelyVertical => Connections is null && !IsTeleporter && ExitLocalOffset.X == 0 && ExitLocalOffset.Z == 0 && ExitLocalOffset.Y != 0;
@@ -46,7 +54,7 @@ public sealed class TransportPieceDef
     public bool IsSingleCellJunction => Connections is null && IsJunctionOnly && SweptLocalCells.Count == 1 && ExitLocalOffset == new GridCoord3D(1, 0, 0);
     internal bool IsFlatHorizontal => ExitLocalOffset.Y == 0
         && SegmentKind is not (TransportSegmentKind.RampOrLiftUp or TransportSegmentKind.RampOrLiftDown)
-        && (Connections is null || (Connections.Outputs.All(o => o.Cell.Y == 0 && !o.Face.IsVertical()) && SweptLocalCells.All(c => c.Y == 0)));
+        && (Connections is null || (Connections.Outputs.All(o => o.ExitCell.Y == 0 && !o.Face.IsVertical()) && SweptLocalCells.All(c => c.Y == 0)));
 
     public TransportPieceDef(
         string id,
@@ -74,7 +82,8 @@ public sealed class TransportPieceDef
         int stackSize = 1,
         IEnumerable<VoxelPaint>? paint = null,
         int bufferCapacity = 0,
-        int takeUnitsPerVolume = 0)
+        int takeUnitsPerVolume = 0,
+        IEnumerable<string>? tags = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(id);
         ArgumentNullException.ThrowIfNull(sweptLocalCells);
@@ -123,19 +132,52 @@ StackSize = stackSize;
                 connections.Outputs.Select(port => (port.Cell, port.Face)).Distinct().Count() != connections.Outputs.Count ||
                 connections.Outputs.Any(port => !port.IsExternalTo(_occupiedCells)))
                 throw new ArgumentException("Cadastre saídas sem repetição em faces externas da peça.", nameof(connections));
-            if (connections.InputPorts?.Any(port => !port.IsExternalTo(_occupiedCells)) == true)
-                throw new ArgumentException("Cada entrada com coordenadas deve apontar para uma face externa da peça.", nameof(connections));
+            if (connections.Outputs.Any(p => p.MaxDropSightHeight is < 0 || p.MaxHorizontalSight is < 1 || p.DropReceiveBonus < 0 || _occupiedCells.Contains(p.ExitCell.Step(p.Face))) ||
+                connections.Outputs.Select(p => (p.ExitCell, p.Face)).Distinct().Count() != connections.Outputs.Count)
+                throw new ArgumentException("Confira a altura de queda, o alcance horizontal e as saídas deslocadas. Elas devem ser distintas e apontar para fora da peça.", nameof(connections));
+            if (connections.InputPorts?.Any(port => !_occupiedCells.Contains(port.Cell) || port.ExitOffset is not null || port.MaxHorizontalSight is < 1 || port.DropReceiveBonus < 0) == true)
+                throw new ArgumentException("Cada entrada com coordenadas deve estar em uma célula da hitbox e ter alcance/bônus válidos.", nameof(connections));
 
-            exitLocalOffset = connections.Outputs[0].Cell;
+            exitLocalOffset = connections.Outputs[0].ExitCell;
             Connections = connections with
             {
                 InputFaces = connections.InputFaces.Distinct().ToArray(),
                 Outputs = connections.Outputs.ToArray(),
-                InputPorts = connections.InputPorts?.Distinct().ToArray()
+                InputPorts = connections.InputPorts?.Distinct().ToArray(),
+                BeltInputs = connections.BeltInputs?.Distinct().ToArray()
             };
             LocalInputPorts = Connections.ResolveInputs(_occupiedCells);
+            foreach (var inputPort in LocalInputPorts)
+            {
+                var key = (inputPort.Cell, inputPort.Face);
+                // Caso haja entradas repetidas na mesma face (ex.: com e sem metadados), prefere a que tem alcance/bônus maior.
+                if (!_inputPortByKey.TryGetValue(key, out var existing) ||
+                    (inputPort.MaxHorizontalSight ?? 1) > (existing.MaxHorizontalSight ?? 1) ||
+                    inputPort.DropReceiveBonus > existing.DropReceiveBonus)
+                {
+                    _inputPortByKey[key] = inputPort;
+                }
+                _declaredPortCells.Add(inputPort.Cell);
+            }
+            foreach (var outPort in Connections.Outputs)
+                _declaredPortCells.Add(outPort.Cell);
+
+            var normalizedBelts = new HashSet<TransportPort>();
+            foreach (var beltPort in Connections.BeltInputs ?? [])
+            {
+                var key = (beltPort.Cell, beltPort.Face);
+                if (!_inputPortByKey.TryGetValue(key, out var matched))
+                    throw new ArgumentException("Marque como esteira somente faces de entrada da peça.", nameof(connections));
+                _beltInputKeys.Add(key);
+                normalizedBelts.Add(matched);
+            }
+            BeltInputs = normalizedBelts;
             if (LocalInputPorts.Count == 0)
                 throw new ArgumentException("Cadastre pelo menos uma entrada em uma face externa da peça.", nameof(connections));
+
+            MaxDropReceiveBonus = _inputPortByKey.Values.Select(p => p.DropReceiveBonus).DefaultIfEmpty(0).Max();
+            MaxInputHorizontalSight = _inputPortByKey.Values.Select(p => p.MaxHorizontalSight ?? 1).DefaultIfEmpty(1).Max();
+            MaxOutputHorizontalSight = Connections.Outputs.Select(p => p.MaxHorizontalSight ?? 1).DefaultIfEmpty(1).Max();
         }
         AllowedHeadings = allowedHeadings?.Distinct().ToArray() ?? Array.Empty<Direction3D>();
         if (AllowedHeadings.Any(direction => direction.IsVertical()))
@@ -143,6 +185,7 @@ StackSize = stackSize;
 
         Id = TagSet.NormalizeId(id);
         DisplayName = string.IsNullOrWhiteSpace(displayName) ? id.Trim() : displayName.Trim();
+        Tags = tags is null ? TagSet.Empty : new TagSet(tags);
         ColorHex = DisplayColor.Normalize(colorHex);
         Channel = channel;
         CustomChannelId = string.IsNullOrWhiteSpace(customChannelId) ? null : TagSet.NormalizeId(customChannelId);
@@ -211,11 +254,37 @@ StackSize = stackSize;
     public static Direction3D OrientFace(Direction3D face, Direction3D heading) =>
         face.RotateClockwiseY((int)heading - (int)Direction3D.East);
 
-    public bool AcceptsInputAt(GridCoord3D origin, Direction3D heading, GridCoord3D cell, Direction3D face)
+    public bool AcceptsInputAt(GridCoord3D origin, Direction3D heading, GridCoord3D cell, Direction3D face, bool requireBelt = false)
+        => InputDepthAt(origin, heading, cell, face, requireBelt).HasValue;
+
+    internal int? InputDepthAt(GridCoord3D origin, Direction3D heading, GridCoord3D cell, Direction3D face, bool requireBelt = false) =>
+        TryFindInputPort(origin, heading, cell, face, requireBelt, out int depth, out _) ? depth : null;
+
+    internal bool TryFindInputPort(GridCoord3D origin, Direction3D heading, GridCoord3D cell, Direction3D face,
+        bool requireBelt, out int depth, out TransportPort matchedPort)
     {
+        depth = 0;
+        matchedPort = default;
+        if (Connections is null || (requireBelt && _beltInputKeys.Count == 0)) return false;
         var inverse = Direction3D.East.RotateClockwiseY((int)Direction3D.East - (int)heading);
-        return LocalInputPorts.Contains(new TransportPort(OrientOffset(cell - origin, inverse), OrientFace(face, inverse)));
+        var local = OrientOffset(cell - origin, inverse);
+        var localFace = OrientFace(face, inverse);
+        for (int d = 0; _occupiedCells.Contains(local); d++, local = local.Step(localFace.Opposite()))
+        {
+            var key = (local, localFace);
+            if (_inputPortByKey.TryGetValue(key, out var candidate) && (!requireBelt || _beltInputKeys.Contains(key)))
+            {
+                depth = d;
+                matchedPort = candidate;
+                return true;
+            }
+        }
+        return false;
     }
+
+    internal bool IsBeltInputPort(TransportPort port) => _beltInputKeys.Contains((port.Cell, port.Face));
+
+    internal bool HasDeclaredPortAtLocal(GridCoord3D localCell) => _declaredPortCells.Contains(localCell);
 
     public TransportPort? GetUsedOutput(TransportCell segment)
     {
@@ -225,7 +294,7 @@ StackSize = stackSize;
 
         var port = Connections.Outputs[index];
         var cell = origin + OrientOffset(port.Cell, heading);
-        return cell == segment.Cell ? new TransportPort(cell, OrientFace(port.Face, heading)) : null;
+        return cell == segment.Cell ? new TransportPort(origin + OrientOffset(port.ExitCell, heading), OrientFace(port.Face, heading)) : null;
     }
 
     public bool OccupiesLocalCell(GridCoord3D cell) => _occupiedCells.Contains(cell);

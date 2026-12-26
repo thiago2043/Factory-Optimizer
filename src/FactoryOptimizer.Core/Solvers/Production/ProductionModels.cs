@@ -2,7 +2,7 @@ using FactoryOptimizer.Core.Domain;
 
 namespace FactoryOptimizer.Core.Solvers.Production;
 
-/// <summary>Status final do planejamento de produÃ§Ã£o.</summary>
+/// <summary>Status final do planejamento de produção.</summary>
 public enum ProductionSolveStatus
 {
     Optimal               = 0,
@@ -13,9 +13,9 @@ public enum ProductionSolveStatus
 }
 
 /// <summary>
-/// Value Object que parametriza a funÃ§Ã£o objetivo linear da fÃ¡brica.
-/// Todos os critÃ©rios sÃ£o combinados em uma minimizaÃ§Ã£o Ãºnica:
-/// Z = w_mach*MÃ¡quinas + w_area*Ãrea + w_power*Energia + w_rawCost*CustoMP + w_rawQty*QtdMP + w_surplus*Sobra - w_rev*ReceitaExtra
+/// Value Object que parametriza a função objetivo linear da fábrica.
+/// Todos os critérios são combinados em uma minimização única:
+/// Z = w_mach*Máquinas + w_area*Área + w_power*Energia + w_rawCost*CustoMP + w_rawQty*QtdMP + w_surplus*Sobra - w_rev*ReceitaExtra
 /// </summary>
 public sealed record ProductionObjective(
     string Name,
@@ -27,23 +27,23 @@ public sealed record ProductionObjective(
     double SurplusPenaltyWeight = 1e-6,
     double RevenueWeight        = 0.0)
 {
-    /// <summary>Minimiza o total de mÃ¡quinas (desempatando por menos matÃ©rias-primas e sobra).</summary>
+    /// <summary>Minimiza o total de máquinas (desempatando por menos matérias-primas e sobra).</summary>
     public static ProductionObjective MinimizeMachines() => new(
-        Name: "Menos MÃ¡quinas",
+        Name: "Menos Máquinas",
         MachineWeight: 1.0,
         FootprintAreaWeight: 1e-4,
         RawQuantityWeight: 1e-5,
         SurplusPenaltyWeight: 1e-6);
 
-    /// <summary>Minimiza a Ã¡rea ocupada no chÃ£o (ideal para plots apertadas).</summary>
+    /// <summary>Minimiza a área ocupada no chão (ideal para plots apertadas).</summary>
     public static ProductionObjective MinimizeFootprint() => new(
-        Name: "Menor Ãrea (Compacto)",
+        Name: "Menor Área (Compacto)",
         MachineWeight: 1e-3,
         FootprintAreaWeight: 1.0,
         RawQuantityWeight: 1e-5,
         SurplusPenaltyWeight: 1e-6);
 
-    /// <summary>Minimiza o consumo total de energia da fÃ¡brica.</summary>
+    /// <summary>Minimiza o consumo total de energia da fábrica.</summary>
     public static ProductionObjective MinimizePower() => new(
         Name: "Menor Energia",
         MachineWeight: 1e-3,
@@ -51,17 +51,17 @@ public sealed record ProductionObjective(
         RawQuantityWeight: 1e-5,
         SurplusPenaltyWeight: 1e-6);
 
-    /// <summary>Minimiza o custo monetÃ¡rio de matÃ©rias-primas consumidas.</summary>
+    /// <summary>Minimiza o custo monetário de matérias-primas consumidas.</summary>
     public static ProductionObjective MinimizeRawCost() => new(
-        Name: "Menor Custo de MatÃ©ria-Prima",
+        Name: "Menor Custo de Matéria-Prima",
         MachineWeight: 1e-4,
         RawCostWeight: 1.0,
         RawQuantityWeight: 1e-5,
         SurplusPenaltyWeight: 1e-6);
 
     /// <summary>
-    /// Maximiza o lucro lÃ­quido/s (Receita de vendas - Custo de MP - Custo de energia).
-    /// Requer limites de mÃ¡quinas, recursos ou Ã¡rea para ser limitado (bounded).
+    /// Maximiza o lucro líquido/s (Receita de vendas - Custo de MP - Custo de energia).
+    /// Requer limites de máquinas, recursos ou área para ser limitado (bounded).
     /// </summary>
     public static ProductionObjective MaximizeProfit(double energyCostPerUnit = 0.0) => new(
         Name: "Maior Lucro/s",
@@ -74,7 +74,7 @@ public sealed record ProductionObjective(
 }
 
 /// <summary>
-/// RequisiÃ§Ã£o encapsulada para o solver de produÃ§Ã£o.
+/// Requisição encapsulada para o solver de produção.
 /// </summary>
 public sealed record ProductionRequest
 {
@@ -108,7 +108,7 @@ public sealed record ProductionRequest
         bool allowExternalImportForAllItems = false)
     {
         if (globalSpeedBonus <= 0 || !double.IsFinite(globalSpeedBonus))
-            throw new ArgumentOutOfRangeException(nameof(globalSpeedBonus), "BÃ´nus de velocidade deve ser positivo.");
+            throw new ArgumentOutOfRangeException(nameof(globalSpeedBonus), "Bônus de velocidade deve ser positivo.");
 
         TargetRates = NormalizeNonNegativeMap(targetRates);
         Objective = objective ?? ProductionObjective.MinimizeMachines();
@@ -133,14 +133,14 @@ public sealed record ProductionRequest
         foreach (var (rawKey, val) in source)
         {
             if (val < 0 || !double.IsFinite(val))
-                throw new ArgumentOutOfRangeException(nameof(source), $"Valor invÃ¡lido para '{rawKey}': {val}.");
+                throw new ArgumentOutOfRangeException(nameof(source), $"Valor inválido para '{rawKey}': {val}.");
             dict[TagSet.NormalizeId(rawKey)] = val;
         }
         return dict;
     }
 }
 
-/// <summary>AlocaÃ§Ã£o Ã³tima calculada para um par (Receita, MÃ¡quina).</summary>
+/// <summary>Alocação ótima calculada para um par (Receita, Máquina).</summary>
 public sealed record RecipeAllocation(
     string RecipeId,
     string MachineId,
@@ -153,8 +153,8 @@ public sealed record RecipeAllocation(
     IReadOnlyDictionary<string, double> OutputRates);
 
 /// <summary>
-/// Aresta lÃ³gica de fluxo de material (quem produz -> quem consome).
-/// Alimenta diretamente as prÃ³ximas camadas (Agrupamento de MÃ³dulos, Posicionamento e Roteamento 3D).
+/// Aresta lógica de fluxo de material (quem produz -> quem consome).
+/// Alimenta diretamente as próximas camadas (Agrupamento de Módulos, Posicionamento e Roteamento 3D).
 /// </summary>
 public sealed record ItemFlowRequirement(
     string ItemId,
@@ -162,7 +162,7 @@ public sealed record ItemFlowRequirement(
     string TargetId,
     double RatePerSecond);
 
-/// <summary>Plano completo de produÃ§Ã£o com certificado de otimalidade do LP.</summary>
+/// <summary>Plano completo de produção com certificado de otimalidade do LP.</summary>
 public sealed class ProductionPlan
 {
     public ProductionSolveStatus Status { get; }

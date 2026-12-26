@@ -11,7 +11,7 @@ namespace FactoryOptimizer.Godot.UI;
 /// Aba dedicada a Física, Limites, Canais Customizados, Regiões da Plot (até 1000x256x1000),
 /// Múltiplas SellZones/Âncoras (Fixa, Auto-Posição com Tamanho Fixo ou Auto-Posição com Tamanho Variável) e Plataformas 3D.
 /// </summary>
-public sealed class PlotAndPhysicsTab
+public sealed partial class PlotAndPhysicsTab
 {
     private readonly FactorySession _session;
     private readonly Action<string> _reportError;
@@ -50,6 +50,7 @@ public sealed class PlotAndPhysicsTab
 
     private ItemList _anchorsList = null!;
     private LineEdit _ancNameEdit = null!;
+    private LineEdit _ancTagsEdit = null!;
     private OptionButton _ancKindOpt = null!;
     private OptionButton _ancPlacementModeOpt = null!;
     private SpinBox _ancX = null!;
@@ -66,6 +67,7 @@ public sealed class PlotAndPhysicsTab
     private SpinBox _ancMaxSY = null!;
     private SpinBox _ancMaxSZ = null!;
     private OptionButton _ancPortFaceOpt = null!;
+    private OptionButton _ancChannelOpt = null!;
     private CheckBox _ancAirCatchCheck = null!;
     private CheckBox _ancEdgePortsCheck = null!;
     private CheckBox _ancManualPorts = null!;
@@ -73,6 +75,7 @@ public sealed class PlotAndPhysicsTab
     private MachinePreviewStudio _anchorStudio = null!;
     private Label _anchorFaceCount = null!;
     private readonly List<PortDef> _anchorDraftPorts = [];
+    private readonly Dictionary<SpinBox, FormNumber> _numbers = new();
     private IReadOnlyList<GridCoord3D> _anchorPreviewCells = [];
     private GridCoord3D _anchorPreviewSize;
     private FixedAnchor? _loadedAnchor;
@@ -200,7 +203,13 @@ public sealed class PlotAndPhysicsTab
         box.AddChild(new HSeparator());
         box.AddChild(MakeTitle("3. TAMANHO & REGIÕES DA PLOT (ATÉ 1000×256×1000)"));
         _regionsList = MakeItemList(68, "Clique em uma região (ex.: Permitida #1) para editar posição e tamanho abaixo.");
-        _regionsList.ItemSelected += OnRegionSelected;
+        BindTerrainSelection(_regionsList, index =>
+        {
+            _blockedList.DeselectAll();
+            _selectedBlockedIndex = -1;
+            _selectedRegionIndex = index;
+            OnRegionSelected(index);
+        });
         box.AddChild(_regionsList);
 
         var minGrid = new GridContainer { Columns = 3, SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
@@ -221,7 +230,7 @@ public sealed class PlotAndPhysicsTab
 
         var regBtns1 = new GridContainer { Columns = 3, SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
         regBtns1.AddThemeConstantOverride("h_separation", 4);
-        regBtns1.AddChild(MakeBtn("Atualizar Reg.", UpdateSelectedRegionFromForm, "Redimensiona/move a região selecionada acima (ou a Região #1)."));
+        regBtns1.AddChild(MakeBtn("Atualizar regiões", UpdateSelectedRegionFromForm, "Aplica o deslocamento e as dimensões editadas às regiões ou aos bloqueios selecionados."));
         regBtns1.AddChild(MakeBtn("+ Nova Reg.", () => _session.AddAllowedRegion(ReadRegionBox()), "Soma um novo retângulo à plot (plots em L ou expansões)."));
         regBtns1.AddChild(MakeBtn("- Rem. Reg.", RemoveSelectedAllowedRegion, "Remove a região permitida selecionada."));
         box.AddChild(regBtns1);
@@ -234,23 +243,36 @@ public sealed class PlotAndPhysicsTab
         box.AddChild(regBtns2);
 
         _blockedList = MakeItemList(56, "Clique em uma zona bloqueada para selecionar e remover.");
-        _blockedList.ItemSelected += OnBlockedRegionSelected;
+        BindTerrainSelection(_blockedList, index =>
+        {
+            _regionsList.DeselectAll();
+            _selectedRegionIndex = -1;
+            OnBlockedRegionSelected(index);
+        });
         box.AddChild(_blockedList);
 
         // 4. Múltiplas SellZones / Âncoras (Fixa, Auto-Posição Fixo ou Auto-Posição Variável)
         box.AddChild(new HSeparator());
         box.AddChild(MakeTitle("4. SELL ZONES & ÂNCORAS (FIXA OU AUTO-OTIMIZADA)"));
         _anchorsList = MakeItemList(78, "Clique em qualquer SellZone/Âncora para editar abaixo ou no 3D.\nBadges: [Fixa], [Auto-Pos] ou [Auto-Var].");
-        _anchorsList.ItemSelected += OnAnchorSelected;
+        BindTerrainSelection(_anchorsList, index =>
+        {
+            if (index >= 0) OnAnchorSelected(index);
+            else { _selectedAnchorId = null; _session.SelectEntity(null); }
+        });
         box.AddChild(_anchorsList);
 
         var ancTop = new GridContainer { Columns = 2, SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
         ancTop.AddThemeConstantOverride("h_separation", 4);
         _ancNameEdit = MakeLineEdit("Nome (ex: Sell Zone 2)", "Nome exibido sobre a SellZone/Âncora no 3D.");
         _ancKindOpt = MakeEnumOption<FixedAnchorKind>("SellZone = recebe produtos finais | InputSource = fornece matéria-prima | Obstacle = pilar sólido.");
+        CatalogEditorTabs.DescribeOptions(_ancKindOpt, "Recebe produtos pelas portas cadastradas para venda.",
+            "Fornece insumos ao layout pelas portas de saída.", "Ocupa espaço no terreno como uma barreira física.");
         ancTop.AddChild(_ancNameEdit);
         ancTop.AddChild(_ancKindOpt);
         box.AddChild(ancTop);
+        _ancTagsEdit = MakeLineEdit("Tags da âncora (ex.: @venda)", "Use vírgulas para separar as tags usadas nas regras da fábrica.");
+        box.AddChild(_ancTagsEdit);
 
         _ancPlacementModeOpt = new OptionButton
         {
@@ -262,6 +284,10 @@ public sealed class PlotAndPhysicsTab
         _ancPlacementModeOpt.AddItem("Posição Fixa (Manual)");
         _ancPlacementModeOpt.AddItem("Otimizador Posiciona (Tam. Fixo)");
         _ancPlacementModeOpt.AddItem("Otimizador Posiciona + Tam. Variável");
+        CatalogEditorTabs.DescribeOptions(_ancPlacementModeOpt,
+            "Usa a posição, o tamanho e a orientação definidos no cadastro.",
+            "Permite ao otimizador buscar posição e orientação dentro da área, com o tamanho cadastrado.",
+            "Permite ao otimizador buscar posição, orientação e dimensões dentro dos limites definidos.");
         _ancPlacementModeOpt.ItemSelected += idx => UpdateVariableSizeVisibility((int)idx);
         box.AddChild(_ancPlacementModeOpt);
 
@@ -305,13 +331,20 @@ public sealed class PlotAndPhysicsTab
         var ancPortRow = new GridContainer { Columns = 2, SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
         ancPortRow.AddThemeConstantOverride("h_separation", 4);
         _ancPortFaceOpt = MakeEnumOption<Direction3D>("Face base onde as portas da SellZone ficam voltadas (o otimizador gira em 4 direções no modo Auto).");
+        CatalogEditorTabs.DescribeOptions(_ancPortFaceOpt, "Posiciona as portas geradas na face norte.",
+            "Posiciona as portas geradas na face leste.", "Posiciona as portas geradas na face sul.",
+            "Posiciona as portas geradas na face oeste.", "Posiciona as portas geradas na face superior.",
+            "Posiciona as portas geradas na face inferior.");
         _ancAirCatchCheck = new CheckBox { Text = "Captura no ar", TooltipText = "Permite que esta zona de venda capture itens em queda." };
         _ancEdgePortsCheck = new CheckBox { Text = "Portas borda", TooltipText = "Gera portas automaticamente em TODA a largura da face escolhida (recomendado para Tam. Variável).", ButtonPressed = true, FocusMode = Control.FocusModeEnum.None };
         box.AddChild(_ancPortFaceOpt);
+        _ancChannelOpt = new OptionButton { TooltipText = "Canal das portas da âncora." };
+        box.AddChild(_ancChannelOpt);
         ancPortRow.AddChild(_ancAirCatchCheck);
         ancPortRow.AddChild(_ancEdgePortsCheck);
         box.AddChild(ancPortRow);
-        _ancManualPorts = new CheckBox { Text = "Escolher faces de entrada", Name = "ChooseSellZoneFaces" };
+        _ancManualPorts = new CheckBox { Text = "Escolher faces de entrada", Name = "ChooseSellZoneFaces",
+            TooltipText = "Permite marcar na prévia as faces da Sell Zone que recebem itens. Desmarque para usar as portas geradas automaticamente." };
         box.AddChild(_ancManualPorts);
         _anchorFaceTools = new FoldableContainer { Name = "SellZoneFaceTools", Title = "Entradas em 3D", Folded = true };
         var anchorFaceContent = new VBoxContainer();
@@ -367,6 +400,7 @@ public sealed class PlotAndPhysicsTab
         box.AddChild(new HSeparator());
         box.AddChild(MakeTitle("5. PLATAFORMAS 3D (SUPORTE MULTI-ANDAR)"));
         _platformsList = MakeItemList(64, "Pisos elevados que sustentam máquinas em andares superiores deixando o andar de baixo livre.");
+        BindTerrainSelection(_platformsList, LoadPlatformSelection);
         box.AddChild(_platformsList);
 
         var platRow1 = new GridContainer { Columns = 3, SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
@@ -386,7 +420,8 @@ public sealed class PlotAndPhysicsTab
 
         var platBtns = new GridContainer { Columns = 2, SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
         platBtns.AddThemeConstantOverride("h_separation", 4);
-        platBtns.AddChild(MakeBtn("+ Add Plataforma", AddPlatformFromForm, "Cria um piso estrutural 3D na altura especificada."));
+        _platformSave = MakeBtn("+ Add Plataforma", AddPlatformFromForm, "Cria um piso ou aplica os campos alterados aos pisos selecionados.");
+        platBtns.AddChild(_platformSave);
         platBtns.AddChild(MakeBtn("- Rem. Plataforma", DeleteSelectedPlatform, "Remove a plataforma selecionada."));
         box.AddChild(platBtns);
 
@@ -403,45 +438,64 @@ public sealed class PlotAndPhysicsTab
     {
         if (_channelsList is null) return;
 
-        _gravitySpin.SetValueNoSignal(_session.Ruleset.Gravity > 0 ? _session.Ruleset.Gravity : 9.81);
-        _maxBallisticDropSpin.SetValueNoSignal(_session.Physics.MaxBallisticDropCells);
-        _launchSpeedSpin.SetValueNoSignal(_session.Physics.BallisticLaunchSpeed);
-        _launchAngleSpin.SetValueNoSignal(_session.Physics.BallisticLaunchAngleDegrees);
+        _numbers[_gravitySpin].Load(_session.Ruleset.Gravity > 0 ? _session.Ruleset.Gravity : 9.81);
+        _numbers[_maxBallisticDropSpin].Load(_session.Physics.MaxBallisticDropCells);
+        _numbers[_launchSpeedSpin].Load(_session.Physics.BallisticLaunchSpeed);
+        _numbers[_launchAngleSpin].Load(_session.Physics.BallisticLaunchAngleDegrees);
         _ballisticEnabledCheck.SetPressedNoSignal(_session.Physics.EnableBallisticArcs);
         _requireSupportCheck.SetPressedNoSignal(_session.Ruleset is Voxel3DRuleset { RequireGroundOrSupport: true });
         _freefallCheck.SetPressedNoSignal(_session.Ruleset.SupportsFreefall);
         _freefallCheck.Disabled = !_session.Ruleset.Is3D;
         _directCouplingCheck.SetPressedNoSignal(_session.Physics.AllowDirectCoupling);
-        _objectCapSpin.SetValueNoSignal(_session.Physics.MaxTotalObjects ?? 0);
-        _itemCapSpin.SetValueNoSignal(_session.Physics.MaxDroppedItems ?? 0);
-        _beltSpeedSpin.SetValueNoSignal(_session.Physics.BeltSpeedCellsPerSecond);
+        _numbers[_objectCapSpin].Load(_session.Physics.MaxTotalObjects ?? 0);
+        _numbers[_itemCapSpin].Load(_session.Physics.MaxDroppedItems ?? 0);
+        _numbers[_beltSpeedSpin].Load(_session.Physics.BeltSpeedCellsPerSecond);
         _sushiBeltsCheck.SetPressedNoSignal(_session.Physics.AllowMixedItemsOnLine);
         _backboardCheck.SetPressedNoSignal(_session.Physics.AllowBackboardFreefall);
 
+        string anchorChannel = _ancChannelOpt.Selected >= 0 ? _ancChannelOpt.GetItemMetadata(_ancChannelOpt.Selected).AsString() : "solid";
+        _ancChannelOpt.Clear();
         _channelsList.Clear();
         foreach (var ch in _session.Catalog.Channels.Values.OrderBy(c => c.IsBuiltIn ? 0 : 1).ThenBy(c => c.Id))
         {
             string flags = (ch.SupportsGravity ? " [Grav]" : "") + (ch.IsWireless ? " [Wire]" : "");
             int idx = _channelsList.AddItem($"{ch.DisplayName} ({ch.Id}) · {ch.ColorHex}{flags}");
             _channelsList.SetItemMetadata(idx, ch.Id);
+            int option = _ancChannelOpt.ItemCount;
+            _ancChannelOpt.AddItem(ch.DisplayName);
+            _ancChannelOpt.GetPopup().SetItemTooltip(option, ch.SupportsGravity
+                ? $"Usa o canal {ch.Id}, que pode receber itens por gravidade."
+                : $"Usa o canal {ch.Id}, que não usa gravidade.");
+            _ancChannelOpt.SetItemMetadata(option, ch.Id);
         }
 
+        SelectAnchorChannel(anchorChannel);
+
+        bool sameCatalog = ReferenceEquals(_terrainCatalog, _session.Catalog);
+        bool spaceChanged = !ReferenceEquals(_terrainSpace, _session.BuildSpace);
+        var regions = sameCatalog ? _regionsList.GetSelectedItems() : [];
+        var blocks = sameCatalog ? _blockedList.GetSelectedItems() : [];
+        var anchors = sameCatalog ? SelectedIds(_anchorsList) : [];
+        var platforms = sameCatalog ? SelectedIds(_platformsList) : [];
+        if (!sameCatalog) _selectedAnchorId = null;
+        _terrainCatalog = _session.Catalog;
+        _terrainSpace = _session.BuildSpace;
         _regionsList.Clear();
         for (int i = 0; i < _session.BuildSpace.AllowedRegions.Count; i++)
         {
             var b = _session.BuildSpace.AllowedRegions[i];
             _regionsList.AddItem($"Permitida #{i + 1}: {b.Min} -> tam {b.Size.X}x{b.Size.Y}x{b.Size.Z}");
         }
-        if (_selectedRegionIndex >= _session.BuildSpace.AllowedRegions.Count)
-            _selectedRegionIndex = -1;
-        if (_selectedRegionIndex >= 0)
-            _regionsList.Select(_selectedRegionIndex);
+        foreach (int index in regions.Where(index => index < _regionsList.ItemCount)) _regionsList.Select(index, false);
+        _selectedRegionIndex = _regionsList.GetSelectedItems().FirstOrDefault(-1);
+        if (spaceChanged) OnRegionSelected(_selectedRegionIndex);
 
         _blockedList.Clear();
         if (_session.BuildSpace.BlockedRegions.Count == 0)
         {
             _selectedBlockedIndex = -1;
-            _blockedList.AddItem("(Nenhuma zona bloqueada)");
+            int empty = _blockedList.AddItem("(Nenhuma zona bloqueada)");
+            _blockedList.SetItemSelectable(empty, false);
         }
         else
         {
@@ -450,10 +504,9 @@ public sealed class PlotAndPhysicsTab
                 var b = _session.BuildSpace.BlockedRegions[i];
                 _blockedList.AddItem($"Bloqueio #{i + 1}: {b.Min} -> tam {b.Size.X}x{b.Size.Y}x{b.Size.Z}");
             }
-            if (_selectedBlockedIndex >= _session.BuildSpace.BlockedRegions.Count)
-                _selectedBlockedIndex = _session.BuildSpace.BlockedRegions.Count - 1;
-            if (_selectedBlockedIndex >= 0)
-                _blockedList.Select(_selectedBlockedIndex);
+            foreach (int index in blocks.Where(index => index < _blockedList.ItemCount)) _blockedList.Select(index, false);
+            _selectedBlockedIndex = _blockedList.GetSelectedItems().FirstOrDefault(-1);
+            if (spaceChanged && _selectedBlockedIndex >= 0) OnBlockedRegionSelected(_selectedBlockedIndex);
         }
 
         if (!string.IsNullOrEmpty(_session.SelectedEntityId) &&
@@ -477,6 +530,7 @@ public sealed class PlotAndPhysicsTab
             string priceMark = a.PurchasePrice > 0 ? $" · ${CompactNumberParser.FormatCompact(a.PurchasePrice)}" : "";
             int idx = _anchorsList.AddItem($"{modeTag} {a.DisplayName} @ {a.Origin} · {sz.X}x{sz.Y}x{sz.Z} ({a.Ports.Count}p){priceMark}");
             _anchorsList.SetItemMetadata(idx, a.InstanceId);
+            if (anchors.Contains(a.InstanceId)) _anchorsList.Select(idx, false);
             if (!string.IsNullOrEmpty(_selectedAnchorId) &&
                 string.Equals(a.InstanceId, _selectedAnchorId, StringComparison.OrdinalIgnoreCase))
             {
@@ -485,13 +539,16 @@ public sealed class PlotAndPhysicsTab
         }
         if (selAnchorIdx >= 0)
         {
-            _anchorsList.Select(selAnchorIdx);
+            if (!anchors.Contains(_selectedAnchorId!)) _anchorsList.DeselectAll();
+            _anchorsList.Select(selAnchorIdx, false);
             var anchor = _session.BuildSpace.FixedAnchors[selAnchorIdx];
-            if (!ReferenceEquals(anchor, _loadedAnchor)) LoadAnchorIntoForm(anchor);
+            if (spaceChanged || !ReferenceEquals(anchor, _loadedAnchor)) LoadAnchorIntoForm(anchor);
         }
         else if (_loadedAnchor is not null)
         {
             _loadedAnchor = null;
+            _anchorSelection = [];
+            _initialAnchorFaces.Clear();
             _anchorDraftPorts.Clear();
             _ancManualPorts.SetPressedNoSignal(false);
             UpdateAnchorPortControls();
@@ -502,7 +559,9 @@ public sealed class PlotAndPhysicsTab
         {
             int idx = _platformsList.AddItem($"Plat {p.Id}: Y={p.FloorY} @ ({p.MinX},{p.MinZ}) {p.SizeX}x{p.SizeZ}");
             _platformsList.SetItemMetadata(idx, p.Id);
+            if (platforms.Contains(p.Id)) _platformsList.Select(idx, false);
         }
+        if (spaceChanged) LoadPlatformSelection(_platformsList.GetSelectedItems().FirstOrDefault(-1));
     }
 
     private void OnRegionSelected(long index)
@@ -511,16 +570,24 @@ public sealed class PlotAndPhysicsTab
         if (idx < 0 || idx >= _session.BuildSpace.AllowedRegions.Count) return;
         _selectedRegionIndex = idx;
         var b = _session.BuildSpace.AllowedRegions[idx];
-        _regMinX.SetValueNoSignal(b.Min.X);
-        _regMinY.SetValueNoSignal(b.Min.Y);
-        _regMinZ.SetValueNoSignal(b.Min.Z);
-        _regSizeX.SetValueNoSignal(b.Size.X);
-        _regSizeY.SetValueNoSignal(b.Size.Y);
-        _regSizeZ.SetValueNoSignal(b.Size.Z);
+        _numbers[_regMinX].Load(b.Min.X);
+        _numbers[_regMinY].Load(b.Min.Y);
+        _numbers[_regMinZ].Load(b.Min.Z);
+        _numbers[_regSizeX].Load(b.Size.X);
+        _numbers[_regSizeY].Load(b.Size.Y);
+        _numbers[_regSizeZ].Load(b.Size.Z);
     }
 
     private void UpdateSelectedRegionFromForm()
     {
+        var blocks = _blockedList.GetSelectedItems();
+        var regions = _regionsList.GetSelectedItems();
+        if (blocks.Length > 0 || regions.Length > 1)
+        {
+            if (blocks.Length > 0) EditBoxes(_session.BuildSpace.BlockedRegions, blocks, blocked: true);
+            else EditBoxes(_session.BuildSpace.AllowedRegions, regions, blocked: false);
+            return;
+        }
         int targetIdx = _selectedRegionIndex >= 0 && _selectedRegionIndex < _session.BuildSpace.AllowedRegions.Count
             ? _selectedRegionIndex
             : 0;
@@ -543,33 +610,65 @@ public sealed class PlotAndPhysicsTab
     private void LoadAnchorIntoForm(FixedAnchor anchor)
     {
         _loadedAnchor = anchor;
+        var selected = SelectedIds(_anchorsList);
+        _anchorSelection = _session.BuildSpace.FixedAnchors.Where(entry => selected.Contains(entry.InstanceId)).ToArray();
+        _anchorPreviewSize = default;
         _ancNameEdit.Text = anchor.DisplayName;
+        _ancTagsEdit.Text = string.Join(", ", anchor.Tags.Values);
         _anchorPriceEdit.Text = CompactNumberParser.FormatEditable(anchor.PurchasePrice);
         _ancKindOpt.Selected = (int)anchor.Kind;
         _ancPlacementModeOpt.Selected = (int)anchor.PlacementMode;
         UpdateVariableSizeVisibility((int)anchor.PlacementMode);
 
-        _ancX.SetValueNoSignal(anchor.Origin.X);
-        _ancY.SetValueNoSignal(anchor.Origin.Y);
-        _ancZ.SetValueNoSignal(anchor.Origin.Z);
-        _ancSX.SetValueNoSignal(anchor.UnrotatedSize.X);
-        _ancSY.SetValueNoSignal(anchor.UnrotatedSize.Y);
-        _ancSZ.SetValueNoSignal(anchor.UnrotatedSize.Z);
+        _numbers[_ancX].Load(anchor.Origin.X);
+        _numbers[_ancY].Load(anchor.Origin.Y);
+        _numbers[_ancZ].Load(anchor.Origin.Z);
+        _numbers[_ancSX].Load(anchor.UnrotatedSize.X);
+        _numbers[_ancSY].Load(anchor.UnrotatedSize.Y);
+        _numbers[_ancSZ].Load(anchor.UnrotatedSize.Z);
 
-        _ancMinSX.SetValueNoSignal(anchor.MinSize.X);
-        _ancMinSY.SetValueNoSignal(anchor.MinSize.Y);
-        _ancMinSZ.SetValueNoSignal(anchor.MinSize.Z);
-        _ancMaxSX.SetValueNoSignal(anchor.MaxSize.X);
-        _ancMaxSY.SetValueNoSignal(anchor.MaxSize.Y);
-        _ancMaxSZ.SetValueNoSignal(anchor.MaxSize.Z);
+        _numbers[_ancMinSX].Load(anchor.MinSize.X);
+        _numbers[_ancMinSY].Load(anchor.MinSize.Y);
+        _numbers[_ancMinSZ].Load(anchor.MinSize.Z);
+        _numbers[_ancMaxSX].Load(anchor.MaxSize.X);
+        _numbers[_ancMaxSY].Load(anchor.MaxSize.Y);
+        _numbers[_ancMaxSZ].Load(anchor.MaxSize.Z);
 
         _ancPortFaceOpt.Selected = (int)anchor.AutoPortFace;
+        SelectAnchorChannel(anchor.AutoPortCustomChannelId ?? anchor.AutoPortChannel.ToString().ToLowerInvariant());
         _ancAirCatchCheck.SetPressedNoSignal(anchor.AutoPortCapturesAirborne);
         _ancEdgePortsCheck.SetPressedNoSignal(anchor.AutoGenerateEdgePorts);
         _anchorDraftPorts.Clear();
-        _anchorDraftPorts.AddRange(anchor.Ports.Where(port => port.Direction != PortDirection.Output));
+        _anchorDraftPorts.AddRange(_anchorSelection.Length > 1
+            ? _anchorSelection.SelectMany(entry => entry.Ports).Where(port => port.Direction != PortDirection.Output).DistinctBy(AnchorFace)
+            : anchor.Ports.Where(port => port.Direction != PortDirection.Output));
+        _initialAnchorFaces = _anchorDraftPorts.Select(AnchorFace).ToHashSet();
         _ancManualPorts.SetPressedNoSignal(anchor.UseManualPorts);
         UpdateAnchorPortControls();
+    }
+
+    private void SelectAnchorChannel(string id)
+    {
+        for (int i = 0; i < _ancChannelOpt.ItemCount; i++)
+        {
+            if (!string.Equals(id, _ancChannelOpt.GetItemMetadata(i).AsString(), StringComparison.OrdinalIgnoreCase)) continue;
+            _ancChannelOpt.Select(i);
+            return;
+        }
+
+        int option = _ancChannelOpt.ItemCount;
+        _ancChannelOpt.AddItem(id);
+        _ancChannelOpt.GetPopup().SetItemTooltip(option, $"Mantém o canal {id} gravado neste projeto.");
+        _ancChannelOpt.SetItemMetadata(option, id);
+        _ancChannelOpt.Select(option);
+    }
+
+    private (FlowChannel Channel, string? CustomId, double RateCap) ReadAnchorChannel()
+    {
+        string id = _ancChannelOpt.Selected < 0 ? "solid" : _ancChannelOpt.GetItemMetadata(_ancChannelOpt.Selected).AsString();
+        if (Enum.TryParse<FlowChannel>(id, ignoreCase: true, out var channel) && Enum.IsDefined(channel))
+            return (channel, null, channel == FlowChannel.Solid ? _session.MaxBeltRatePerSecond : double.PositiveInfinity);
+        return (FlowChannel.Solid, id, double.PositiveInfinity);
     }
 
     private void UpdateAnchorPortControls()
@@ -586,19 +685,19 @@ public sealed class PlotAndPhysicsTab
     private void ToggleAnchorPort(TransportPort face)
     {
         var (size, _, _) = ReadAnchorSizes();
-        var box = new BoundingBox3D(GridCoord3D.Zero, size);
-        if (!box.Contains(face.Cell) || box.Contains(face.Cell.Step(face.Face))) return;
-        int removed = _anchorDraftPorts.RemoveAll(port => port.Face == face.Face &&
-            new TransportPort(port.LocalOffset, port.Face).CellOnBoxFace(size) == face.Cell);
+        if (!AnchorSizes(size).Any(body => HasAnchorFace(face, body))) return;
+        int removed = _anchorDraftPorts.RemoveAll(port => port.Face == face.Face && (_anchorSelection.Length > 1
+            ? port.LocalOffset == face.Cell : AnchorFace(port).CellOnBoxFace(size) == face.Cell));
         if (removed == 0)
         {
             var ids = _anchorDraftPorts.Select(port => port.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
             int number = 1;
             while (ids.Contains($"sell-{number}")) number++;
             bool air = _ancAirCatchCheck.ButtonPressed;
-            _anchorDraftPorts.Add(new PortDef($"sell-{number}", face.Cell, face.Face, PortDirection.Input,
-                maxRatePerSecond: _session.MaxBeltRatePerSecond, capturesAirborne: air, captureHeight: air ? 2 : 0,
-                acceptsMultipleItems: true));
+            var (channel, customChannel, rateCap) = ReadAnchorChannel();
+            _anchorDraftPorts.Add(new PortDef($"sell-{number}", face.Cell, face.Face, PortDirection.Input, channel,
+                maxRatePerSecond: rateCap, capturesAirborne: air, captureHeight: air ? 2 : 0,
+                customChannelId: customChannel, acceptsMultipleItems: true));
         }
         RefreshAnchorPreview();
     }
@@ -606,46 +705,50 @@ public sealed class PlotAndPhysicsTab
     private void RefreshAnchorPreview()
     {
         if (!_anchorFaceTools.Visible || _anchorFaceTools.Folded) return;
-        var (size, _, _) = ReadAnchorSizes();
-        if (size != _anchorPreviewSize)
+        var (formSize, _, _) = ReadAnchorSizes();
+        var sizes = AnchorSizes(formSize).Distinct().ToArray();
+        var size = new GridCoord3D(sizes.Max(body => body.X), sizes.Max(body => body.Y), sizes.Max(body => body.Z));
+        if (size != _anchorPreviewSize || sizes.Length > 1)
         {
             _anchorPreviewSize = size;
-            // A prévia da zona sólida só precisa das células externas para desenhar e acertar as faces.
-            var cells = new List<GridCoord3D>();
-            for (int y = 0; y < size.Y; y++)
-            for (int z = 0; z < size.Z; z++)
+            // A casca basta para editar as faces. A mesma coordenada entra uma única vez, mesmo em corpos diferentes.
+            var cells = new HashSet<GridCoord3D>();
+            foreach (var body in sizes)
+            for (int y = 0; y < body.Y; y++)
+            for (int z = 0; z < body.Z; z++)
             {
-                if (y == 0 || y == size.Y - 1 || z == 0 || z == size.Z - 1)
-                    for (int x = 0; x < size.X; x++) cells.Add(new GridCoord3D(x, y, z));
+                if (y == 0 || y == body.Y - 1 || z == 0 || z == body.Z - 1)
+                    for (int x = 0; x < body.X; x++) cells.Add(new GridCoord3D(x, y, z));
                 else
                 {
                     cells.Add(new GridCoord3D(0, y, z));
-                    if (size.X > 1) cells.Add(new GridCoord3D(size.X - 1, y, z));
+                    if (body.X > 1) cells.Add(new GridCoord3D(body.X - 1, y, z));
                 }
             }
-            _anchorPreviewCells = cells;
+            _anchorPreviewCells = cells.ToArray();
         }
         var bounds = new BoundingBox3D(GridCoord3D.Zero, size);
-        var ports = _anchorDraftPorts.Select(port => port.WithLocalOffset(new TransportPort(port.LocalOffset, port.Face).CellOnBoxFace(size)))
+        var ports = _anchorDraftPorts.Select(port => _anchorSelection.Length > 1 ? port : port.WithLocalOffset(AnchorFace(port).CellOnBoxFace(size)))
             .Where(port => bounds.Contains(port.LocalOffset)).ToArray();
         _anchorStudio.UpdatePreview(size, _anchorPreviewCells, ports, new Color(0.17f, 0.39f, 0.62f));
         _anchorFaceCount.Text = ports.Length == _anchorDraftPorts.Count ? $"{ports.Length} entradas marcadas"
             : $"{ports.Length} entradas na prévia. O tamanho escolhido deixa outras entradas fora da zona.";
     }
 
-    private (GridCoord3D Size, GridCoord3D Min, GridCoord3D Max) ReadAnchorSizes()
+    private (GridCoord3D Size, GridCoord3D Min, GridCoord3D Max) ReadAnchorSizes(bool commit = false)
     {
+        int Read(SpinBox field) => commit ? ReadInt(field) : (int)field.Value;
         var mode = (AnchorPlacementMode)_ancPlacementModeOpt.Selected;
-        var size = new GridCoord3D((int)_ancSX.Value, (int)_ancSY.Value, (int)_ancSZ.Value);
+        var size = new GridCoord3D(Read(_ancSX), Read(_ancSY), Read(_ancSZ));
 
         var minSize = mode == AnchorPlacementMode.AutoPlaceVariableSize
-            ? new GridCoord3D((int)_ancMinSX.Value, (int)_ancMinSY.Value, (int)_ancMinSZ.Value)
+            ? new GridCoord3D(Read(_ancMinSX), Read(_ancMinSY), Read(_ancMinSZ))
             : size;
         var maxSize = mode == AnchorPlacementMode.AutoPlaceVariableSize
             ? new GridCoord3D(
-                System.Math.Max(minSize.X, (int)_ancMaxSX.Value),
-                System.Math.Max(minSize.Y, (int)_ancMaxSY.Value),
-                System.Math.Max(minSize.Z, (int)_ancMaxSZ.Value))
+                System.Math.Max(minSize.X, Read(_ancMaxSX)),
+                System.Math.Max(minSize.Y, Read(_ancMaxSY)),
+                System.Math.Max(minSize.Z, Read(_ancMaxSZ)))
             : size;
 
         if (mode == AnchorPlacementMode.AutoPlaceVariableSize)
@@ -666,60 +769,87 @@ public sealed class PlotAndPhysicsTab
         throw new FormatException("Preço da âncora inválido. Use número, notação científica (1e6) ou abreviada (K, M, B, T, Qa, Qi...).");
     }
 
-    private FixedAnchor BuildAnchorFromForm(string instanceId, string displayName, int rotationQuarterTurns = 0)
+    private FixedAnchor BuildAnchorFromForm(string instanceId, string displayName, int rotationQuarterTurns = 0, FixedAnchor? original = null)
     {
-        var kind = (FixedAnchorKind)_ancKindOpt.Selected;
-        var mode = (AnchorPlacementMode)_ancPlacementModeOpt.Selected;
-        var origin = new GridCoord3D((int)_ancX.Value, (int)_ancY.Value, (int)_ancZ.Value);
-        var (size, minSize, maxSize) = ReadAnchorSizes();
+        var kind = Field((FixedAnchorKind)_ancKindOpt.Selected, anchor => anchor.Kind);
+        var mode = Field((AnchorPlacementMode)_ancPlacementModeOpt.Selected, anchor => anchor.PlacementMode);
+        var origin = new GridCoord3D(ReadInt(_ancX), ReadInt(_ancY), ReadInt(_ancZ));
+        var (size, minSize, maxSize) = ReadAnchorSizes(commit: true);
+        if (original is not null)
+        {
+            origin = original.Origin + (origin - _loadedAnchor!.Origin);
+            if (origin.X < 0 || origin.Y < 0 || origin.Z < 0) throw new ArgumentException($"A posição de '{original.DisplayName}' ficaria negativa.");
+            size = CatalogEdits.Coordinates(_loadedAnchor.UnrotatedSize, size, original.UnrotatedSize);
+            minSize = mode == AnchorPlacementMode.AutoPlaceVariableSize ? CatalogEdits.Coordinates(_loadedAnchor.MinSize, minSize, original.MinSize) : size;
+            maxSize = mode == AnchorPlacementMode.AutoPlaceVariableSize ? CatalogEdits.Coordinates(_loadedAnchor.MaxSize, maxSize, original.MaxSize) : size;
+        }
 
-        var face = (Direction3D)_ancPortFaceOpt.Selected;
-        bool air = _ancAirCatchCheck.ButtonPressed;
-        bool fillEdge = _ancEdgePortsCheck is { ButtonPressed: true };
-        bool manual = kind == FixedAnchorKind.SellZone && _ancManualPorts.ButtonPressed;
-        double beltCap = double.IsFinite(_session.MaxBeltRatePerSecond) ? _session.MaxBeltRatePerSecond : double.PositiveInfinity;
+        var face = Field((Direction3D)_ancPortFaceOpt.Selected, anchor => anchor.AutoPortFace);
+        bool air = Field(_ancAirCatchCheck.ButtonPressed, anchor => anchor.AutoPortCapturesAirborne);
+        bool fillEdge = Field(_ancEdgePortsCheck is { ButtonPressed: true }, anchor => anchor.AutoGenerateEdgePorts);
+        bool manual = kind == FixedAnchorKind.SellZone && (_ancManualPorts.ButtonPressed &&
+            !_initialAnchorFaces.SetEquals(_anchorDraftPorts.Select(AnchorFace)) || Field(_ancManualPorts.ButtonPressed, anchor => anchor.UseManualPorts));
+        var (channel, customChannel, rateCap) = ReadAnchorChannel();
+        bool channelEdited = _loadedAnchor is null || channel != _loadedAnchor.AutoPortChannel || customChannel != _loadedAnchor.AutoPortCustomChannelId;
+        if (original is not null && !channelEdited)
+            (channel, customChannel, rateCap) = (original.AutoPortChannel, original.AutoPortCustomChannelId, original.AutoPortMaxRate);
+        int captureHeight = original is not null && air == original.AutoPortCapturesAirborne ? original.AutoPortCaptureHeight : air ? 2 : 0;
 
         var ports = new List<PortDef>();
         if (manual)
         {
-            bool changeAir = _loadedAnchor is not null && _loadedAnchor.AutoPortCapturesAirborne != air;
-            foreach (var port in _anchorDraftPorts)
+            var reference = original ?? _loadedAnchor;
+            bool changeAir = reference is not null && reference.AutoPortCapturesAirborne != air;
+            var draft = original is null ? _anchorDraftPorts.ToArray() : EditedAnchorPorts(original, size);
+            foreach (var port in draft)
             {
                 var cell = new TransportPort(port.LocalOffset, port.Face).CellOnBoxFace(size);
-                ports.Add(changeAir ? new PortDef(port.Id, cell, port.Face, port.Direction, port.Channel,
-                    port.MaxRatePerSecond, port.Required, port.ItemFilter, air, air ? 2 : 0,
-                    port.CustomChannelId, port.AcceptsMultipleItems) : port.WithLocalOffset(cell));
+                ports.Add(new PortDef(port.Id, cell, port.Face, port.Direction,
+                    channelEdited ? channel : port.Channel,
+                    channelEdited ? rateCap : port.MaxRatePerSecond, port.Required, port.ItemFilter,
+                    changeAir ? air : port.CapturesAirborne, changeAir ? captureHeight : port.CaptureHeight,
+                    channelEdited ? customChannel : port.CustomChannelId, port.AcceptsMultipleItems, port.MaxDropSightHeight,
+                    port.IsBeltInput));
             }
         }
+        else if (original is not null && !original.UseManualPorts && kind == original.Kind && size == original.UnrotatedSize &&
+            face == original.AutoPortFace && fillEdge == original.AutoGenerateEdgePorts && !channelEdited && air == original.AutoPortCapturesAirborne)
+            ports.AddRange(original.Ports);
         else if (kind == FixedAnchorKind.SellZone)
         {
             if (fillEdge)
-                ports.AddRange(FixedAnchor.CreateEdgePorts(size, face, PortDirection.Input, FlowChannel.Solid, beltCap, capturesAirborne: air, captureHeight: air ? 2 : 0, acceptsMultipleItems: true, idPrefix: "sell"));
+                ports.AddRange(FixedAnchor.CreateEdgePorts(size, face, PortDirection.Input, channel, rateCap, capturesAirborne: air, captureHeight: air ? 2 : 0, acceptsMultipleItems: true, customChannelId: customChannel, idPrefix: "sell"));
             else
-                ports.Add(new PortDef("sell-in", GridCoord3D.Zero, face, PortDirection.Input, FlowChannel.Solid, beltCap, capturesAirborne: air, captureHeight: air ? 2 : 0, acceptsMultipleItems: true));
+                ports.Add(new PortDef("sell-in", GridCoord3D.Zero, face, PortDirection.Input, channel, rateCap, capturesAirborne: air, captureHeight: air ? 2 : 0, customChannelId: customChannel, acceptsMultipleItems: true));
         }
         else if (kind == FixedAnchorKind.InputSource)
         {
             if (fillEdge)
-                ports.AddRange(FixedAnchor.CreateEdgePorts(size, face, PortDirection.Output, FlowChannel.Solid, beltCap, acceptsMultipleItems: false, idPrefix: "src"));
+                ports.AddRange(FixedAnchor.CreateEdgePorts(size, face, PortDirection.Output, channel, rateCap, acceptsMultipleItems: false, customChannelId: customChannel, idPrefix: "src"));
             else
-                ports.Add(new PortDef("src-out", GridCoord3D.Zero, face, PortDirection.Output, FlowChannel.Solid, beltCap));
+                ports.Add(new PortDef("src-out", GridCoord3D.Zero, face, PortDirection.Output, channel, rateCap, customChannelId: customChannel));
         }
 
         return new FixedAnchor(
-            instanceId, displayName, kind, origin, size, ports, rotationQuarterTurns,
+            instanceId, Field(displayName, anchor => anchor.DisplayName), kind, origin, size, ports, rotationQuarterTurns,
             placementMode: mode,
             minSize: minSize,
             maxSize: maxSize,
             autoGenerateEdgePorts: fillEdge,
             autoPortFace: face,
-            autoPortChannel: FlowChannel.Solid,
-            autoPortMaxRate: beltCap,
+            autoPortChannel: channel,
+            autoPortCustomChannelId: customChannel,
+            autoPortMaxRate: rateCap,
             autoPortCapturesAirborne: air,
-            autoPortCaptureHeight: air ? 2 : 0,
-            autoPortAcceptsMultipleItems: kind == FixedAnchorKind.SellZone,
-            purchasePrice: ParseAnchorPrice(_anchorPriceEdit.Text),
-            useManualPorts: manual);
+            autoPortCaptureHeight: captureHeight,
+            autoPortAcceptsMultipleItems: original is not null && kind == original.Kind ? original.AutoPortAcceptsMultipleItems : kind == FixedAnchorKind.SellZone,
+            purchasePrice: Field(ParseAnchorPrice(_anchorPriceEdit.Text), anchor => anchor.PurchasePrice),
+            useManualPorts: manual,
+            tags: original is null ? CatalogEditorTabs.ParseCsvTokens(_ancTagsEdit.Text) :
+                CatalogEdits.Set(_loadedAnchor!.Tags.Values, CatalogEditorTabs.ParseCsvTokens(_ancTagsEdit.Text), original.Tags.Values));
+
+        T Field<T>(T entered, Func<FixedAnchor, T> value) =>
+            original is null ? entered : CatalogEdits.Value(value(_loadedAnchor!), entered, value(original));
     }
 
     private void CreateNewAnchorFromForm()
@@ -770,6 +900,14 @@ public sealed class PlotAndPhysicsTab
             int rot = existing?.RotationQuarterTurns ?? 0;
             string name = string.IsNullOrWhiteSpace(_ancNameEdit.Text) ? (existing?.DisplayName ?? targetId) : _ancNameEdit.Text.Trim();
 
+            var ids = SelectedIds(_anchorsList);
+            if (ids.Count > 1)
+            {
+                var anchors = _session.BuildSpace.FixedAnchors.Select(anchor => ids.Contains(anchor.InstanceId)
+                    ? BuildAnchorFromForm(anchor.InstanceId, name, anchor.RotationQuarterTurns, anchor) : anchor).ToArray();
+                SaveTerrain("Editar âncoras", anchors: anchors);
+                return;
+            }
             var updated = BuildAnchorFromForm(targetId, name, rot);
             _session.ReplaceFixedAnchor(targetId, updated);
         }
@@ -778,6 +916,13 @@ public sealed class PlotAndPhysicsTab
 
     private void MoveSelectedAnchor(GridCoord3D delta)
     {
+        var selected = _anchorsList.GetSelectedItems();
+        if (selected.Length > 1)
+        {
+            try { _session.MoveMapInBatch(selected.Select(index => (MapBatchKind.Anchor, index)), delta); }
+            catch (ArgumentException ex) { _reportError(ex.Message); }
+            return;
+        }
         string? targetId = ResolveActiveAnchorId();
         if (string.IsNullOrEmpty(targetId))
         {
@@ -789,6 +934,14 @@ public sealed class PlotAndPhysicsTab
 
     private void RotateSelectedAnchor()
     {
+        var selected = _anchorsList.GetSelectedItems();
+        if (selected.Length > 1)
+        {
+            var ids = SelectedIds(_anchorsList);
+            SaveTerrain("Girar âncoras", anchors: _session.BuildSpace.FixedAnchors.Select(anchor => ids.Contains(anchor.InstanceId)
+                ? anchor.WithPlacement(anchor.Origin, newRotationQuarterTurns: anchor.RotationQuarterTurns + 1) : anchor).ToArray());
+            return;
+        }
         string? targetId = ResolveActiveAnchorId();
         if (string.IsNullOrEmpty(targetId))
         {
@@ -800,6 +953,14 @@ public sealed class PlotAndPhysicsTab
 
     private void DeleteSelectedAnchor()
     {
+        var ids = SelectedIds(_anchorsList);
+        if (ids.Count > 1)
+        {
+            _anchorsList.DeselectAll();
+            _selectedAnchorId = null;
+            SaveTerrain("Remover âncoras", anchors: _session.BuildSpace.FixedAnchors.Where(anchor => !ids.Contains(anchor.InstanceId)).ToArray());
+            return;
+        }
         string? targetId = ResolveActiveAnchorId();
         if (string.IsNullOrEmpty(targetId)) return;
         _session.RemoveFixedAnchor(targetId);
@@ -818,15 +979,17 @@ public sealed class PlotAndPhysicsTab
 
     private void ApplyPhysicsFromForm()
     {
+        int objectCap = ReadInt(_objectCapSpin);
+        int itemCap = ReadInt(_itemCapSpin);
         var updatedPhysics = _session.Physics with
         {
             EnableBallisticArcs = _ballisticEnabledCheck.ButtonPressed,
-            BallisticLaunchSpeed = _launchSpeedSpin.Value,
-            BallisticLaunchAngleDegrees = _launchAngleSpin.Value,
-            MaxBallisticDropCells = (int)_maxBallisticDropSpin.Value,
-            MaxTotalObjects = _objectCapSpin.Value > 0 ? (int)_objectCapSpin.Value : null,
-            MaxDroppedItems = _itemCapSpin.Value > 0 ? (int)_itemCapSpin.Value : null,
-            BeltSpeedCellsPerSecond = _beltSpeedSpin.Value,
+            BallisticLaunchSpeed = _numbers[_launchSpeedSpin].Read(),
+            BallisticLaunchAngleDegrees = _numbers[_launchAngleSpin].Read(),
+            MaxBallisticDropCells = ReadInt(_maxBallisticDropSpin),
+            MaxTotalObjects = objectCap > 0 ? objectCap : null,
+            MaxDroppedItems = itemCap > 0 ? itemCap : null,
+            BeltSpeedCellsPerSecond = _numbers[_beltSpeedSpin].Read(),
             AllowMixedItemsOnLine = _sushiBeltsCheck.ButtonPressed,
             AllowBackboardFreefall = _backboardCheck.ButtonPressed,
             AllowDirectCoupling = _directCouplingCheck.ButtonPressed
@@ -838,7 +1001,7 @@ public sealed class PlotAndPhysicsTab
                 maxHeightY: _session.Ruleset is Voxel3DRuleset v3 ? v3.MaxHeightY : System.Math.Max(1, _session.BuildArea.Size.Y),
                 supportsFreefall: _freefallCheck.ButtonPressed,
                 requireGroundOrSupport: _requireSupportCheck.ButtonPressed,
-                gravity: _gravitySpin.Value)
+                gravity: _numbers[_gravitySpin].Read())
             : _session.Ruleset;
 
         _session.ConfigurePhysics(updatedPhysics, nextRules);
@@ -875,13 +1038,21 @@ public sealed class PlotAndPhysicsTab
     }
 
     private BoundingBox3D ReadRegionBox() => new(
-        new GridCoord3D((int)_regMinX.Value, (int)_regMinY.Value, (int)_regMinZ.Value),
-        new GridCoord3D((int)_regSizeX.Value, (int)_regSizeY.Value, (int)_regSizeZ.Value));
+        new GridCoord3D(ReadInt(_regMinX), ReadInt(_regMinY), ReadInt(_regMinZ)),
+        new GridCoord3D(ReadInt(_regSizeX), ReadInt(_regSizeY), ReadInt(_regSizeZ)));
 
     private void RemoveSelectedAllowedRegion()
     {
         var sel = _regionsList.GetSelectedItems();
         if (sel.Length == 0) return;
+        if (sel.Length > 1)
+        {
+            var kept = _session.BuildSpace.AllowedRegions.Where((_, index) => !sel.Contains(index)).ToArray();
+            if (kept.Length == 0) { _reportError("A plot precisa ter pelo menos 1 região permitida."); return; }
+            _regionsList.DeselectAll();
+            SaveTerrain("Remover regiões permitidas", regions: kept);
+            return;
+        }
         if (!_session.RemoveAllowedRegionAt(sel[0]))
             _reportError("A plot precisa ter pelo menos 1 região permitida.");
         else
@@ -898,8 +1069,12 @@ public sealed class PlotAndPhysicsTab
         }
         _selectedBlockedIndex = i;
         var b = _session.BuildSpace.BlockedRegions[i];
-        _regMinX.Value = b.Min.X; _regMinY.Value = b.Min.Y; _regMinZ.Value = b.Min.Z;
-        _regSizeX.Value = b.Size.X; _regSizeY.Value = b.Size.Y; _regSizeZ.Value = b.Size.Z;
+        _numbers[_regMinX].Load(b.Min.X);
+        _numbers[_regMinY].Load(b.Min.Y);
+        _numbers[_regMinZ].Load(b.Min.Z);
+        _numbers[_regSizeX].Load(b.Size.X);
+        _numbers[_regSizeY].Load(b.Size.Y);
+        _numbers[_regSizeZ].Load(b.Size.Z);
     }
 
     private void RemoveSelectedBlockedRegion()
@@ -908,6 +1083,12 @@ public sealed class PlotAndPhysicsTab
         if (count == 0) return;
 
         var sel = _blockedList.GetSelectedItems();
+        if (sel.Length > 1)
+        {
+            _blockedList.DeselectAll();
+            SaveTerrain("Remover zonas bloqueadas", blocks: _session.BuildSpace.BlockedRegions.Where((_, index) => !sel.Contains(index)).ToArray());
+            return;
+        }
         int idx = sel.Length > 0 ? sel[0] : _selectedBlockedIndex;
         if (idx < 0 || idx >= count)
         {
@@ -926,11 +1107,23 @@ public sealed class PlotAndPhysicsTab
     {
         try
         {
-            int y = (int)_platY.Value;
-            int x = (int)_platX.Value;
-            int z = (int)_platZ.Value;
-            int sx = (int)_platSX.Value;
-            int sz = (int)_platSZ.Value;
+            int y = ReadInt(_platY);
+            int x = ReadInt(_platX);
+            int z = ReadInt(_platZ);
+            int sx = ReadInt(_platSX);
+            int sz = ReadInt(_platSZ);
+            var selected = _platformsList.GetSelectedItems();
+            if (selected.Length > 0)
+            {
+                var old = _session.BuildSpace.Platforms[selected[0]];
+                var ids = SelectedIds(_platformsList);
+                var updated = _session.BuildSpace.Platforms.Select(platform => !ids.Contains(platform.Id) ? platform :
+                    new PlatformFloor(platform.Id, platform.FloorY + y - old.FloorY, platform.MinX + x - old.MinX,
+                        platform.MinZ + z - old.MinZ, CatalogEdits.Value(old.SizeX, sx, platform.SizeX),
+                        CatalogEdits.Value(old.SizeZ, sz, platform.SizeZ), platform.ObjectCount, platform.BuildCost)).ToArray();
+                SaveTerrain("Editar plataformas", platforms: updated);
+                return;
+            }
             string id = $"plat-y{y}-{_session.BuildSpace.Platforms.Count + 1}";
             _session.UpsertPlatformFloor(new PlatformFloor(id, y, x, z, sx, sz, objectCount: 1));
         }
@@ -941,6 +1134,13 @@ public sealed class PlotAndPhysicsTab
     {
         var sel = _platformsList.GetSelectedItems();
         if (sel.Length == 0) return;
+        if (sel.Length > 1)
+        {
+            var ids = SelectedIds(_platformsList);
+            _platformsList.DeselectAll();
+            SaveTerrain("Remover plataformas", platforms: _session.BuildSpace.Platforms.Where(platform => !ids.Contains(platform.Id)).ToArray());
+            return;
+        }
         _session.RemovePlatformFloor(_platformsList.GetItemMetadata(sel[0]).AsString());
     }
 
@@ -979,12 +1179,19 @@ public sealed class PlotAndPhysicsTab
         return opt;
     }
 
-    private static SpinBox MakeSpinBox(double min, double max, double step, double value, string prefix, string tooltip) => new()
+    private int ReadInt(SpinBox field) => (int)_numbers[field].Read();
+
+    private SpinBox MakeSpinBox(double min, double max, double step, double value, string prefix, string tooltip)
     {
-        MinValue = min, MaxValue = max, Step = step, Value = value, Prefix = prefix,
-        TooltipText = tooltip,
-        SizeFlagsHorizontal = Control.SizeFlags.ExpandFill
-    };
+        var field = new SpinBox
+        {
+            MinValue = min, MaxValue = max, Step = step, Value = value, Prefix = prefix,
+            TooltipText = tooltip,
+            SizeFlagsHorizontal = Control.SizeFlags.ExpandFill
+        };
+        _numbers.Add(field, new FormNumber(field));
+        return field;
+    }
 
     private static Button MakeBtn(string text, Action onClick, string tooltip)
     {

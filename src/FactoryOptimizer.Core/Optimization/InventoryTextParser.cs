@@ -13,7 +13,8 @@ public static class InventoryTextParser
         @"^(?<name>.+?)\s*(?::|=|\bx\s*)\s*(?<qty>\d+)\s*$",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
-    public static Dictionary<string, int> ParseMachineInventory(string? rawText, FactoryCatalog? catalog = null)
+    public static Dictionary<string, int> ParseMachineInventory(string? rawText, FactoryCatalog? catalog = null,
+        bool requireRegisteredMachines = false)
     {
         var result = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         if (string.IsNullOrWhiteSpace(rawText))
@@ -24,19 +25,19 @@ public static class InventoryTextParser
         foreach (var rawEntry in entries)
         {
             var entry = rawEntry.Trim().TrimStart('-', '*', '•').Trim();
-            if (string.IsNullOrWhiteSpace(entry) || entry.EndsWith(':'))
-                continue;
-
             var match = PairPattern.Match(entry);
-            if (!match.Success)
+            if (!match.Success || !int.TryParse(match.Groups["qty"].Value, out int qty) || qty <= 0)
+            {
+                if (requireRegisteredMachines)
+                    throw new FormatException($"Informe um nome e uma quantidade inteira positiva em '{rawEntry}'.");
                 continue;
+            }
 
             string rawName = match.Groups["name"].Value.Trim();
-            if (!int.TryParse(match.Groups["qty"].Value, out int qty) || qty <= 0)
-                continue;
-
             string key = ResolveMachineId(rawName, catalog);
-            result[key] = result.GetValueOrDefault(key) + qty;
+            if (requireRegisteredMachines && (catalog is null || !catalog.Machines.ContainsKey(key)))
+                throw new FormatException($"Máquina '{rawName}' precisa estar cadastrada.");
+            result[key] = checked(result.GetValueOrDefault(key) + qty);
         }
 
         return result;

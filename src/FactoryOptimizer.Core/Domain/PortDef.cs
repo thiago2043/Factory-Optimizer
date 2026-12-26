@@ -21,6 +21,7 @@ public sealed class PortDef
     public bool CapturesAirborne { get; }
     public int CaptureHeight { get; }
     public bool AcceptsMultipleItems { get; }
+    public bool IsBeltInput { get; }
     public int? MaxDropSightHeight { get; }
 
     public PortDef(
@@ -36,7 +37,8 @@ public sealed class PortDef
         int captureHeight = 0,
         string? customChannelId = null,
         bool acceptsMultipleItems = false,
-        int? maxDropSightHeight = null)
+        int? maxDropSightHeight = null,
+        bool isBeltInput = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(id);
         if (maxRatePerSecond <= 0)
@@ -58,6 +60,7 @@ public sealed class PortDef
         if (maxDropSightHeight is < 0)
             throw new ArgumentOutOfRangeException(nameof(maxDropSightHeight), "A altura máxima de visão de queda não pode ser negativa.");
         AcceptsMultipleItems = acceptsMultipleItems;
+        IsBeltInput = direction != PortDirection.Output && isBeltInput;
         MaxDropSightHeight = direction == PortDirection.Input ? null : maxDropSightHeight;
     }
 
@@ -83,12 +86,16 @@ public sealed class PortDef
 
     public PortDef WithLocalOffset(GridCoord3D offset) => LocalOffset == offset ? this :
         new PortDef(Id, offset, Face, Direction, Channel, MaxRatePerSecond, Required, ItemFilter,
-            CapturesAirborne, CaptureHeight, CustomChannelId, AcceptsMultipleItems, MaxDropSightHeight);
+            CapturesAirborne, CaptureHeight, CustomChannelId, AcceptsMultipleItems, MaxDropSightHeight, IsBeltInput);
+
+    public PortDef WithBeltInput(bool enabled) => IsBeltInput == enabled || Direction == PortDirection.Output ? this :
+        new PortDef(Id, LocalOffset, Face, Direction, Channel, MaxRatePerSecond, Required, ItemFilter,
+            CapturesAirborne, CaptureHeight, CustomChannelId, AcceptsMultipleItems, MaxDropSightHeight, enabled);
 
     public PortDef WithMaxDropSightHeight(int? maxDropSightHeight) =>
         MaxDropSightHeight == (Direction == PortDirection.Input ? null : maxDropSightHeight) ? this :
         new PortDef(Id, LocalOffset, Face, Direction, Channel, MaxRatePerSecond, Required, ItemFilter,
-            CapturesAirborne, CaptureHeight, CustomChannelId, AcceptsMultipleItems, maxDropSightHeight);
+            CapturesAirborne, CaptureHeight, CustomChannelId, AcceptsMultipleItems, maxDropSightHeight, IsBeltInput);
 
     public WorldPort ToWorldPort(GridCoord3D origin, GridCoord3D unrotatedSize, int rotationQuarterTurns)
     {

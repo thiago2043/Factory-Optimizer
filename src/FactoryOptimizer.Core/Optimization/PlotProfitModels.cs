@@ -6,7 +6,7 @@ namespace FactoryOptimizer.Core.Optimization;
 /// <summary>
 /// Requisição para o modo "Encher a Plot / Máximo Lucro/min" considerando inventário, orçamento e espaço real.
 /// </summary>
-public sealed class PlotProfitRequest
+public sealed record PlotProfitRequest
 {
     public IReadOnlyDictionary<string, int> MachineInventory { get; }
     public double? CashBudget { get; }
@@ -21,6 +21,7 @@ public sealed class PlotProfitRequest
     public IReadOnlyDictionary<string, double> RawSupplyCosts { get; }
     public TagFilter RecipeFilter { get; }
     public TagFilter MachineFilter { get; }
+    public IReadOnlyList<ActiveMachineMinimum> MinimumActiveMachines { get; init; } = [];
 
     public PlotProfitRequest(
         IReadOnlyDictionary<string, int>? machineInventory = null,
@@ -70,7 +71,8 @@ public sealed class PlotProfitRequest
 
     internal PlotProfitRequest WithFocus(string itemId) => new(
         MachineInventory, CashBudget, InventoryOnly, EnergyCostPerUnit, MaxTotalPower, MaxTotalMachines,
-        MaxModuleCopiesToSearch, PlotFillFactor, itemId, RawSupplyLimits, RawSupplyCosts, RecipeFilter, MachineFilter);
+        MaxModuleCopiesToSearch, PlotFillFactor, itemId, RawSupplyLimits, RawSupplyCosts, RecipeFilter, MachineFilter)
+        { MinimumActiveMachines = MinimumActiveMachines };
 
     private static IReadOnlyDictionary<string, double> NormalizeDoubleMap(IReadOnlyDictionary<string, double>? source)
     {
@@ -110,6 +112,7 @@ public sealed class PlotProfitReport
     public string Message { get; }
     public FullOptimizationReport? OptimizationReport { get; }
     public FactoryLayout? Layout => OptimizationReport?.Layout;
+    public IReadOnlyList<ActiveMachineMinimum> VerifiedActiveMachines { get; init; } = [];
 
     public double LpUpperBoundProfitPerMinute { get; }
     public double ActualNetProfitPerSecond { get; }

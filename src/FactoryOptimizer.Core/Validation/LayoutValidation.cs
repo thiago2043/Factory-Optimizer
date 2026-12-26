@@ -21,6 +21,13 @@ public sealed class LayoutValidationReport
     public IReadOnlyList<ValidationIssue> Errors { get; }
     public IReadOnlyList<ValidationIssue> Warnings { get; }
     public bool IsValid => Errors.Count == 0;
+    internal IReadOnlyDictionary<(string NetId, string PieceId, GridCoord3D Origin, Direction3D Heading), int>? ChangedExits { get; init; }
+
+    // O desenho e a inspeção mostram a saída atual sem reescrever a rota salva.
+    public TransportCell ResolveExit(string netId, TransportCell segment) =>
+        segment is { PieceId: { } id, PieceOrigin: { } origin, PieceHeading: { } heading } &&
+        ChangedExits is not null && ChangedExits.TryGetValue((netId, id, origin, heading), out int output)
+            ? segment with { OutputIndex = output } : segment;
 
     public LayoutValidationReport(IReadOnlyList<ValidationIssue> issues)
     {
@@ -482,13 +489,16 @@ public sealed class LayoutValidationPipeline
     {
         ArgumentNullException.ThrowIfNull(layout);
         var allIssues = new List<ValidationIssue>();
+        var registeredPieces = (transportPieces ?? catalog?.TransportPieces.Values ?? []).ToArray();
+        var pieceLookupVal = registeredPieces.ToDictionary(p => p.Id, StringComparer.OrdinalIgnoreCase);
         foreach (var validator in _validators)
             allIssues.AddRange(validator.Validate(layout));
         var routePorts = layout.Routes.Values.SelectMany(route => new[]
         {
             (Route: route, Port: route.SourcePort, Direction: PortDirection.Output, Rate: route.RequiredRatePerSecond),
             (Route: route, Port: route.TargetPort, Direction: PortDirection.Input, Rate: route.ArrivalVolumeRate)
-        }).ToLookup(link => link.Port.Key);
+        }).Where(link => !link.Route.IsSidePickup || link.Direction == PortDirection.Input)
+            .ToLookup(link => link.Port.Key);
         foreach (var links in routePorts)
         {
             var port = links.First().Port;
@@ -520,7 +530,8 @@ public sealed class LayoutValidationPipeline
         {
             foreach (var machine in layout.Placeables.Values.OfType<MachineInstance>())
             foreach (string recipeId in machine.AssignedRecipeIds)
-                if (FactoryRuleEvaluator.IsRecipeDisabled(recipeId, layout.Ruleset, layout.Physics))
+                if (FactoryRuleEvaluator.IsRecipeDisabled(recipeId, layout.Ruleset, layout.Physics,
+                    catalog?.Recipes.GetValueOrDefault(recipeId)?.Tags))
                     allIssues.Add(new ValidationIssue("FACTORY_DISABLED_RECIPE", ValidationSeverity.Error,
                         $"A receita '{recipeId}' de '{machine.InstanceId}' está desativada por uma regra.", machine.Origin));
         }
@@ -530,17 +541,18 @@ public sealed class LayoutValidationPipeline
             var elements = layout.Placeables.Values.Concat(layout.Space.FixedAnchors)
                 .Select(entity => (Id: FactoryRuleEvaluator.SubjectId(entity), entity.Origin,
                     Heading: Direction3D.East.RotateClockwiseY(entity.RotationQuarterTurns),
-                    Tags: entity is MachineInstance mi ? mi.Definition.Tags : (TagSet?)null,
+                    Tags: FactoryRuleEvaluator.SubjectTags(entity),
                     Size: entity is MachineInstance mi2 ? mi2.Definition.Size : (entity is FixedAnchor fa ? fa.UnrotatedSize : (GridCoord3D?)null)))
                 .Concat(segmentsByCell.SelectMany(group => group)
                     .Where(segment => segment.PieceId is not null && segment.PieceOrigin.HasValue && segment.PieceHeading.HasValue)
-                    .Select(segment => (segment.PieceId!, segment.PieceOrigin!.Value, segment.PieceHeading!.Value, (TagSet?)null, (GridCoord3D?)null)))
+                    .Select(segment => (segment.PieceId!, segment.PieceOrigin!.Value, segment.PieceHeading!.Value,
+                        pieceLookupVal.GetValueOrDefault(segment.PieceId!)?.Tags, (GridCoord3D?)null)))
                 .Distinct();
             foreach (var (id, origin, heading, tags, unrotSize) in elements)
             {
                 var rule = FactoryRuleEvaluator.FindViolation(layout, FactoryRuleEffect.ForbidPlacement, id, origin, heading,
                     cell => segmentsByCell[cell].Where(segment => segment.PieceId != id || segment.PieceOrigin != origin)
-                        .Select(segment => segment.PieceId).OfType<string>(), subjectTags: tags, subjectUnrotatedSize: unrotSize);
+                        .Select(segment => segment.PieceId).OfType<string>(), subjectTags: tags, subjectUnrotatedSize: unrotSize, pieces: pieceLookupVal);
                 if (rule is not null)
                     allIssues.Add(new ValidationIssue("FACTORY_PLACEMENT_RULE", ValidationSeverity.Error,
                         $"A regra espacial de '{rule.SubjectId}' impede a posição em {origin}.", origin));
@@ -551,11 +563,11 @@ public sealed class LayoutValidationPipeline
             var transport = layout.Routes.Values.SelectMany(route => route.Cells).ToLookup(segment => segment.Cell);
             foreach (var route in layout.Routes.Values)
             {
-                bool blocked = TransportTopology.IsSourceBlocked(layout, route.SourcePort, cell => transport[cell]) ||
+                bool blocked = TransportTopology.IsSourceBlocked(layout, route.SourcePort, cell => transport[cell], pieces: pieceLookupVal) ||
                     route.Cells.Where(segment => segment.PieceId is not null && segment.PieceOrigin.HasValue && segment.PieceHeading.HasValue)
                         .DistinctBy(segment => (segment.PieceId, segment.PieceOrigin, segment.PieceHeading))
                         .Any(segment => TransportTopology.IsTransferBlocked(layout, segment.PieceId!, segment.PieceOrigin!.Value,
-                            segment.PieceHeading!.Value, cell => transport[cell]));
+                            segment.PieceHeading!.Value, cell => transport[cell], pieces: pieceLookupVal));
                 if (blocked)
                     allIssues.Add(new ValidationIssue("FACTORY_TRANSFER_RULE", ValidationSeverity.Error,
                         $"A rota '{route.NetId}' está bloqueada por uma regra da fábrica."));
@@ -567,7 +579,7 @@ public sealed class LayoutValidationPipeline
                 ?? catalog?.TransportPieces;
             foreach (var route in layout.Routes.Values)
             {
-                if (!FactoryRuleEvaluator.SourceRequiresAdjacentInput(layout, route.SourcePort)) continue;
+                if (route.IsSidePickup || !FactoryRuleEvaluator.SourceRequiresAdjacentInput(layout, route.SourcePort)) continue;
                 if (route.IsDirectCoupling) continue;
 
                 bool hasPhysicalAdjacentInput = false;
@@ -637,96 +649,74 @@ public sealed class LayoutValidationPipeline
             allIssues.Add(new ValidationIssue("STACK_WITHDRAWAL_DYNAMIC", ValidationSeverity.Warning,
                 "Há retiradas de unidades durante o transporte. Use a simulação para conferir o saldo que chega a cada destino."));
 
-        var machinesWithPriority = layout.Placeables.Values.OfType<MachineInstance>()
-            .Where(machine => machine.Definition.OutputPriority.Count > 0 &&
-                machine.Definition.OutputDistribution == OutputDistribution.FirstCompatible).ToArray();
-        if (machinesWithPriority.Length > 0 && layout.Routes.Count > 0)
+        var priorities = TransportTopology.ResolveOutputPriorities(layout, registeredPieces, pieceLookupVal, catalog, passages);
+        foreach (var issue in priorities.MissingInputs)
         {
-            var placedOutputs = machinesWithPriority.SelectMany(machine => machine.GetExternalPorts()
-                .Where(port => port.Definition.Direction != PortDirection.Input).Select(port => (Port: port, Machine: machine)))
-                .ToLookup(entry => (entry.Port.WorldCell, entry.Port.WorldFace, entry.Port.Definition.Id), entry => entry.Machine);
-            var knownPieces = transportPieces?.ToArray() ?? catalog?.TransportPieces.Values.ToArray() ?? [];
-            var occupied = layout.Routes.Values.SelectMany(route => route.Cells).ToLookup(segment => segment.Cell);
-            var priorityPassages = passages.Where(passage => passage.Prioritized).ToLookup(passage => passage.MachineId);
-            foreach (var route in layout.Routes.Values)
-            {
-                var tags = catalog?.Items.GetValueOrDefault(route.ItemId)?.Tags ?? TagSet.Empty;
-                var net = new RouteNetRequest(route.NetId, route.ItemId, route.Channel, route.RequiredRatePerSecond,
-                    route.SourcePort, route.TargetPort, route.CustomChannelId, tags);
-                var source = route.SourcePort;
-                var machine = placedOutputs[(source.WorldCell, source.WorldFace, source.Definition.Id)].FirstOrDefault();
-                bool hasFixedRecipeOutput = machine?.AssignedRecipeIds.Any(recipeId =>
-                    catalog is null || catalog.Recipes.GetValueOrDefault(recipeId)?.GetOutputPort(route.ItemId, tags) is not null) == true;
-                var outputs = machine is null ? null : TransportTopology.OrderMachineOutputs(layout, machine, machine.GetExternalPorts()).Where(port =>
-                    port.Definition.ChannelId == route.ChannelId && port.Definition.ItemFilter.Allows(route.ItemId, tags));
-                bool ignoredPriority = outputs is not null && !hasFixedRecipeOutput &&
-                    TransportTopology.FirstConnectedOutput(layout, outputs, net, knownPieces, cell => occupied[cell]) is { } selected &&
-                    (selected.WorldCell, selected.WorldFace, selected.Definition.Id) != (source.WorldCell, source.WorldFace, source.Definition.Id);
-                if (ignoredPriority || route.Cells.Any(segment => segment.Kind == TransportSegmentKind.MachineBypass && segment.PieceId is { } id &&
-                    TransportTopology.UsesLowerPriorityPassage(layout, priorityPassages[id], segment, net, knownPieces, cell => occupied[cell])))
-                    allIssues.Add(new ValidationIssue("MACHINE_OUTPUT_PRIORITY", ValidationSeverity.Error,
-                        $"A rota '{route.NetId}' usa uma saída de máquina diferente da prioritária. Recalcule o layout."));
-            }
+            string reason = issue.RequiresBelt ? "precisa de uma entrada marcada como esteira" : "não alcança uma entrada após o deslocamento";
+            allIssues.Add(new ValidationIssue(issue.RequiresBelt ? "BELT_INPUT_REQUIRED" : "OFFSET_EXIT_DISCONNECTED",
+                ValidationSeverity.Error, $"A saída em {issue.Cell} da rota '{issue.NetId}' {reason}.", issue.Cell, issue.NetId));
         }
-
-        var pieceLookupVal = (transportPieces ?? catalog?.TransportPieces.Values ?? Enumerable.Empty<TransportPieceDef>())
-            .ToDictionary(p => p.Id, StringComparer.OrdinalIgnoreCase);
+        foreach (var conflict in priorities.Conflicts)
+        {
+            string kind = conflict.Machine ? "máquina" : "transporte";
+            allIssues.Add(new ValidationIssue(conflict.Machine ? "MACHINE_OUTPUT_PRIORITY" : "TRANSPORT_OUTPUT_PRIORITY",
+                ValidationSeverity.Error, $"A rota '{conflict.NetId}' ignora a saída prioritária de {kind} em {conflict.Cell}.",
+                conflict.Cell, conflict.NetId));
+        }
         foreach (var route in layout.Routes.Values)
         {
-            if (route.IsDirectCoupling || route.Cells.Count == 0) continue;
-
-            if (route.SourcePort.Definition.MaxDropSightHeight is int srcSight &&
-                route.Cells[0].Kind is TransportSegmentKind.FreefallDrop or TransportSegmentKind.BallisticArc)
+            if (route.IsSidePickup && pieceLookupVal.Count != 0 &&
+                !SidePickupPlanner.IsConnected(layout, route, pieceLookupVal, out var sideFail))
             {
-                int idx = 0;
-                while (idx < route.Cells.Count && route.Cells[idx].Kind is TransportSegmentKind.FreefallDrop or TransportSegmentKind.BallisticArc)
-                    idx++;
-                int receiverY = idx < route.Cells.Count ? route.Cells[idx].Cell.Y : route.TargetPort.WorldCell.Y;
-                int dropHeight = route.SourcePort.ExternalNeighborCell.Y - receiverY;
-                if (dropHeight > srcSight)
-                    allIssues.Add(new ValidationIssue("OUTPUT_DROP_SIGHT_EXCEEDED", ValidationSeverity.Error,
-                        $"A rota '{route.NetId}' cai {dropHeight} bloco(s) a partir de '{route.SourcePort.Definition.Id}', acima do limite de visão {srcSight}."));
+                bool requiresStraight = sideFail == "SIDE_PICKUP_REQUIRES_STRAIGHT_CONTINUATION";
+                allIssues.Add(new ValidationIssue(
+                    sideFail ?? "SIDE_PICKUP_DISCONNECTED",
+                    ValidationSeverity.Error,
+                    requiresStraight
+                        ? $"A retirada '{route.NetId}' exige continuação reta à frente na esteira (ou rampa de descida) para não travar o excedente."
+                        : $"A retirada '{route.NetId}' precisa encostar na lateral da esteira de origem e alcançar a entrada da máquina.",
+                    route.Cells.Count > 0 ? route.Cells[0].Cell : route.SourcePort.WorldCell,
+                    route.NetId));
             }
-
-            for (int ci = 0; ci < route.Cells.Count - 1; ci++)
+            foreach (var drop in TransportTopology.ExcessiveDrops(layout, route, pieceLookupVal, priorities))
+                allIssues.Add(new ValidationIssue("OUTPUT_DROP_SIGHT_EXCEEDED", ValidationSeverity.Error,
+                    $"A rota '{route.NetId}' cai {drop.Distance} bloco(s) até a entrada, acima do limite de visão {drop.Height}.",
+                    drop.Exit, route.NetId));
+        }
+        if (pieceLookupVal.Count > 0)
+        {
+            var checkedHeading = new HashSet<(string NetId, string PieceId, GridCoord3D Origin, Direction3D Heading)>();
+            foreach (var route in layout.Routes.Values)
+            foreach (var seg in route.Cells)
             {
-                var seg = route.Cells[ci];
-                if (!seg.OutputIndex.HasValue || seg.PieceId is null || !seg.PieceOrigin.HasValue || !seg.PieceHeading.HasValue)
-                    continue;
-                if (!pieceLookupVal.TryGetValue(seg.PieceId, out var tp) || tp.Connections is null)
-                    continue;
-                int outIdx = seg.OutputIndex.Value;
-                if (outIdx < 0 || outIdx >= tp.Connections.Outputs.Count) continue;
-                var outDef = tp.Connections.Outputs[outIdx];
-                if (outDef.MaxDropSightHeight is not int outSight) continue;
-
-                var nextSeg = route.Cells[ci + 1];
-                if (nextSeg.Kind is not (TransportSegmentKind.FreefallDrop or TransportSegmentKind.BallisticArc)) continue;
-                int idx = ci + 1;
-                while (idx < route.Cells.Count && route.Cells[idx].Kind is TransportSegmentKind.FreefallDrop or TransportSegmentKind.BallisticArc)
-                    idx++;
-                var outWorldCell = seg.PieceOrigin.Value + TransportPieceDef.OrientOffset(outDef.Cell, seg.PieceHeading.Value);
-                var outWorldFace = TransportPieceDef.OrientFace(outDef.Face, seg.PieceHeading.Value);
-                int receiverY = idx < route.Cells.Count ? route.Cells[idx].Cell.Y : route.TargetPort.WorldCell.Y;
-                int dropHeight = outWorldCell.Step(outWorldFace).Y - receiverY;
-                if (dropHeight > outSight)
-                    allIssues.Add(new ValidationIssue("OUTPUT_DROP_SIGHT_EXCEEDED", ValidationSeverity.Error,
-                        $"A rota '{route.NetId}' cai {dropHeight} bloco(s) a partir da peça '{tp.DisplayName}', acima do limite de visão {outSight}."));
+                if (seg is not { PieceId: { } pid, PieceOrigin: { } origin, PieceHeading: { } heading }) continue;
+                if (!pieceLookupVal.TryGetValue(pid, out var pDef) || pDef.AllowedHeadings.Count == 0) continue;
+                if (!checkedHeading.Add((route.NetId, pid, origin, heading))) continue;
+                if (!pDef.AllowedHeadings.Contains(heading))
+                    allIssues.Add(new ValidationIssue("TRANSPORT_HEADING_FORBIDDEN", ValidationSeverity.Error,
+                        $"A peça '{pDef.DisplayName}' em {origin} usa orientação {heading}, não permitida ({string.Join(", ", pDef.AllowedHeadings)}).",
+                        origin, route.NetId));
             }
+            foreach (var amb in TransportTopology.DetectAmbiguousBuildOrderReceivers(layout, pieceLookupVal))
+                allIssues.Add(new ValidationIssue("AMBIGUOUS_RECEIVER_BUILD_ORDER", ValidationSeverity.Warning,
+                    $"A saída em {amb.ExitCell} da rota '{amb.NetId}' pode priorizar '{amb.PrimaryPieceId}' ou '{amb.CompetingPieceId}' conforme a ordem de construção.",
+                    amb.ExitCell, amb.NetId));
         }
         if (transportPieces is not null)
         {
             var pieces = transportPieces.ToDictionary(piece => piece.Id, StringComparer.OrdinalIgnoreCase);
             foreach (var route in layout.Routes.Values)
             {
-                bool available = route.IsDirectCoupling
+                bool available = route.IsWirelessLink
+                    ? catalog?.Channels.GetValueOrDefault(route.ChannelId)?.IsWireless == true
+                    : route.IsDirectCoupling
                     ? layout.Physics.AllowDirectCoupling
                     : route.Cells.Count > 0 && route.Cells.All(cell =>
                         cell.Kind == TransportSegmentKind.MachineBypass
                             || (cell.Kind == TransportSegmentKind.BallisticArc
                             ? layout.Ruleset.SupportsFreefall && layout.Physics.EnableBallisticArcs
                             : cell.Kind == TransportSegmentKind.FreefallDrop && cell.PieceId is null
-                            ? layout.Ruleset.SupportsFreefall
+                            ? (layout.Ruleset.SupportsFreefall || !cell.OutgoingDirection.IsVertical())
                             : cell.PieceId is { } id && pieces.TryGetValue(id, out var piece) && piece.ChannelId == route.ChannelId
                                 && ((cell.UnitsPerVolume ?? route.SourceUnitsPerVolume) == 1
                                     ? piece.SupportsRates(route.VolumeRate(cell), 0) : piece.SupportsRates(0, route.VolumeRate(cell)))));
@@ -734,26 +724,25 @@ public sealed class LayoutValidationPipeline
                     allIssues.Add(new ValidationIssue("TRANSPORT_NOT_REGISTERED", ValidationSeverity.Error,
                         $"A rota '{route.NetId}' usa uma conexão, peça ou vazão indisponível nas regras atuais. Recalcule o layout."));
             }
-            if (layout.Routes.Values.Any(route => route.Package is not null || route.Cells.Any(cell => cell.UnitsPerVolume > 1)))
+            var physicalPieces = layout.Routes.Values
+                .SelectMany(route => route.Cells.Select(cell => (route, cell)))
+                .Where(use => use.cell.Kind != TransportSegmentKind.MachineBypass && use.cell.PieceId is not null)
+                .GroupBy(use => (use.cell.PieceId, Origin: use.cell.PieceOrigin ?? use.cell.Cell, use.cell.PieceHeading));
+            foreach (var group in physicalPieces)
             {
-                var physicalPieces = layout.Routes.Values
-                    .SelectMany(route => route.Cells.Select(cell => (route, cell)))
-                    .Where(use => use.cell.Kind != TransportSegmentKind.MachineBypass && use.cell.PieceId is not null && use.cell.PieceOrigin.HasValue)
-                    .GroupBy(use => (use.cell.PieceId, use.cell.PieceOrigin, use.cell.PieceHeading));
-                foreach (var group in physicalPieces)
+                if (!pieces.TryGetValue(group.Key.PieceId!, out var piece)) continue;
+                double loose = 0, packed = 0;
+                foreach (var (route, cell) in group.DistinctBy(use => use.route.NetId))
                 {
-                    if (!pieces.TryGetValue(group.Key.PieceId!, out var piece)) continue;
-                    var uses = group.DistinctBy(use => use.route.NetId).ToArray();
-                    double packed = uses.Where(use => (use.cell.UnitsPerVolume ?? use.route.SourceUnitsPerVolume) > 1)
-                        .Sum(use => use.route.VolumeRate(use.cell));
-                    double loose = uses.Where(use => (use.cell.UnitsPerVolume ?? use.route.SourceUnitsPerVolume) == 1)
-                        .Sum(use => use.route.VolumeRate(use.cell));
-                    if (packed > 0 && !piece.SupportsRates(loose, packed))
-                        allIssues.Add(new ValidationIssue("TRANSPORT_PACKAGE_CAP", ValidationSeverity.Error,
-                            $"A peça '{piece.DisplayName}' em {group.Key.PieceOrigin} excede a vazão de volumes cadastrada."));
+                    if ((cell.UnitsPerVolume ?? route.SourceUnitsPerVolume) > 1) packed += route.VolumeRate(cell);
+                    else loose += route.VolumeRate(cell);
                 }
+                if (!piece.SupportsRates(loose, packed))
+                    allIssues.Add(new ValidationIssue(packed > 0 ? "TRANSPORT_PACKAGE_CAP" : "TRANSPORT_CAPACITY",
+                        ValidationSeverity.Error,
+                        $"A peça '{piece.DisplayName}' em {group.Key.Origin} excede a vazão de volumes cadastrada.", group.Key.Origin));
             }
         }
-        return new LayoutValidationReport(allIssues);
+        return new LayoutValidationReport(allIssues) { ChangedExits = priorities.ChangedExits };
     }
 }

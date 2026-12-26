@@ -625,14 +625,14 @@ public sealed partial class PlotProfitOptimizer
                 for (int i = 0; i <= limit; i++)
                 {
                     var output = conn.Outputs[orderedIdx[i]];
-                    ReserveOutput(origin + TransportPieceDef.OrientOffset(output.Cell, heading),
+                    ReserveOutput(origin + TransportPieceDef.OrientOffset(output.ExitCell, heading),
                         TransportPieceDef.OrientFace(output.Face, heading), output.MaxDropSightHeight);
                 }
             }
             else
             {
                 foreach (var output in conn.Outputs)
-                    ReserveOutput(origin + TransportPieceDef.OrientOffset(output.Cell, heading),
+                    ReserveOutput(origin + TransportPieceDef.OrientOffset(output.ExitCell, heading),
                         TransportPieceDef.OrientFace(output.Face, heading), output.MaxDropSightHeight);
             }
         }

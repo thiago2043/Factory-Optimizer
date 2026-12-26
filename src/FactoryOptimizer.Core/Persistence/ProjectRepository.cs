@@ -3,6 +3,7 @@ using System.Text.Json.Serialization;
 using FactoryOptimizer.Core.Domain;
 using FactoryOptimizer.Core.Geometry;
 using FactoryOptimizer.Core.Layout;
+using FactoryOptimizer.Core.Optimization;
 using FactoryOptimizer.Core.Rules;
 
 namespace FactoryOptimizer.Core.Persistence;
@@ -16,6 +17,7 @@ public sealed class ProjectDocument
     public BoundingBox3D BuildArea => BuildSpace.OverallBounds;
     public FactoryLayout? Layout { get; }
     public PhysicsConfig Physics { get; }
+    public IReadOnlyList<ActiveMachineMinimum> MinimumActiveMachines { get; init; } = [];
 
     public ProjectDocument(
         string projectName,
@@ -55,6 +57,7 @@ public interface IProjectRepository
 
 public sealed class JsonProjectRepository : IProjectRepository
 {
+    private const int CurrentSchemaVersion = 6;
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         WriteIndented = true,
@@ -73,6 +76,9 @@ public sealed class JsonProjectRepository : IProjectRepository
         ArgumentException.ThrowIfNullOrWhiteSpace(rawData);
         var dto = JsonSerializer.Deserialize<ProjectFileDto>(rawData, JsonOptions)
             ?? throw new InvalidDataException("Arquivo de projeto vazio ou inválido.");
+        if (dto.SchemaVersion < 0 || dto.SchemaVersion > CurrentSchemaVersion)
+            throw new InvalidDataException($"Versão de projeto {dto.SchemaVersion} incompatível com esta versão do aplicativo.");
+        // Os campos opcionais e o fallback de BuildArea em MapFromDto completam os arquivos antigos.
         return MapFromDto(dto);
     }
 
@@ -145,6 +151,7 @@ public sealed class JsonProjectRepository : IProjectRepository
                 InstanceId = a.InstanceId,
                 DisplayName = a.DisplayName,
                 Kind = a.Kind,
+                Tags = a.Tags.Values.ToList(),
                 Origin = CoordDto.From(a.Origin),
                 Size = CoordDto.From(a.UnrotatedSize),
                 RotationQuarterTurns = a.RotationQuarterTurns,
@@ -256,6 +263,7 @@ public sealed class JsonProjectRepository : IProjectRepository
             {
                 Id = t.Id,
                 DisplayName = t.DisplayName,
+                Tags = t.Tags.Values.ToList(),
                 Channel = t.Channel,
                 CustomChannelId = t.CustomChannelId,
                 SegmentKind = t.SegmentKind,
@@ -332,7 +340,8 @@ public sealed class JsonProjectRepository : IProjectRepository
                         PieceEntryDirection = c.PieceEntryDirection,
                         MachineEntryPortId = c.MachineEntryPortId,
                         MachineExitPortId = c.MachineExitPortId,
-                        UnitsPerVolume = c.UnitsPerVolume
+                        UnitsPerVolume = c.UnitsPerVolume,
+                        IsSidePickup = c.IsSidePickup
                     }).ToList()
                 });
             }
@@ -340,8 +349,9 @@ public sealed class JsonProjectRepository : IProjectRepository
 
         return new ProjectFileDto
         {
-            SchemaVersion = 6,
+            SchemaVersion = CurrentSchemaVersion,
             ProjectName = doc.ProjectName,
+            MinimumActiveMachines = doc.MinimumActiveMachines.Count == 0 ? null : doc.MinimumActiveMachines,
             BuildAreaMin = CoordDto.From(doc.BuildArea.Min),
             BuildAreaSize = CoordDto.From(doc.BuildArea.Size),
             BuildSpace = spaceDto,
@@ -384,7 +394,7 @@ public sealed class JsonProjectRepository : IProjectRepository
                 a.AutoPortCaptureHeight,
                 a.AutoPortAcceptsMultipleItems,
                 a.PurchasePrice,
-                a.UseManualPorts)).ToList();
+                a.UseManualPorts, a.Tags)).ToList();
             var platforms = dto.BuildSpace.Platforms?.Select(p => new PlatformFloor(p.Id, p.FloorY, p.MinX, p.MinZ, p.SizeX, p.SizeZ, p.ObjectCount, p.BuildCost)).ToList();
             space = new BuildSpace(allowed, blocked, anchors, platforms);
         }
@@ -519,7 +529,7 @@ public sealed class JsonProjectRepository : IProjectRepository
                 tDto.OutputRateCap,
                 tDto.AllowsTurns,
                 tDto.Connections,
-                tDto.AllowedHeadings, tDto.MaxPackedRatePerSecond, tDto.MaxMixedRatePerSecond, tDto.ColorHex, tDto.StackSize, tDto.Paint, tDto.BufferCapacity, tDto.TakeUnitsPerVolume));
+                tDto.AllowedHeadings, tDto.MaxPackedRatePerSecond, tDto.MaxMixedRatePerSecond, tDto.ColorHex, tDto.StackSize, tDto.Paint, tDto.BufferCapacity, tDto.TakeUnitsPerVolume, tDto.Tags));
         }
 
         var layout = new FactoryLayout(space, ruleset, physics);
@@ -551,7 +561,7 @@ public sealed class JsonProjectRepository : IProjectRepository
                 c.PieceOrigin?.ToCoord(),
                 c.PieceObjectCount, c.PieceHeading, c.OutputIndex,
                 c.PieceEntryCell?.ToCoord(), c.PieceEntryDirection, c.MachineEntryPortId, c.MachineExitPortId,
-                c.UnitsPerVolume is > 0 ? c.UnitsPerVolume : null)).ToList();
+                c.UnitsPerVolume is > 0 ? c.UnitsPerVolume : null, c.IsSidePickup)).ToList();
 
             layout.SetRoute(new TransportRoute(
                 rtDto.NetId,
@@ -568,7 +578,11 @@ public sealed class JsonProjectRepository : IProjectRepository
                 rtDto.Package is { Quantity: > 0 } ? rtDto.Package : catalog.Items.GetValueOrDefault(rtDto.ItemId)?.Package));
         }
 
-        return new ProjectDocument(dto.ProjectName ?? "Projeto", catalog, ruleset, space, layout, physics);
+        layout.RefreshRouteEndpoints();
+        return new ProjectDocument(dto.ProjectName ?? "Projeto", catalog, ruleset, space, layout, physics)
+        {
+            MinimumActiveMachines = dto.MinimumActiveMachines ?? []
+        };
     }
 
     private static PortDto MapPortToDto(PortDef p) => new()
@@ -585,6 +599,7 @@ public sealed class JsonProjectRepository : IProjectRepository
         CaptureHeight = p.CaptureHeight,
         AcceptsMultipleItems = p.AcceptsMultipleItems,
         MaxDropSightHeight = p.MaxDropSightHeight,
+        IsBeltInput = p.IsBeltInput,
         Whitelist = p.ItemFilter.Whitelist.ToList(),
         Blacklist = p.ItemFilter.Blacklist.ToList()
     };
@@ -602,7 +617,7 @@ public sealed class JsonProjectRepository : IProjectRepository
         p.CaptureHeight,
         p.CustomChannelId,
         p.AcceptsMultipleItems,
-        p.MaxDropSightHeight);
+        p.MaxDropSightHeight, p.IsBeltInput);
 
     private static WorldPortDto MapWorldPortToDto(WorldPort wp) => new()
     {
@@ -618,8 +633,10 @@ public sealed class JsonProjectRepository : IProjectRepository
 
     private sealed class ProjectFileDto
     {
-        public int SchemaVersion { get; set; } = 6;
+        public int SchemaVersion { get; set; }
         public string? ProjectName { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public IReadOnlyList<ActiveMachineMinimum>? MinimumActiveMachines { get; set; }
         public CoordDto? BuildAreaMin { get; set; }
         public CoordDto? BuildAreaSize { get; set; }
         public BuildSpaceDto? BuildSpace { get; set; }
@@ -657,6 +674,7 @@ public sealed class JsonProjectRepository : IProjectRepository
         public string InstanceId { get; set; } = string.Empty;
         public string? DisplayName { get; set; }
         public FixedAnchorKind Kind { get; set; }
+        public List<string>? Tags { get; set; }
         public CoordDto? Origin { get; set; }
         public CoordDto? Size { get; set; }
         public int RotationQuarterTurns { get; set; }
@@ -748,6 +766,7 @@ public sealed class JsonProjectRepository : IProjectRepository
         public int CaptureHeight { get; set; }
         public bool AcceptsMultipleItems { get; set; }
         public int? MaxDropSightHeight { get; set; }
+        public bool IsBeltInput { get; set; }
         public List<string>? Whitelist { get; set; }
         public List<string>? Blacklist { get; set; }
     }
@@ -817,6 +836,7 @@ public sealed class JsonProjectRepository : IProjectRepository
 
     private sealed class TransportPieceDto
     {
+        public List<string>? Tags { get; set; }
         public List<VoxelPaint>? Paint { get; set; }
         public int StackSize { get; set; } = 1;
         public int BufferCapacity { get; set; }
@@ -885,6 +905,8 @@ public sealed class JsonProjectRepository : IProjectRepository
         public string? MachineEntryPortId { get; set; }
         public string? MachineExitPortId { get; set; }
         public int? UnitsPerVolume { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public bool IsSidePickup { get; set; }
     }
 
     private sealed class RouteDto
