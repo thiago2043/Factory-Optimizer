@@ -1,8 +1,8 @@
-using FactoryOptimizer.Core.Application;
 using FactoryOptimizer.Core.Domain;
 using FactoryOptimizer.Core.Geometry;
 using FactoryOptimizer.Core.Layout;
 using FactoryOptimizer.Core.Optimization;
+using FactoryOptimizer.Core.Persistence;
 using FactoryOptimizer.Core.Rules;
 using FactoryOptimizer.Core.Solvers.Placement;
 using FactoryOptimizer.Core.Solvers.Production;
@@ -61,33 +61,120 @@ public sealed class Stage45GenericLayeredAndBusTests
         }
     }
 
-    [Fact]
-    public void LinearDeckChainPlacer_PreStackedSingleProcessor_Reaches60MinesOnT3Catalog()
+    [Theory]
+    [InlineData(1, false, 60, 720.0)]
+    [InlineData(3, false, 180, 2160.0)]
+    [InlineData(2, true, 120, 2880.0)]
+    [Trait("Category", "Integration")]
+    public void LayeredOptimizerUsesTheAvailableSectorsAndRecipeYield(int sectorCount, bool customRecipe,
+        int expectedExtractors, double expectedPerMinute)
     {
-        var path = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..",
-            "src", "FactoryOptimizer.Godot", "t1-60-minas-base-t3.fopt.json"));
-        if (!File.Exists(path)) return;
+        string data = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "Fixtures", "T3L-catalogo.fopt.json"));
+        string product = customRecipe ? "tira laminada" : "copper wire";
+        if (customRecipe)
+            data = data.Replace("\"copper wire\"", "\"tira laminada\"", StringComparison.Ordinal)
+                .Replace("\"copper ore\"", "\"minerio cinza\"", StringComparison.Ordinal)
+                .Replace("\"copper ingot\"", "\"lingote cinza\"", StringComparison.Ordinal);
+        var project = new JsonProjectRepository().Deserialize(data);
+        var catalog = project.Catalog;
+        if (customRecipe)
+        {
+            var original = catalog.Recipes["copper wire craft"];
+            catalog.RemoveRecipe(original.Id);
+            catalog.RegisterRecipe(new RecipeDef("laminacao da tira", original.DurationSeconds, original.MachineReference,
+                original.Inputs, new Dictionary<string, double> { [product] = 2 }, inputPositions: original.InputPositions,
+                outputPorts: original.OutputPorts, preserveStacks: original.PreserveStacks));
 
-        var session = new FactorySession();
-        session.LoadProjectFromFile(path);
-        var snapshot = session.CreateOptimizationSnapshot(includeExistingLayout: false);
-        var report = snapshot.ComputePlotProfitSnapshot(
-            new PlotProfitRequest(focusItemId: "copper wire"),
-            new PlacementOptions { UseRepeatableModules = true });
+            // Uma peça menor de outro canal não pode virar o coletor da cadeia sólida.
+            var tubeCell = new GridCoord3D(1, 0, 0);
+            catalog.RegisterTransportPiece(new TransportPieceDef("tubo unitario", "Tubo", FlowChannel.Fluid,
+                TransportSegmentKind.BeltOrPipe, tubeCell, [tubeCell], 99,
+                connections: new TransportConnections([], [new(tubeCell, Direction3D.East)],
+                    InputPorts: [new(tubeCell, Direction3D.West)], BeltInputs: [new(tubeCell, Direction3D.West)])));
+        }
+        var regions = customRecipe
+            ? new[] { new BoundingBox3D(GridCoord3D.Zero, new(30, 14, 30)), new BoundingBox3D(new(30, 0, 0), new(31, 14, 30)) }
+            : project.BuildSpace.AllowedRegions.Take(sectorCount).ToArray();
+        BoundingBox3D[] blocked = customRecipe ? [new(new(60, 0, 29), new(1, 14, 1))] : [];
+        var space = new BuildSpace(regions, blocked, project.BuildSpace.FixedAnchors);
+        var pieces = catalog.TransportPieces.Values.ToArray();
+        var routing = RoutingOptions.FromPhysics(project.Physics) with { TransportPieces = pieces };
+        var report = new PlotProfitOptimizer().OptimizeForMaxProfit(catalog, new PlotProfitRequest(focusItemId: product),
+            space, project.Ruleset, new PlacementOptions { UseRepeatableModules = true },
+            routing, project.Physics);
 
-        Assert.True(report.IsFeasible, report.Message);
-        Assert.NotNull(report.Layout);
+        Assert.True(report.OptimizationReport is { IsFullyValid: true }, report.Message);
         var layout = report.Layout!;
-        var validation = LayoutValidationPipeline.CreateDefault().Validate(
-            layout, session.Catalog.TransportPieces.Values, session.Catalog);
-        Assert.True(validation.IsValid, string.Join("; ", validation.Errors.Select(e => $"{e.Code}:{e.Message}")));
-
         var machines = layout.Placeables.Values.OfType<MachineInstance>().ToArray();
-        Assert.Equal(60, machines.Count(m => m.Definition.Id == "copper mine advanced"));
-        Assert.Equal(1, machines.Count(m => m.Definition.Id == "furnace"));
-        Assert.Equal(1, machines.Count(m => m.Definition.Id == "extruder"));
-        Assert.Single(layout.Space.FixedAnchors.Where(a => a.Kind == FixedAnchorKind.SellZone));
-        Assert.True(report.ActualNetProfitPerMinute >= 161_999.0, $"Lucro inesperado: {report.ActualNetProfitPerMinute}");
+        Assert.Equal(expectedExtractors, machines.Count(m => m.Definition.Id == "copper mine advanced"));
+        Assert.Equal(sectorCount, machines.Count(m => m.Definition.Id == "furnace"));
+        Assert.Equal(sectorCount, machines.Count(m => m.Definition.Id == "extruder"));
+        Assert.Equal(sectorCount, layout.Space.FixedAnchors.Count(a => a.Kind == FixedAnchorKind.SellZone));
+        foreach (var region in regions)
+            Assert.Contains(machines, machine => machine.Definition.Id == "furnace" && region.Contains(machine.Bounds));
+
+        var (before, after) = TransportTimeline.MeasureProduction(layout, catalog, slowestCycle: 5);
+        Assert.False(before.Truncated || after.Truncated);
+        Assert.Equal(before.Machines.Sum(machine => machine.WaitingUnitsOutside),
+            after.Machines.Sum(machine => machine.WaitingUnitsOutside));
+        var sales = layout.Space.FixedAnchors.SelectMany(anchor => anchor.GetExternalPorts()).Select(port => port.Key).ToHashSet();
+        double units = after.Deliveries.Where(delivery => delivery.ItemId == product &&
+            sales.Contains(layout.Routes[delivery.RouteId].TargetPort.Key)).Sum(delivery => delivery.Units);
+        Assert.Equal(expectedPerMinute, units * 60 / after.Seconds, precision: 1);
+    }
+
+    [Theory]
+    [InlineData(false, 30, 1080.0)]
+    [InlineData(true, 24, 864.0)]
+    [Trait("Category", "Integration")]
+    public void LayeredOptimizerUsesPerimeterWhenTallExtractorsCanBeRouted(bool blockedPerimeter, int extractorsPerSector,
+        double expectedPerMinute)
+    {
+        var project = new JsonProjectRepository().LoadFromFile(
+            Path.Combine(AppContext.BaseDirectory, "Fixtures", "T3L-catalogo.fopt.json"));
+        var catalog = project.Catalog;
+        const string product = "pressurized superwood";
+        var routing = RoutingOptions.FromPhysics(project.Physics) with
+        {
+            TransportPieces = catalog.TransportPieces.Values.ToArray()
+        };
+        var space = project.BuildSpace;
+        if (blockedPerimeter)
+        {
+            // Bloqueia o retorno sob cada coletor lateral, em ambos os eixos, sem ocupar as baías duplas.
+            var blocks = space.AllowedRegions.SelectMany(region => new[]
+            {
+                new BoundingBox3D(region.Min + new GridCoord3D(23, 0, 0), new GridCoord3D(2, 1, 30)),
+                new BoundingBox3D(region.Min + new GridCoord3D(0, 0, 23), new GridCoord3D(30, 1, 2))
+            });
+            space = new BuildSpace(space.AllowedRegions, blocks, space.FixedAnchors);
+        }
+        var request = new PlotProfitRequest(focusItemId: product, maxTotalMachines: blockedPerimeter ? 78 : null);
+        var report = new PlotProfitOptimizer().OptimizeForMaxProfit(catalog, request, space, project.Ruleset,
+            new PlacementOptions { UseRepeatableModules = true }, routing, project.Physics);
+        Assert.True(report.OptimizationReport is { IsFullyValid: true }, report.Message);
+
+        var layout = report.Layout!;
+        var machines = layout.Placeables.Values.OfType<MachineInstance>().ToArray();
+        foreach (var region in project.BuildSpace.AllowedRegions)
+        {
+            var local = machines.Where(machine => region.Contains(machine.Bounds)).ToArray();
+            Assert.Equal(extractorsPerSector, local.Count(machine => machine.Definition.Id == "superwood tree farm advanced"));
+            Assert.Single(local.Where(machine => machine.Definition.Id == "press"));
+            Assert.Single(local.Where(machine => machine.Definition.Id == "cutter"));
+        }
+
+        // 2.700 colunas permitem no máximo 108 fazendas maciças de 25 células de base.
+        if (!blockedPerimeter) Assert.Equal(382_320_000, report.LpUpperBoundProfitPerMinute, precision: 0);
+        Assert.Equal(expectedPerMinute * catalog.Items[product].UnitValue, report.ActualNetProfitPerMinute, precision: 0);
+        var buyers = layout.Space.FixedAnchors.Where(anchor => anchor.Kind == FixedAnchorKind.SellZone)
+            .SelectMany(anchor => anchor.GetExternalPorts()).Select(port => port.Key).ToHashSet();
+        var (before, after) = TransportTimeline.MeasureProduction(layout, catalog, slowestCycle: 5);
+        Assert.False(before.Truncated || after.Truncated);
+        Assert.Equal(0, after.Machines.Sum(machine => machine.WaitingUnitsOutside));
+        double sold = after.Deliveries.Where(delivery => delivery.ItemId == product &&
+            buyers.Contains(layout.Routes[delivery.RouteId].TargetPort.Key)).Sum(delivery => delivery.Units);
+        Assert.Equal(expectedPerMinute, sold * 60 / after.Seconds, precision: 1);
     }
 
     [Fact]

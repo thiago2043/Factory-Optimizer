@@ -93,7 +93,14 @@ internal static partial class SidePickupBusPlacer
         var disjoint = DecomposeIntoDisjointBoxes(buildSpace);
         var partitions = new List<IReadOnlyList<BoundingBox3D>>();
         if (disjoint.Count > 1)
+        {
+            // Setores quase iguais podem compartilhar a mesma montagem mesmo com sobras na borda.
+            var commonSize = new GridCoord3D(disjoint.Min(box => box.Size.X),
+                disjoint.Min(box => box.Size.Y), disjoint.Min(box => box.Size.Z));
+            if (disjoint.Any(box => box.Size != commonSize))
+                partitions.Add(disjoint.Select(box => new BoundingBox3D(box.Min, commonSize)).ToArray());
             partitions.Add(disjoint);
+        }
         foreach (bool alongX in new[] { true, false })
         {
             IReadOnlyList<BoundingBox3D> alternative = disjoint.Count > 1
@@ -812,7 +819,7 @@ internal static partial class SidePickupBusPlacer
         new([box], space.BlockedRegions.Where(box.Intersects),
             space.FixedAnchors.Where(anchor => anchor.IsAutoPlaced || box.Intersects(anchor.Bounds)));
 
-    private static BoundingBox3D[] SplitRegion(BoundingBox3D region, bool alongX)
+    internal static BoundingBox3D[] SplitRegion(BoundingBox3D region, bool alongX)
     {
         int length = alongX ? region.Size.X : region.Size.Z;
         if (length < 2) return [];

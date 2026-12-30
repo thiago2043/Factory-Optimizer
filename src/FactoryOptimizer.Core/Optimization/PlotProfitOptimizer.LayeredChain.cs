@@ -1,4 +1,5 @@
 using FactoryOptimizer.Core.Domain;
+using FactoryOptimizer.Core.Geometry;
 using FactoryOptimizer.Core.Layout;
 using FactoryOptimizer.Core.Rules;
 using FactoryOptimizer.Core.Solvers.Placement;
@@ -62,7 +63,7 @@ public sealed partial class PlotProfitOptimizer
             targetRates: targetRates);
 
         var allowedRecipes = pairs.Select(p => p.RecipeId).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var geom = LinearDeckChainPlacer.TryAnalyze(catalog, probePlan, buildSpace, ruleset, rOpt, allowedRecipes);
+        var geom = LinearDeckChainPlacer.TryAnalyze(catalog, probePlan, buildSpace, ruleset, rOpt, allowedRecipes, effectivePhysics);
         if (geom is null || geom.ExtractorRecipeIds.Count == 0)
         {
             OptimizationRunContext.Log($"LAYERED_SKIP analyze_null focus={request.FocusItemId ?? "(livre)"}");
@@ -97,32 +98,6 @@ public sealed partial class PlotProfitOptimizer
             if (allowed < maxExt) maxExt = (int)allowed;
         }
 
-        if (request.MaxTotalMachines is { } maxTotal)
-        {
-            while (maxExt >= 1)
-            {
-                int ch = System.Math.Max(1, (int)System.Math.Ceiling(maxExt * geom.ExtractorUnitRatePerSecond / geom.EffectiveChainRatePerSecond - 1e-6));
-                if (maxExt + ch * stagePairs.Length <= maxTotal) break;
-                maxExt--;
-            }
-        }
-
-        if (request.MaxTotalPower is { } maxPower)
-        {
-            double extPow = extPair.Machine.PowerUsage + extPair.Recipe.ExtraPower;
-            double chainPow = stagePairs.Sum(sp => sp!.Machine.PowerUsage + sp.Recipe.ExtraPower);
-            while (maxExt >= 1)
-            {
-                int ch = System.Math.Max(1, (int)System.Math.Ceiling(maxExt * geom.ExtractorUnitRatePerSecond / geom.EffectiveChainRatePerSecond - 1e-6));
-                if (maxExt * extPow + ch * chainPow <= maxPower + Eps) break;
-                maxExt--;
-            }
-        }
-
-        if (maxExt < 1) return null;
-
-        int chainsNeeded = System.Math.Max(1, (int)System.Math.Ceiling(
-            maxExt * geom.ExtractorUnitRatePerSecond / geom.EffectiveChainRatePerSecond - 1e-6));
         Dictionary<RecipeMachinePair, int> MakeCounts(int ext, int chains)
         {
             var dict = new Dictionary<RecipeMachinePair, int> { [extPair] = ext };
@@ -131,12 +106,11 @@ public sealed partial class PlotProfitOptimizer
             return dict;
         }
 
-        // Respeita orçamento de compra reduzindo extratoras se necessário.
-        while (maxExt >= 1 && !IsWithinInventoryAndBudget(catalog, request, MakeCounts(maxExt, chainsNeeded)))
+        int chainsNeeded = ChainsFor(geom, maxExt);
+        while (maxExt >= 1 && !Fits(MakeCounts(maxExt, chainsNeeded)))
         {
             maxExt--;
-            chainsNeeded = System.Math.Max(1, (int)System.Math.Ceiling(
-                maxExt * geom.ExtractorUnitRatePerSecond / geom.EffectiveChainRatePerSecond - 1e-6));
+            chainsNeeded = ChainsFor(geom, maxExt);
         }
         if (maxExt < 1) return null;
 
@@ -145,44 +119,137 @@ public sealed partial class PlotProfitOptimizer
         var runCtrl = OptimizationRunContext.Current;
         using var layeredWork = runCtrl is not null && runCtrl.ActiveWorkers == 0 ? runCtrl.TrackActiveWork() : null;
 
-        var trialCounts = MakeCounts(maxExt, chainsNeeded);
-        var tp = SolveFixedMachineThroughputLp(catalog, request, trialCounts, buildSpace);
-        if (!tp.Success || tp.NetProfitPerSecond <= incumbentProfitPerSecond + Eps)
-            return null;
+        EvaluatedCandidate? sectorWinner = null;
+        if (pOpt.UseRepeatableModules && buildSpace.FixedAnchors.All(anchor => anchor.IsAutoPlaced))
+        {
+            var regions = SidePickupBusPlacer.DecomposeIntoDisjointBoxes(buildSpace);
+            if (regions.Count == 1 && chainsNeeded > 1)
+            {
+                var region = regions[0];
+                regions = SidePickupBusPlacer.SplitRegion(region, alongX: region.Size.X >= region.Size.Z).ToList();
+            }
 
-        OptimizationRunContext.Log($"LAYERED_TRY focus={request.FocusItemId ?? "(livre)"} ext={maxExt} chains={chainsNeeded} stack={geom.UsesPreStacking} est=${tp.NetProfitPerSecond * 60:N1}/min");
-        var built = LinearDeckChainPlacer.TryBuild(
-            catalog, probePlan, buildSpace, ruleset, layeredPlacement, layeredRouting, _routingSolver,
-            maxExt, chainsNeeded, geom);
-        if (built is null) return null;
+            if (regions.Count > 1)
+            {
+                var layout = new FactoryLayout(buildSpace.WithoutAutoPlacedAnchors(), ruleset, effectivePhysics);
+                var reusable = new Dictionary<(GridCoord3D SectorSize, int Extractors, int Chains), FactoryLayout?>();
+                int extractors = 0;
+                int chains = 0;
+                int copies = 0;
+                foreach (var region in regions.OrderByDescending(region => region.Volume))
+                {
+                    OptimizationRunContext.ThrowIfCancellationRequested();
+                    if (extractors == maxExt || copies == request.MaxModuleCopiesToSearch) break;
+                    var sector = new BuildSpace([region], buildSpace.BlockedRegions.Where(region.Intersects),
+                        buildSpace.FixedAnchors, buildSpace.Platforms);
+                    var local = LinearDeckChainPlacer.TryAnalyze(catalog, probePlan, sector, ruleset, layeredRouting,
+                        allowedRecipes, effectivePhysics);
+                    if (local is null) continue;
 
-        evaluatedCount++;
-        var val = _validationPipeline.Validate(built.Layout, layeredRouting.TransportPieces, catalog);
-        if (!val.IsValid)
-        {
-            OptimizationRunContext.Log($"LAYERED_REJECT validation errors={val.Errors.Count} [{string.Join("; ", val.Errors.Take(5).Select(e => $"{e.Code}:{e.Message}"))}]");
-            return null;
-        }
-        var verified = EvaluateMachineMinimum(catalog, request, pairs, built.Layout,
-            layeredRouting, request.MinimumActiveMachines, moduleCopies: 1);
-        if (verified is not null && verified.NetProfitPerSecond > incumbentProfitPerSecond + Eps)
-        {
-            OptimizationRunContext.Log($"LAYERED_VERIFIED machines={built.Layout.Placeables.Count} profit={verified.NetProfitPerSecond * 60:0.##}/min");
-            return verified;
+                    int available = System.Math.Min(local.MaxExtractors, maxExt - extractors);
+                    while (available > 0 && !Fits(MakeCounts(extractors + available, chains + ChainsFor(local, available))))
+                        available--;
+
+                    // O encaixe da fileira lateral pode falhar no roteamento. Preserve as baías regulares nesse caso.
+                    foreach (int count in new[] { available, System.Math.Min(available, local.RegularExtractorCapacity) }
+                        .Distinct().Where(count => count > 0))
+                    {
+                        int localChains = ChainsFor(local, count);
+                        var key = (region.Size, count, localChains);
+                        bool canReuse = sector.BlockedRegions.Count == 0;
+                        if (!canReuse || !reusable.TryGetValue(key, out var unit))
+                        {
+                            evaluatedCount++;
+                            OptimizationRunContext.Log($"LAYERED_SECTOR origin={region.Min} size={region.Size} ext={count} chains={localChains}");
+                            unit = LinearDeckChainPlacer.TryBuild(catalog, probePlan, sector, ruleset, layeredPlacement,
+                                layeredRouting, _routingSolver, count, localChains, local)?.Layout;
+                            if (canReuse) reusable.Add(key, unit);
+                        }
+                        if (unit is null) continue;
+
+                        // Preserve a orientação das peças copiadas. Teste as prioridades também na fronteira dos setores.
+                        var combined = AddTranslatedModule(unit, layout, region.Min - unit.Space.OverallBounds.Min, copies + 1);
+                        if (!_validationPipeline.Validate(combined, layeredRouting.TransportPieces, catalog).IsValid) continue;
+
+                        if (request.CashBudget is { } budget)
+                        {
+                            var placedCounts = combined.Placeables.Values.OfType<MachineInstance>()
+                                .GroupBy(machine => machine.Definition.Id, StringComparer.OrdinalIgnoreCase)
+                                .ToDictionary(group => group.Key, group => group.Count(), StringComparer.OrdinalIgnoreCase);
+                            var (_, machineCost) = ComputePurchaseBreakdown(catalog, request, placedCounts);
+                            if (machineCost + ComputeInfrastructureCost(catalog, request, combined, layeredRouting) > budget + Eps)
+                                continue;
+                        }
+
+                        layout = combined;
+                        extractors += count;
+                        chains += localChains;
+                        copies++;
+                        break;
+                    }
+                }
+
+                if (copies > 0)
+                {
+                    sectorWinner = EvaluateMachineMinimum(catalog, request, pairs, layout, layeredRouting,
+                        request.MinimumActiveMachines, moduleCopies: copies);
+                    if (sectorWinner is not null)
+                        OptimizationRunContext.Log($"LAYERED_SECTORS_VERIFIED sectors={copies} ext={extractors} profit={sectorWinner.NetProfitPerSecond * 60:0.##}/min");
+                }
+            }
         }
 
-        if (verified is null)
+        int ChainsFor(LayeredChainGeometry geometry, int count) =>
+            System.Math.Max(1, (int)System.Math.Ceiling(
+                count * geometry.ExtractorUnitRatePerSecond / geometry.EffectiveChainRatePerSecond - 1e-6));
+
+        bool Fits(Dictionary<RecipeMachinePair, int> counts) => IsWithinInventoryAndBudget(catalog, request, counts) &&
+            (!request.MaxTotalPower.HasValue || counts.Sum(entry =>
+                entry.Value * (entry.Key.Machine.PowerUsage + entry.Key.Recipe.ExtraPower)) <= request.MaxTotalPower.Value + Eps);
+
+        double floor = System.Math.Max(incumbentProfitPerSecond, sectorWinner?.NetProfitPerSecond ?? 0);
+        foreach (int count in new[] { maxExt, System.Math.Min(maxExt, geom.RegularExtractorCapacity) }
+            .Distinct().Where(count => count > 0))
         {
-            double slow = built.Layout.Placeables.Values.OfType<MachineInstance>()
-                .SelectMany(m => m.AssignedRecipeIds.Select(r => 1.0 / catalog.Recipes[r].CyclesPerSecond(m.Definition, 1)))
-                .DefaultIfEmpty(1).Max();
-            var (b, a) = TransportTimeline.MeasureProduction(built.Layout, catalog, slow);
-            OptimizationRunContext.Log($"LAYERED_REJECT timeline beforeTrunc={b.Truncated} afterTrunc={a.Truncated} wrong={a.Machines.Any(m => m.WrongItemAtFront)} wait={b.Machines.Sum(m => m.WaitingUnitsOutside)}->{a.Machines.Sum(m => m.WaitingUnitsOutside)} machines={built.Layout.Placeables.Count} routes={built.Layout.Routes.Count}");
+            int trialChains = ChainsFor(geom, count);
+            var trialCounts = MakeCounts(count, trialChains);
+            var tp = SolveFixedMachineThroughputLp(catalog, request, trialCounts, buildSpace);
+            if (!tp.Success || tp.NetProfitPerSecond <= floor + System.Math.Max(Eps, floor * 1e-10))
+                continue;
+
+            OptimizationRunContext.Log($"LAYERED_TRY focus={request.FocusItemId ?? "(livre)"} ext={count} chains={trialChains} stack={geom.UsesPreStacking} est=${tp.NetProfitPerSecond * 60:N1}/min");
+            var built = LinearDeckChainPlacer.TryBuild(catalog, probePlan, buildSpace, ruleset, layeredPlacement,
+                layeredRouting, _routingSolver, count, trialChains, geom);
+            if (built is null) continue;
+
+            evaluatedCount++;
+            var val = _validationPipeline.Validate(built.Layout, layeredRouting.TransportPieces, catalog);
+            if (!val.IsValid)
+            {
+                OptimizationRunContext.Log($"LAYERED_REJECT validation errors={val.Errors.Count} [{string.Join("; ", val.Errors.Take(5).Select(e => $"{e.Code}:{e.Message}"))}]");
+                continue;
+            }
+            var verified = EvaluateMachineMinimum(catalog, request, pairs, built.Layout,
+                layeredRouting, request.MinimumActiveMachines, moduleCopies: 1);
+            if (verified is not null && verified.NetProfitPerSecond > floor + Eps)
+            {
+                OptimizationRunContext.Log($"LAYERED_VERIFIED machines={built.Layout.Placeables.Count} profit={verified.NetProfitPerSecond * 60:0.##}/min");
+                return verified;
+            }
+
+            if (verified is null)
+            {
+                double slow = built.Layout.Placeables.Values.OfType<MachineInstance>()
+                    .SelectMany(m => m.AssignedRecipeIds.Select(r => 1.0 / catalog.Recipes[r].CyclesPerSecond(m.Definition, 1)))
+                    .DefaultIfEmpty(1).Max();
+                var (b, a) = TransportTimeline.MeasureProduction(built.Layout, catalog, slow);
+                OptimizationRunContext.Log($"LAYERED_REJECT timeline beforeTrunc={b.Truncated} afterTrunc={a.Truncated} wrong={a.Machines.Any(m => m.WrongItemAtFront)} wait={b.Machines.Sum(m => m.WaitingUnitsOutside)}->{a.Machines.Sum(m => m.WaitingUnitsOutside)} machines={built.Layout.Placeables.Count} routes={built.Layout.Routes.Count}");
+            }
+            else
+            {
+                OptimizationRunContext.Log($"LAYERED_REJECT profit={verified.NetProfitPerSecond * 60:0.##}/min <= {floor * 60:0.##}/min");
+            }
         }
-        else
-        {
-            OptimizationRunContext.Log($"LAYERED_REJECT profit={verified.NetProfitPerSecond * 60:0.##}/min <= {incumbentProfitPerSecond * 60:0.##}/min");
-        }
-        return null;
+        return sectorWinner;
     }
 }

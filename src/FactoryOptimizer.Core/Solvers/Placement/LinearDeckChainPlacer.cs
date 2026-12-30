@@ -27,6 +27,7 @@ internal sealed record LayeredChainGeometry(
     string ExtractorMachineId,
     IReadOnlyList<LinearStageInfo> Stages,
     int MaxExtractors,
+    int RegularExtractorCapacity,
     int MinChains,
     int MaxChains,
     bool UsesPreStacking,
@@ -61,13 +62,14 @@ internal static class LinearDeckChainPlacer
         BuildSpace buildSpace,
         GameRuleset ruleset,
         RoutingOptions routingOptions,
-        IReadOnlySet<string>? allowedRecipeIds = null)
+        IReadOnlySet<string>? allowedRecipeIds = null,
+        PhysicsConfig? physics = null)
     {
-        if (!ruleset.Is3D || !ruleset.SupportsFreefall ||
+        if (!ruleset.Is3D || !ruleset.SupportsFreefall || !routingOptions.AllowDirectCoupling ||
             ruleset is Voxel3DRuleset { RequireGroundOrSupport: true })
             return null;
 
-        if (buildSpace.BlockedRegions.Count > 0 || buildSpace.Platforms.Count > 0)
+        if (buildSpace.Platforms.Count > 0)
             return null;
 
         var autoSells = buildSpace.FixedAnchors
@@ -78,15 +80,16 @@ internal static class LinearDeckChainPlacer
             buildSpace.FixedAnchors.Any(a => !a.IsAutoPlaced && a.Kind == FixedAnchorKind.SellZone))
             return null;
 
-        var pieces = routingOptions.TransportPieces ?? catalog.TransportPieces.Values.ToArray();
-        if (!TrySelectTransportPieces(pieces, out var flatBelt, out _, out var stackPacer))
-            return null;
-
         var chain = TryExtractLinearChain(catalog, plan, allowedRecipeIds);
         if (chain is null)
             return null;
 
         var (extractors, stages, rawItem, soldItem) = chain.Value;
+        var pieces = routingOptions.TransportPieces ?? catalog.TransportPieces.Values.ToArray();
+        if (!catalog.Items.TryGetValue(rawItem, out var rawDefinition) ||
+            !TrySelectTransportPieces(pieces, rawDefinition.ChannelId, out var flatBelt, out _, out var stackPacer))
+            return null;
+
         var extDef = extractors[0].Def;
         if (extractors.Any(e => e.Def.Size != extDef.Size))
             return null;
@@ -100,7 +103,7 @@ internal static class LinearDeckChainPlacer
             return null;
 
         // Verifica se a extratora permite queda livre de 1 bloco e não exige esteira adjacente.
-        var tempLayout = new FactoryLayout(buildSpace, ruleset, new PhysicsConfig
+        var tempLayout = new FactoryLayout(buildSpace, ruleset, physics ?? new PhysicsConfig
         {
             AllowDirectCoupling = routingOptions.AllowDirectCoupling,
             AllowMixedItemsOnLine = routingOptions.AllowMixedItemsOnLine,
@@ -108,25 +111,30 @@ internal static class LinearDeckChainPlacer
             BeltSpeedCellsPerSecond = routingOptions.BeltSpeedCellsPerSecond
         });
         bool allowDropOne = CanExtractorDropOne(tempLayout, extDef);
-        int? perimeterDeck1Y = allowDropOne && deck1Y - 1 >= bounds.Min.Y + maxProcH
-            ? deck1Y - 1
-            : null;
+        int? perimeterDeck1Y = GetPerimeterHeight(bounds, deck1Y, deckCount, allowDropOne);
 
         var canopy = ExtractorDeckPacker.Pack(buildSpace, extDef, flatBelt, deck1Y, deckCount, allowDropOne, perimeterDeck1Y);
         if (canopy.TotalCapacity < 1)
             return null;
 
-        double looseBeltRate = System.Math.Min(flatBelt.MaxRatePerSecond, routingOptions.MaxChannelRatePerCell);
+        double looseBeltRate = System.Math.Min(flatBelt.MaxRatePerSecond, routingOptions.GetChannelRateCap(rawDefinition.ChannelId));
         bool allPreserveStacks = stackPacer is not null &&
             stackPacer.ChannelId == flatBelt.ChannelId &&
             stages.All(s => s.Recipe.PreserveStacks);
         int stackSize = allPreserveStacks ? stackPacer!.StackSize : 1;
         double packedBeltRate = allPreserveStacks
-            ? System.Math.Min(looseBeltRate * stackSize,
-                (stackPacer!.MaxPackedRatePerSecond ?? double.PositiveInfinity) * stackSize)
+            ? looseBeltRate * stackSize
             : looseBeltRate;
-        double procCap = stages.Min(s => s.CyclesPerSec * s.OutputPerCycle);
-        double effectiveChainRate = System.Math.Min(procCap, packedBeltRate);
+
+        // Compare todas as etapas na mesma unidade: matéria-prima por segundo.
+        double effectiveChainRate = packedBeltRate;
+        double unitsPerRawUnit = 1;
+        foreach (var stage in stages)
+        {
+            double inputPerCycle = stage.Recipe.Inputs[stage.InputItemId];
+            effectiveChainRate = System.Math.Min(effectiveChainRate, stage.CyclesPerSec * inputPerCycle / unitsPerRawUnit);
+            unitsPerRawUnit *= stage.OutputPerCycle / inputPerCycle;
+        }
         if (effectiveChainRate <= Eps)
             return null;
 
@@ -144,6 +152,7 @@ internal static class LinearDeckChainPlacer
             ExtractorMachineId: extDef.Id,
             Stages: stages,
             MaxExtractors: canopy.TotalCapacity,
+            RegularExtractorCapacity: canopy.Groups.Where(group => !group.IsStaggeredPerimeter).Sum(group => group.Slots.Count),
             MinChains: 1,
             MaxChains: maxChains,
             UsesPreStacking: allPreserveStacks,
@@ -172,7 +181,8 @@ internal static class LinearDeckChainPlacer
             return null;
 
         var pieces = routingOptions.TransportPieces ?? catalog.TransportPieces.Values.ToArray();
-        if (!TrySelectTransportPieces(pieces, out var flatBelt, out var belt1, out var stackPacer))
+        if (!TrySelectTransportPieces(pieces, catalog.Items[geom.RawItemId].ChannelId,
+                out var flatBelt, out var belt1, out var stackPacer))
             return null;
 
         var beltByLen = pieces
@@ -211,8 +221,9 @@ internal static class LinearDeckChainPlacer
         // 1. Posiciona as cadeias lineares P1 -> ... -> Pk -> SellZone no térreo.
         var chainHeads = new List<MachineInstance>();
         var directLinks = new List<TransportRoute>();
-        if (!PlaceGroundChains(layout, baseSpace, anchors, instancesByRecipe, groundBlocked,
-                autoSell, geom.Stages, chainsNeeded, chainHeads, directLinks))
+        if (!PlaceGroundChains(catalog, layout, baseSpace, anchors, instancesByRecipe, groundBlocked,
+                autoSell, geom.Stages, chainsNeeded, targetExtractorCount * geom.ExtractorUnitRatePerSecond / chainsNeeded,
+                chainHeads, directLinks))
         {
             OptimizationRunContext.Log($"LAYERED_FAIL groundChains chains={chainsNeeded}");
             return null;
@@ -222,9 +233,7 @@ internal static class LinearDeckChainPlacer
 
         // 2. Empacota as extratoras nos decks superiores respeitando as regras de queda.
         bool allowDropOne = CanExtractorDropOne(layout, extDef);
-        int? perimeterDeck1Y = allowDropOne && deck1Y - 1 >= bounds.Min.Y + maxProcH
-            ? deck1Y - 1
-            : null;
+        int? perimeterDeck1Y = GetPerimeterHeight(bounds, deck1Y, deckCount, allowDropOne);
         var canopy = ExtractorDeckPacker.Pack(layout.Space, extDef, flatBelt, deck1Y, deckCount,
             allowDropOne, perimeterDeck1Y, groundBlocked);
         if (canopy.TotalCapacity < targetExtractorCount)
@@ -273,7 +282,7 @@ internal static class LinearDeckChainPlacer
             return null;
         }
 
-        var effectivePlan = RebuildPlan(catalog, plan, instancesByRecipe, geom, targetExtractorCount, chainsNeeded);
+        var effectivePlan = RebuildPlan(catalog, instancesByRecipe, geom, targetExtractorCount);
         var readOnlyMap = instancesByRecipe.ToDictionary(
             kv => kv.Key,
             kv => (IReadOnlyList<MachineInstance>)kv.Value,
@@ -324,7 +333,9 @@ internal static class LinearDeckChainPlacer
         RoutingOptions routingOptions)
     {
         if (chainHeads.Count == 0) return false;
-        double maxSubRate = System.Math.Min(geom.LooseBeltRatePerSecond, stackPacer.MaxRatePerSecond * stackPacer.StackSize);
+        double stackerVolumeRate = System.Math.Min(stackPacer.MaxRatePerSecond,
+            stackPacer.MaxPackedRatePerSecond ?? double.PositiveInfinity);
+        double maxSubRate = System.Math.Min(geom.LooseBeltRatePerSecond, stackerVolumeRate * stackPacer.StackSize);
         var locked = new HashSet<GridCoord3D>();
         var rawItem = catalog.Items[geom.RawItemId];
         var pieceById = pieces.ToDictionary(p => p.Id, StringComparer.OrdinalIgnoreCase);
@@ -1133,6 +1144,7 @@ internal static class LinearDeckChainPlacer
     }
 
     private static bool PlaceGroundChains(
+        FactoryCatalog catalog,
         FactoryLayout layout,
         BuildSpace baseSpace,
         List<FixedAnchor> anchors,
@@ -1141,24 +1153,48 @@ internal static class LinearDeckChainPlacer
         FixedAnchor sellTemplate,
         IReadOnlyList<LinearStageInfo> stages,
         int chainCount,
+        double rawRatePerChain,
         List<MachineInstance> chainHeads,
         List<TransportRoute> directLinks)
     {
         var bounds = baseSpace.OverallBounds;
-        int y = bounds.Min.Y;
         var sellSize = sellTemplate.UnrotatedSize;
         int totalChainLenX = stages.Sum(s => s.MachineDef.Size.X) + sellSize.X;
         int chainMaxZ = System.Math.Max(stages.Max(s => s.MachineDef.Size.Z), sellSize.Z);
+        int chainHeight = System.Math.Max(sellSize.Y, stages.Max(stage => stage.MachineDef.Size.Y));
         int startX = bounds.Min.X + System.Math.Max(0, (bounds.Size.X - totalChainLenX) / 2);
         int pitchZ = chainMaxZ + 1;
         int totalZ = chainCount * chainMaxZ + (chainCount - 1);
         int startZ = bounds.Min.Z + System.Math.Max(0, (bounds.Size.Z - totalZ) / 2);
+        var chainSize = new GridCoord3D(totalChainLenX, chainHeight, chainMaxZ);
+        var stageRates = new double[stages.Count];
+        double rate = rawRatePerChain;
+        for (int i = 0; i < stages.Count; i++)
+        {
+            var stage = stages[i];
+            double cycles = System.Math.Min(stage.CyclesPerSec, rate / stage.Recipe.Inputs[stage.InputItemId]);
+            rate = cycles * stage.OutputPerCycle;
+            stageRates[i] = rate;
+        }
+        var positions = Enumerable.Range(0, chainCount)
+            .Select(i => new GridCoord3D(startX, bounds.Min.Y, startZ + i * pitchZ)).ToArray();
+        if (positions.Any(origin => !baseSpace.Contains(new BoundingBox3D(origin, chainSize))))
+        {
+            // O centro da caixa envolvente de uma plot irregular pode ficar fora do terreno.
+            positions = SidePickupBusPlacer.DecomposeIntoDisjointBoxes(baseSpace)
+                .Where(region => region.Size.X >= chainSize.X && region.Size.Y >= chainSize.Y)
+                .SelectMany(region => Enumerable.Range(0, (region.Size.Z + 1) / pitchZ).Select(i =>
+                    new GridCoord3D(region.Min.X + (region.Size.X - chainSize.X) / 2, region.Min.Y,
+                        region.Min.Z + i * pitchZ)))
+                .Where(origin => !baseSpace.IntersectsAnyAnchor(new BoundingBox3D(origin, chainSize)))
+                .Take(chainCount).ToArray();
+            if (positions.Length != chainCount) return false;
+        }
 
-        // Posiciona P1 -> ... -> Pk -> SellZone usando rotação 2 (saída para Oeste) ou 0 (saída para Leste) conforme encaixe direto.
+        // Posiciona P1 -> ... -> Pk -> SellZone com a saída voltada para Oeste.
         for (int ci = 0; ci < chainCount; ci++)
         {
-            int curZ = startZ + ci * pitchZ;
-            int curX = startX;
+            var (curX, y, curZ) = positions[ci];
             var sellOrigin = new GridCoord3D(curX, y, curZ + (chainMaxZ - sellSize.Z) / 2);
             string sellId = anchors.Count == 0 ? sellTemplate.InstanceId : $"{sellTemplate.InstanceId}#auto{anchors.Count + 1}";
             var sell = sellTemplate.WithIdentityAndPlacement(sellId, $"{sellTemplate.DisplayName} #{anchors.Count + 1}", sellOrigin, newRotationQuarterTurns: 0);
@@ -1174,6 +1210,8 @@ internal static class LinearDeckChainPlacer
             for (int si = stages.Count - 1; si >= 0; si--)
             {
                 var st = stages[si];
+                var item = catalog.Items[st.OutputItemId];
+                string? requiredPort = st.Recipe.GetOutputPort(item.Id, item.Tags);
                 int rot = 2;
                 var mSize = GridTransform.RotateSizeY(st.MachineDef.Size, rot);
                 int mz = curZ + (chainMaxZ - mSize.Z) / 2;
@@ -1189,9 +1227,15 @@ internal static class LinearDeckChainPlacer
                         layout.Placeables.Values.Any(p => p.Bounds.Intersects(cand.Bounds)))
                         continue;
 
-                    var outs = cand.GetExternalPorts().Where(p => p.Definition.Direction != PortDirection.Input).ToArray();
+                    var ports = cand.GetExternalPorts();
+                    var ordered = requiredPort is null && st.MachineDef.OutputPriority.Count > 0
+                        ? TransportTopology.OrderMachineOutputs(layout, cand, ports)
+                        : ports;
+                    var outs = ordered
+                        .Where(p => (requiredPort is null || p.Definition.Id == requiredPort) &&
+                            p.Definition.AllowsItem(PortDirection.Output, item.ChannelId, item.Id, item.Tags));
                     var ins = (prevMachine is not null ? prevMachine.GetExternalPorts() : ((FixedAnchor)downstream).GetExternalPorts())
-                        .Where(p => p.Definition.Direction != PortDirection.Output).ToArray();
+                        .Where(p => p.Definition.AllowsItem(PortDirection.Input, item.ChannelId, item.Id, item.Tags)).ToArray();
 
                     var match = outs.SelectMany(o => ins.Where(i => o.IsDirectlyConnectedTo(i)).Select(i => (o, i))).FirstOrDefault();
                     if (match.o.Definition is not null)
@@ -1210,17 +1254,17 @@ internal static class LinearDeckChainPlacer
                     instancesByRecipe[st.Alloc.RecipeId] = list = [];
                 list.Add(chosen);
 
-                var outItem = srcOut.Definition.Channel;
                 directLinks.Add(new TransportRoute(
                     netId: $"direct-{chosen.InstanceId}-{st.OutputItemId}",
                     itemId: st.OutputItemId,
-                    channel: outItem,
-                    requiredRatePerSecond: st.CyclesPerSec * st.OutputPerCycle,
+                    channel: item.Channel,
+                    requiredRatePerSecond: stageRates[si],
                     sourcePort: srcOut,
                     targetPort: dstIn,
                     cells: [],
                     totalCost: 0,
-                    isDirectCoupling: true));
+                    isDirectCoupling: true,
+                    customChannelId: item.CustomChannelId));
 
                 prevMachine = chosen;
                 downstream = chosen;
@@ -1304,6 +1348,7 @@ internal static class LinearDeckChainPlacer
 
     private static bool TrySelectTransportPieces(
         IReadOnlyList<TransportPieceDef> pieces,
+        string channelId,
         out TransportPieceDef flatBelt,
         out TransportPieceDef belt1,
         out TransportPieceDef? stackPacer)
@@ -1313,7 +1358,7 @@ internal static class LinearDeckChainPlacer
         stackPacer = null;
 
         var candidate = pieces
-            .Where(p => p.IsFlatHorizontal && !p.IsTeleporter && !p.IsJunctionOnly &&
+            .Where(p => p.ChannelId == channelId && p.IsFlatHorizontal && !p.IsTeleporter && !p.IsJunctionOnly &&
                         p.TakeUnitsPerVolume == 0 && p.StackSize == 1 &&
                         p.Connections is { Outputs.Count: > 0 } && p.BeltInputs.Count > 0)
             .OrderBy(p => p.SweptLocalCells.Count)
@@ -1321,10 +1366,12 @@ internal static class LinearDeckChainPlacer
         if (candidate is null) return false;
         flatBelt = candidate;
         belt1 = candidate;
+        int beltWidth = SpanAlong(candidate.SweptLocalCells, axisX: false);
 
         stackPacer = pieces
             .Where(p => p.ChannelId == candidate.ChannelId && !p.IsTeleporter && !p.IsJunctionOnly &&
-                        p.TakeUnitsPerVolume == 0 && p.StackSize > 1 && p.Connections is { Outputs.Count: > 0 })
+                        p.TakeUnitsPerVolume == 0 && p.StackSize > 1 && p.Connections is { Outputs.Count: > 0 } &&
+                        SpanAlong(p.SweptLocalCells, axisX: false) == beltWidth)
             .OrderBy(p => p.SweptLocalCells.Count)
             .ThenBy(p => p.RoutingCost)
             .FirstOrDefault();
@@ -1346,18 +1393,31 @@ internal static class LinearDeckChainPlacer
         return sight is null || sight >= 1;
     }
 
+    private static int? GetPerimeterHeight(BoundingBox3D bounds, int firstDeckY, int deckCount, bool allowDropOne)
+    {
+        // Num único andar, manter a fileira lateral na mesma altura libera espaço para retornar sob a esteira.
+        int height = deckCount == 1 ? firstDeckY : firstDeckY - 1;
+        return allowDropOne && height > bounds.Min.Y ? height : null;
+    }
+
     private static ProductionPlan RebuildPlan(
         FactoryCatalog catalog,
-        ProductionPlan original,
         Dictionary<string, List<MachineInstance>> instancesByRecipe,
         LayeredChainGeometry geom,
-        int extCount,
-        int chainCount)
+        int extCount)
     {
         var allocs = new List<RecipeAllocation>();
         var exactByM = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
         var roundByM = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-        double totalRawRate = extCount * geom.ExtractorUnitRatePerSecond;
+        double available = extCount * geom.ExtractorUnitRatePerSecond;
+        var processingCycles = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+        foreach (var stage in geom.Stages)
+        {
+            double cycles = System.Math.Min(instancesByRecipe[stage.Recipe.Id].Count * stage.CyclesPerSec,
+                available / stage.Recipe.Inputs[stage.InputItemId]);
+            processingCycles.Add(stage.Recipe.Id, cycles);
+            available = cycles * stage.OutputPerCycle;
+        }
 
         foreach (var (rId, list) in instancesByRecipe)
         {
@@ -1366,7 +1426,7 @@ internal static class LinearDeckChainPlacer
             var md = list[0].Definition;
             double cycles = rec.IsExtractionRecipe
                 ? list.Count * rec.CyclesPerSecond(md, 1)
-                : System.Math.Min(list.Count * rec.CyclesPerSecond(md, 1), totalRawRate);
+                : processingCycles[rId];
             var inputs = rec.Inputs.ToDictionary(kv => kv.Key, kv => kv.Value * cycles, StringComparer.OrdinalIgnoreCase);
             var outputs = rec.Outputs.ToDictionary(kv => kv.Key, kv => kv.Value * cycles, StringComparer.OrdinalIgnoreCase);
             allocs.Add(new RecipeAllocation(rId, md.Id, list.Count, list.Count, cycles, 0, 0, inputs, outputs));
@@ -1375,7 +1435,7 @@ internal static class LinearDeckChainPlacer
         }
 
         var empty = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
-        var targets = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase) { [geom.SoldItemId] = totalRawRate };
+        var targets = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase) { [geom.SoldItemId] = available };
         var flows = ProductionFlows.Build(allocs, empty, targets, empty, Eps, null, catalog);
         return new ProductionPlan(ProductionSolveStatus.Optimal, "Cadeia linear em camadas", 0, allocs,
             exactByM, roundByM, empty, empty, flows, 0, 0, 0, targetRates: targets);

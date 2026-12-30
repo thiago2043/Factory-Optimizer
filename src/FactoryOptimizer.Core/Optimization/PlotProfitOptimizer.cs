@@ -156,7 +156,7 @@ OptimizationRunContext.ThrowIfCancellationRequested();
             return new PlotProfitReport(false, "Nenhuma receita/máquina elegível encontrada no catálogo.");
 
         // 2. Resolve o LP Global de Lucro sob Inventário + Orçamento + Espaço -> Teto Superior Exato (UB)
-        var upperBoundResult = SolveGlobalProfitUpperBoundLp(catalog, request, pairs, ruleset, buildableArea, buildableVolume);
+        var upperBoundResult = SolveGlobalProfitUpperBoundLp(catalog, request, pairs, buildSpace, ruleset, buildableArea, buildableVolume);
         if (!upperBoundResult.Success || upperBoundResult.ProfitPerSecond <= Eps || upperBoundResult.ContinuousCounts.Count == 0)
         {
             var reason = request.InventoryOnly && request.MachineInventory.Count == 0
@@ -335,7 +335,7 @@ OptimizationRunContext.ThrowIfCancellationRequested();
                 OptimizationRunContext.ThrowIfCancellationRequested();
                 var focus = request.WithFocus(item.Id);
                 return (Request: focus, Bound: SolveGlobalProfitUpperBoundLp(
-                    catalog, focus, pairs, ruleset, buildableArea, buildableVolume));
+                    catalog, focus, pairs, buildSpace, ruleset, buildableArea, buildableVolume));
             })
                 .Where(x => x.Bound.Success && x.Bound.ContinuousCounts.Count > 0)
                 .OrderByDescending(x => x.Bound.ProfitPerSecond)
@@ -1312,7 +1312,7 @@ OptimizationRunContext.ThrowIfCancellationRequested();
             void AddBbCandidates(double? budgetCap)
             {
                 var found = SolveIntegerProfitCandidatesBranchAndBound(
-                    catalog, request, pairs, ruleset, buildableArea, buildableVolume, budgetCap);
+                    catalog, request, pairs, buildSpace, ruleset, buildableArea, buildableVolume, budgetCap);
                 foreach (var item in found)
                 {
                     if (!IsWithinInventoryAndBudget(catalog, request, item.Counts)) continue;
@@ -1697,6 +1697,7 @@ OptimizationRunContext.ThrowIfCancellationRequested();
         FactoryCatalog catalog,
         PlotProfitRequest request,
         List<RecipeMachinePair> pairs,
+        BuildSpace buildSpace,
         GameRuleset ruleset,
         double buildableArea,
         double buildableVolume,
@@ -1777,7 +1778,7 @@ OptimizationRunContext.ThrowIfCancellationRequested();
             }
         }
 
-        var rootLp = SolveGlobalProfitUpperBoundLp(catalog, request, pairs, ruleset, buildableArea, buildableVolume, null, budgetCap);
+        var rootLp = SolveGlobalProfitUpperBoundLp(catalog, request, pairs, buildSpace, ruleset, buildableArea, buildableVolume, null, budgetCap);
         if (!rootLp.Success || rootLp.ProfitPerSecond <= Eps || rootLp.ContinuousCounts.Count == 0)
             return results;
 
@@ -1841,7 +1842,7 @@ OptimizationRunContext.ThrowIfCancellationRequested();
                 double curMax = node.Bounds.ContainsKey(branchIdx) ? existingB.Max : double.PositiveInfinity;
                 leftBounds[branchIdx] = (curMin, System.Math.Min(curMax, loCap));
 
-                var leftLp = SolveGlobalProfitUpperBoundLp(catalog, request, pairs, ruleset, buildableArea, buildableVolume, leftBounds, budgetCap);
+                var leftLp = SolveGlobalProfitUpperBoundLp(catalog, request, pairs, buildSpace, ruleset, buildableArea, buildableVolume, leftBounds, budgetCap);
                 nodesSolved++;
                 if (leftLp.Success && leftLp.ProfitPerSecond > Eps &&
                     (results.Count < topKKeep || leftLp.ProfitPerSecond > GetPruneThreshold()))
@@ -1859,7 +1860,7 @@ OptimizationRunContext.ThrowIfCancellationRequested();
                 double curMax = node.Bounds.ContainsKey(branchIdx) ? existingB2.Max : double.PositiveInfinity;
                 rightBounds[branchIdx] = (System.Math.Max(curMin, hiFloor), curMax);
 
-                var rightLp = SolveGlobalProfitUpperBoundLp(catalog, request, pairs, ruleset, buildableArea, buildableVolume, rightBounds, budgetCap);
+                var rightLp = SolveGlobalProfitUpperBoundLp(catalog, request, pairs, buildSpace, ruleset, buildableArea, buildableVolume, rightBounds, budgetCap);
                 nodesSolved++;
                 if (rightLp.Success && rightLp.ProfitPerSecond > Eps &&
                     (results.Count < topKKeep || rightLp.ProfitPerSecond > GetPruneThreshold()))
@@ -1879,6 +1880,7 @@ OptimizationRunContext.ThrowIfCancellationRequested();
         FactoryCatalog catalog,
         PlotProfitRequest request,
         List<RecipeMachinePair> pairs,
+        BuildSpace buildSpace,
         GameRuleset ruleset,
         double buildableArea,
         double buildableVolume,
@@ -2084,6 +2086,25 @@ OptimizationRunContext.ThrowIfCancellationRequested();
         }
         double spaceCap = (ruleset.Is3D ? buildableVolume : buildableArea) * request.PlotFillFactor;
         lp.AddConstraint("plot_space", spaceCoefs, ConstraintSense.LessOrEqual, spaceCap);
+
+        if (ruleset.Is3D)
+        {
+            // Duas máquinas maciças acima da metade da altura da plot não podem compartilhar uma coluna.
+            int plotHeight = buildSpace.OverallBounds.Size.Y;
+            var footprints = new Dictionary<int, double>();
+            for (int i = 0; i < pairs.Count; i++)
+            {
+                var machine = pairs[i].Machine;
+                if (!machine.HasCustomVoxelMask && 2L * machine.Size.Y > plotHeight)
+                    footprints.Add(pairVarIndices[i], (double)machine.Size.X * machine.Size.Z);
+            }
+            if (footprints.Count > 0)
+            {
+                // A soma é um teto mesmo quando as projeções das regiões permitidas se sobrepõem.
+                double projectedArea = buildSpace.AllowedRegions.Sum(box => (double)box.FootprintArea);
+                lp.AddConstraint("single_layer_footprint", footprints, ConstraintSense.LessOrEqual, projectedArea);
+            }
+        }
 
         if (request.MaxTotalPower.HasValue)
         {
