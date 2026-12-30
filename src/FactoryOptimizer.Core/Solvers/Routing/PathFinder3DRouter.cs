@@ -498,11 +498,16 @@ public sealed class PathFinder3DRouter : IRoutingSolver
         }
         orderedNets = GroupSplitSiblings(orderedNets);
         var collectorNets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var group in orderedNets.Where(net => net.PreferPackedDelivery && net.Package is null)
+        foreach (var group in orderedNets.Where(net => (net.PreferPackedDelivery || net.MinimumArrivalUnitsPerVolume > 1) && net.Package is null)
             .GroupBy(net => (Owner: layout.GetPlaceableIdsAt(net.TargetPort.WorldCell).FirstOrDefault(),
                 net.ItemId, net.EffectiveChannelId)))
         {
             if (group.Key.Owner is null || group.Count() < 2) continue;
+            if (group.Any(net => net.MinimumArrivalUnitsPerVolume > 1))
+            {
+                collectorNets.UnionWith(group.Select(net => net.NetId));
+                continue;
+            }
             var matching = pieceLookup.Values.Where(piece => piece.ChannelId == group.Key.EffectiveChannelId).ToArray();
             double looseCapacity = matching.Where(piece => piece.IsFlatHorizontal && piece.StackSize == 1)
                 .Select(piece => piece.MaxRatePerSecond).DefaultIfEmpty(0).Max();
@@ -1336,7 +1341,8 @@ public sealed class PathFinder3DRouter : IRoutingSolver
             return null;
         }
 
-        if (opt.AllowDirectCoupling)
+        bool mustPackBeforeArrival = net.SourceUnitsPerVolume < net.MinimumArrivalUnitsPerVolume;
+        if (opt.AllowDirectCoupling && !mustPackBeforeArrival)
         {
             foreach (var tp in candidateTargets)
             {
@@ -1397,7 +1403,7 @@ public sealed class PathFinder3DRouter : IRoutingSolver
                 validGoals.Add(new GoalTarget(tp, gCell, gDir));
         }
 
-        if (!sourceRequiresAdjacentInput && !sourceRequiresBelt &&
+        if (!mustPackBeforeArrival && !sourceRequiresAdjacentInput && !sourceRequiresBelt &&
             opt.ChannelCatalog?.GetValueOrDefault(net.EffectiveChannelId)?.IsWireless == true)
         {
             foreach (var target in candidateTargets)
@@ -1514,10 +1520,10 @@ public sealed class PathFinder3DRouter : IRoutingSolver
             return null;
         }
 
-        if (ActivePackCollectors.Value?.Contains(net.NetId) == true)
+        if (mustPackBeforeArrival || ActivePackCollectors.Value?.Contains(net.NetId) == true)
         {
             var packed = RunAStar(allActivePieces, requireDepth: 0, requirePacked: true);
-            if (packed is not null) return packed;
+            if (packed is not null || mustPackBeforeArrival) return packed;
         }
 
         bool triedUsableSimple = false;
@@ -1578,6 +1584,8 @@ public sealed class PathFinder3DRouter : IRoutingSolver
         TransportRoute? RunAStar(List<TransportPieceDef> activePieces, int requireDepth,
             bool requirePacked = false, bool complexFallback = false)
         {
+            requirePacked |= mustPackBeforeArrival;
+            int minArrivalUnits = System.Math.Max(net.MinimumArrivalUnitsPerVolume, requirePacked ? 2 : 1);
         bool requireSplit = requireDepth > 0;
         bool hasUpwardPiece = activePieces.Any(p =>
             p.ExitLocalOffset.Y > 0 ||
@@ -1782,7 +1790,7 @@ bool hasNearbySiblingRr = false;
             if (!closed.Add(current)) continue;
 
             bool onlyHighSightAir = current.IsHorizontalAirGap && current.MaxHorizontalSight < 2;
-            if (!onlyHighSightAir && current.SplitterDepth >= requireDepth && (!requirePacked || current.UnitsPerVolume > 1) && goalsByCell.Contains(current.Cell))
+            if (!onlyHighSightAir && current.SplitterDepth >= requireDepth && current.UnitsPerVolume >= minArrivalUnits && goalsByCell.Contains(current.Cell))
             {
                 double arrivedVolRate = net.VolumeRate(current.UnitsPerVolume);
                 foreach (var g in goalsByCell[current.Cell])
@@ -1803,7 +1811,7 @@ bool hasNearbySiblingRr = false;
             }
 
             if (!onlyHighSightAir && current != startState && canUseFreefall && opt.AllowBackboardFreefall && !current.IncomingDir.IsVertical() &&
-                !current.MustTurn && current.SplitterDepth >= requireDepth && (!requirePacked || current.UnitsPerVolume > 1))
+                !current.MustTurn && current.SplitterDepth >= requireDepth && current.UnitsPerVolume >= minArrivalUnits)
             {
                 var cover = current.Cell.Step(current.IncomingDir);
                 foreach (var g in goalsByCell[cover.Step(Direction3D.Up)])
@@ -1822,6 +1830,9 @@ bool hasNearbySiblingRr = false;
 
             foreach (var passage in onlyHighSightAir ? Array.Empty<TransportTopology.MachinePassage>() : passages[current.Cell])
             {
+                if (mustPackBeforeArrival && layout.Placeables.GetValueOrDefault(passage.MachineId) is MachineInstance machine &&
+                    machine.Definition.InputPaths.GetValueOrDefault(passage.Input.Definition.Id)?.TakeUnitsPerVolume > 0)
+                    continue;
                 if (current.RequiresBelt && !passage.Input.Definition.IsBeltInput) continue;
                 if (!passage.SupportsRate(net.VolumeRate(current.UnitsPerVolume))) continue;
                 var entryDirection = passage.Input.WorldFace.Opposite();
@@ -2127,7 +2138,7 @@ bool hasNearbySiblingRr = false;
                     continue;
 
                 // Passo de 1 bloco vazio horizontal (exclusivo de peças com MaxHorizontalSight >= 2).
-                if (!current.IsHorizontalAirGap && !direction.IsVertical() &&
+                if (opt.AllowHorizontalAirGaps && !current.IsHorizontalAirGap && !direction.IsVertical() &&
                     !(atSourcePort && sourceRequiresAdjacentInput) &&
                     !goalsByCell.Contains(current.Cell) &&
                     (current.MaxHorizontalSight >= 2 || anyPieceHighHorizInput) &&

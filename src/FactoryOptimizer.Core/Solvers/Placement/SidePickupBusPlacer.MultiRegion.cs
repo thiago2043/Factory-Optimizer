@@ -22,12 +22,20 @@ internal static partial class SidePickupBusPlacer
         IReadOnlySet<string>? allowedRecipeIds = null,
         bool includeExperimentalDenseL = false)
     {
-        if (buildSpace.AllowedRegions.Count <= 1 ||
-            buildSpace.BlockedRegions.Count > 0 ||
-            buildSpace.Platforms.Count > 0)
+        if (buildSpace.Platforms.Count > 0)
             return [];
 
         var results = new List<SidePickupBusGeometry>();
+
+        // Estratégia preferencial em L centralizado: 35 consumidoras no térreo, 1+2 ou 2+2 processadores e 90+90 extratoras.
+        var centralL = TryBuildCentralLGeometry(catalog, probePlan, buildSpace, ruleset, routingOptions, allowedRecipeIds);
+        if (centralL is not null)
+            results.Add(centralL);
+
+        // Estratégia preferencial em L centralizado com pós-processamento (49 pós, 29 duplos, 4 proc, 77+77 extratoras).
+        var centralLPost = TryBuildCentralLPostGeometry(catalog, probePlan, buildSpace, ruleset, routingOptions, allowedRecipeIds);
+        if (centralLPost is not null)
+            results.Add(centralLPost);
 
         // Estratégia preferencial em L compacto: 2 conjuntos de processadores, baías puras sem buracos e zonas de venda compartilhadas.
         var unifiedL = TryBuildUnifiedLGeometry(catalog, probePlan, buildSpace, ruleset, routingOptions, allowedRecipeIds);
@@ -81,22 +89,40 @@ internal static partial class SidePickupBusPlacer
             }
         }
 
-        // Estratégia A: partição retangular disjunta em tiles independentes (fallback universal).
-        var tiles = DecomposeIntoDisjointBoxes(buildSpace);
-        if (tiles.Count >= 2)
+        // As mesmas regiões permitem setores menores ou faixas adjacentes contínuas.
+        var disjoint = DecomposeIntoDisjointBoxes(buildSpace);
+        var partitions = new List<IReadOnlyList<BoundingBox3D>>();
+        if (disjoint.Count > 1)
+            partitions.Add(disjoint);
+        foreach (bool alongX in new[] { true, false })
         {
-            var tileTopos = tiles
-                .Select(t => TryAnalyzeTopology(catalog, probePlan, buildSpace, ruleset, routingOptions,
-                    allowedRecipeIds, enforcePlanCounts: false, plotOverride: t, allowMultiRegion: true))
+            IReadOnlyList<BoundingBox3D> alternative = disjoint.Count > 1
+                ? DecomposeIntoHorizontalBands(disjoint, alongX)
+                : SplitRegion(disjoint[0], alongX);
+            if (alternative.Count > 0 && partitions.All(existing => !existing.SequenceEqual(alternative)))
+                partitions.Add(alternative);
+        }
+        foreach (var partition in partitions)
+        foreach (bool compact in new[] { false, true })
+        {
+            if (partition.Where((box, i) => partition.Skip(i + 1).Any(box.Intersects)).Any()) continue;
+            var usable = partition.Select(box => (Box: box, Topology: TryAnalyzeTopology(catalog, probePlan, SectorSpace(buildSpace, box), ruleset, routingOptions,
+                    allowedRecipeIds, enforcePlanCounts: false, plotOverride: box, allowMultiRegion: true,
+                    compactCorridor: compact)))
+                .Where(sector => sector.Topology is not null)
                 .ToArray();
-            if (tileTopos.All(t => t is not null))
+            if (usable.Length != 0)
             {
-                var sample = tileTopos[0]!;
-                int minCons = tileTopos.Sum(t => t!.GroundCap);
-                int maxCons = tileTopos.Sum(t => t!.GroundCap + 1);
-                int maxExtPerChain = tileTopos.Sum(t => t!.ExtPerDeckBay + t.ExtPerEastCol);
-                int maxTotalExt = tileTopos.Sum(t => 2 * t!.ExtPerDeckBay + t.ExtPerEastCol);
-                double maxRate = tileTopos.Sum(t => t!.MaxTrunkItemRatePerSecond);
+                var sample = usable[0].Topology!;
+                int minCons = usable.Sum(t => t.Topology!.GroundCap);
+                int maxCons = minCons + (compact ? 0 : usable.Length);
+                int maxExtPerChain = usable.Sum(t => t.Topology!.ExtPerDeckBay + t.Topology.ExtPerEastCol);
+                int maxTotalExt = usable.Sum(t => 2 * t.Topology!.ExtPerDeckBay + t.Topology.ExtPerEastCol);
+                double maxRate = usable.Sum(t => t.Topology!.MaxTrunkItemRatePerSecond);
+                var bounds = usable.Select(sector => sector.Box).ToArray();
+                var strategy = compact ? "compact_tiles" : "multi_tile";
+                if (results.Any(result => result.Strategy == strategy && result.SectorBounds?.SequenceEqual(bounds) == true))
+                    continue;
 
                 results.Add(new SidePickupBusGeometry(
                     MinConsumers: minCons,
@@ -112,9 +138,11 @@ internal static partial class SidePickupBusPlacer
                     Chain1PreRecipeId: sample.Chain1.PreAlloc?.RecipeId,
                     Chain0ExtractorRecipeIds: sample.Chain0.Extractors.Select(e => e.Alloc.RecipeId).ToArray(),
                     Chain1ExtractorRecipeIds: sample.Chain1.Extractors.Select(e => e.Alloc.RecipeId).ToArray(),
-                    ZoneCount: tiles.Count,
-                    Strategy: "multi_tile",
-                    RequiredFixedPerChain: tiles.Count));
+                    ZoneCount: usable.Length,
+                    Strategy: strategy,
+                    RequiredFixedPerChain: usable.Length,
+                    Chain0PreRecipeId: sample.Chain0.PreAlloc?.RecipeId,
+                    SectorBounds: bounds));
             }
         }
 
@@ -131,17 +159,27 @@ internal static partial class SidePickupBusPlacer
         GameRuleset ruleset,
         PlacementOptions placementOptions,
         RoutingOptions routingOptions,
-        string strategy,
-        IReadOnlySet<string>? allowedRecipeIds = null)
+        SidePickupBusGeometry geometry,
+        IReadOnlySet<string>? allowedRecipeIds,
+        Func<BuildSpace, IReadOnlyList<RecipeAllocation>, ProductionPlan?> planSector)
     {
+        string strategy = geometry.Strategy;
+        if (string.Equals(strategy, "central_l_post", StringComparison.OrdinalIgnoreCase))
+            return TryBuildCentralLPostShape(catalog, plan, buildSpace, ruleset, placementOptions, routingOptions, allowedRecipeIds);
+
+        if (string.Equals(strategy, "central_l", StringComparison.OrdinalIgnoreCase))
+            return TryBuildCentralLShape(catalog, plan, buildSpace, ruleset, placementOptions, routingOptions, allowedRecipeIds);
+
         if (string.Equals(strategy, "unified_l", StringComparison.OrdinalIgnoreCase))
             return TryBuildUnifiedLShape(catalog, plan, buildSpace, ruleset, placementOptions, routingOptions, allowedRecipeIds);
 
         if (string.Equals(strategy, "dense_l", StringComparison.OrdinalIgnoreCase))
             return TryBuildDenseLShape(catalog, plan, buildSpace, ruleset, placementOptions, routingOptions, allowedRecipeIds);
 
-        if (string.Equals(strategy, "multi_tile", StringComparison.OrdinalIgnoreCase))
-            return TryBuildMultiTile(catalog, plan, buildSpace, ruleset, placementOptions, routingOptions, allowedRecipeIds);
+        bool compactCorridor = string.Equals(strategy, "compact_tiles", StringComparison.OrdinalIgnoreCase);
+        if (compactCorridor || string.Equals(strategy, "multi_tile", StringComparison.OrdinalIgnoreCase))
+            return TryBuildMultiTile(catalog, plan, buildSpace, ruleset, placementOptions, routingOptions, allowedRecipeIds,
+                compactCorridor, geometry.SectorBounds ?? [], planSector);
 
         return null;
     }
@@ -153,7 +191,7 @@ internal static partial class SidePickupBusPlacer
     /// </summary>
     private static LShapeGeometry? TryDetectDenseLShape(BuildSpace buildSpace)
     {
-        var merged = DecomposeIntoHorizontalBands(buildSpace.AllowedRegions);
+        var merged = DecomposeIntoHorizontalBands(DecomposeIntoDisjointBoxes(buildSpace));
         if (merged.Count != 2) return null;
 
         var bar = merged.OrderByDescending(b => b.Size.X).First();
@@ -655,20 +693,24 @@ internal static partial class SidePickupBusPlacer
         GameRuleset ruleset,
         PlacementOptions placementOptions,
         RoutingOptions routingOptions,
-        IReadOnlySet<string>? allowedRecipeIds)
+        IReadOnlySet<string>? allowedRecipeIds,
+        bool compactCorridor,
+        IReadOnlyList<BoundingBox3D> tiles,
+        Func<BuildSpace, IReadOnlyList<RecipeAllocation>, ProductionPlan?> planSector)
     {
-        var tiles = DecomposeIntoDisjointBoxes(buildSpace);
-        if (tiles.Count < 2) return null;
+        if (tiles.Count == 0) return null;
 
         var tileTopos = tiles
-            .Select(t => TryAnalyzeTopology(catalog, plan, buildSpace, ruleset, routingOptions,
-                allowedRecipeIds, enforcePlanCounts: false, plotOverride: t, allowMultiRegion: true))
+            .Select(t => TryAnalyzeTopology(catalog, plan, SectorSpace(buildSpace, t), ruleset, routingOptions,
+                allowedRecipeIds, enforcePlanCounts: false, plotOverride: t, allowMultiRegion: true,
+                compactCorridor: compactCorridor))
             .ToArray();
         if (tileTopos.Any(t => t is null)) return null;
 
         var sample = tileTopos[0]!;
-        var allSameSize = tiles.All(t => t.Size == tiles[0].Size);
-        if (!allSameSize) return null;
+        var capacities = tileTopos.Select(t => t!.GroundCap).ToArray();
+        var sharedSlots = tileTopos.Select(t => 2 * t!.ExtPerDeckBay + t.ExtPerEastCol).ToArray();
+        var individualSlots = tileTopos.Select(t => t!.ExtPerDeckBay + t.ExtPerEastCol).ToArray();
 
         int tileCount = tiles.Count;
         var baseSpace = buildSpace.WithoutAutoPlacedAnchors();
@@ -677,46 +719,46 @@ internal static partial class SidePickupBusPlacer
         var mergedByRecipe = new Dictionary<string, List<MachineInstance>>(StringComparer.OrdinalIgnoreCase);
         var mergedTrunks = new List<SidePickupTrunkSpec>();
         var mergedReserved = new List<BoundingBox3D>();
-        var clones = new List<SidePickupClonedZone>();
+        var sectors = new List<SidePickupSector>();
 
-        // Distribui consumidores e extratores igualmente entre tiles (restando sobra nos primeiros tiles).
+        // Distribua pela capacidade de cada setor, inclusive quando as faixas têm larguras diferentes.
         int totalCons = sample.Consumer.TotalCount;
-        int baseCons = totalCons / tileCount;
-        int remCons = totalCons % tileCount;
-        var ext0PerTile = SplitAllocations(sample.Chain0.Extractors, tileCount);
-        var ext1PerTile = SplitAllocations(sample.Chain1.Extractors, tileCount);
+        int extraConsumers = totalCons - capacities.Sum();
+        if (extraConsumers < 0 || extraConsumers > (compactCorridor ? 0 : tileCount)) return null;
+        var ext0PerTile = SplitAllocations(sample.Chain0.Extractors, capacities, individualSlots, sharedSlots);
+        var ext1PerTile = SplitAllocations(sample.Chain1.Extractors, capacities, individualSlots, sharedSlots);
+        if (ext0PerTile is null || ext1PerTile is null) return null;
         var sellTemplate = sample.SellTemplate;
 
-        SidePickupBusPlan? tile0Plan = null;
         for (int i = 0; i < tileCount; i++)
         {
             var tileBox = tiles[i];
-            int tileCons = baseCons + (i < remCons ? 1 : 0);
-            var tileSpace = new BuildSpace([tileBox],
-                fixedAnchors: [sellTemplate.WithPlacement(tileBox.Min + new GridCoord3D(tileBox.Size.X / 2, 0, tileBox.Size.Z / 2))]);
+            int tileCons = capacities[i] + (i < extraConsumers ? 1 : 0);
+            var fixedInTile = baseSpace.FixedAnchors.Where(anchor => tileBox.Intersects(anchor.Bounds)).ToArray();
+            if (fixedInTile.Any(anchor => !tileBox.Contains(anchor.Bounds))) return null;
+            var tileSpace = SectorSpace(buildSpace, tileBox).WithReplacedAnchors(
+                [.. fixedInTile, sellTemplate.WithPlacement(tileBox.Min + new GridCoord3D(tileBox.Size.X / 2, 0, tileBox.Size.Z / 2))]);
             var tileAllocs = new List<RecipeAllocation>
             {
                 sample.Consumer.PrimaryAlloc with { RoundedMachines = tileCons },
                 sample.Chain0.FinalAlloc with { RoundedMachines = 1 },
                 sample.Chain1.FinalAlloc with { RoundedMachines = 1 }
             };
+            if (sample.Chain0.PreAlloc is not null)
+                tileAllocs.Add(sample.Chain0.PreAlloc with { RoundedMachines = 1 });
             if (sample.Chain1.PreAlloc is not null)
                 tileAllocs.Add(sample.Chain1.PreAlloc with { RoundedMachines = 1 });
             foreach (var (a, _) in ext0PerTile[i]) if (a.RoundedMachines > 0) tileAllocs.Add(a);
             foreach (var (a, _) in ext1PerTile[i]) if (a.RoundedMachines > 0) tileAllocs.Add(a);
 
-            var empty = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
-            var targetRates = plan.TargetRates ?? empty;
-            var flows = ProductionFlows.Build(tileAllocs, empty, targetRates, empty, 1e-9, null, catalog);
-            var tileProdPlan = new ProductionPlan(ProductionSolveStatus.Optimal, "tile", 0, tileAllocs,
-                empty, new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase), empty, empty, flows, 0, 0, 0,
-                targetRates: targetRates);
-
-            var tPlan = TryBuild(catalog, tileProdPlan, tileSpace, ruleset, placementOptions, routingOptions, allowedRecipeIds);
+            // Cada setor tem seus próprios processadores. Dimensione entradas e saídas pelos recursos dele.
+            var tileProdPlan = planSector(tileSpace, tileAllocs);
+            if (tileProdPlan is null) return null;
+            var tPlan = TryBuild(catalog, tileProdPlan, tileSpace, ruleset, placementOptions, routingOptions, allowedRecipeIds,
+                compactCorridor: compactCorridor);
             if (tPlan is null || !tPlan.Placement.AllPlaced) return null;
 
             var machineMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            var anchorMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
             foreach (var m in tPlan.Placement.Layout.Placeables.Values.OfType<MachineInstance>())
             {
@@ -739,8 +781,8 @@ internal static partial class SidePickupBusPlacer
 
             foreach (var a in tPlan.Placement.Layout.Space.FixedAnchors)
             {
+                if (!a.IsAutoPlaced) continue;
                 string newId = i == 0 ? a.InstanceId : $"t{i}_{a.InstanceId}";
-                anchorMap[a.InstanceId] = newId;
                 mergedAnchors.Add(a.WithIdentityAndPlacement(newId, i == 0 ? a.DisplayName : $"{a.DisplayName} (T{i + 1})", a.Origin));
             }
 
@@ -753,14 +795,7 @@ internal static partial class SidePickupBusPlacer
             }
             mergedReserved.AddRange(tPlan.ReservedBusZones);
 
-            if (i == 0) tile0Plan = tPlan;
-            else if (remCons == 0 && tile0Plan is not null &&
-                     ext0PerTile[i].Select(x => x.Alloc.RoundedMachines).SequenceEqual(ext0PerTile[0].Select(x => x.Alloc.RoundedMachines)) &&
-                     ext1PerTile[i].Select(x => x.Alloc.RoundedMachines).SequenceEqual(ext1PerTile[0].Select(x => x.Alloc.RoundedMachines)))
-            {
-                var offset = tileBox.Min - tiles[0].Min;
-                clones.Add(new SidePickupClonedZone(offset, i, machineMap, anchorMap));
-            }
+            sectors.Add(new SidePickupSector(i, tPlan, machineMap));
         }
 
         mergedLayout.UpdateSpace(baseSpace.WithReplacedAnchors(mergedAnchors));
@@ -769,28 +804,54 @@ internal static partial class SidePickupBusPlacer
             kv => kv.Key,
             kv => (IReadOnlyList<MachineInstance>)kv.Value,
             StringComparer.OrdinalIgnoreCase);
-        var placement = new PlacementResult(mergedLayout, readOnlyMap, [], 0, 0, 0, moduleTileCount: clones.Count + 1);
-        return new SidePickupBusPlan(placement, effectivePlan, mergedTrunks, mergedReserved,
-            SupplyZones: null, IdenticalTileClones: clones.Count == tileCount - 1 ? clones : null);
+        var placement = new PlacementResult(mergedLayout, readOnlyMap, [], 0, 0, 0, moduleTileCount: tileCount);
+        return new SidePickupBusPlan(placement, effectivePlan, mergedTrunks, mergedReserved, Sectors: sectors);
     }
 
-    private static List<List<(RecipeAllocation Alloc, MachineDef Def)>> SplitAllocations(
-        List<(RecipeAllocation Alloc, MachineDef Def)> extractors, int tileCount)
+    private static BuildSpace SectorSpace(BuildSpace space, BoundingBox3D box) =>
+        new([box], space.BlockedRegions.Where(box.Intersects),
+            space.FixedAnchors.Where(anchor => anchor.IsAutoPlaced || box.Intersects(anchor.Bounds)));
+
+    private static BoundingBox3D[] SplitRegion(BoundingBox3D region, bool alongX)
     {
-        var result = Enumerable.Range(0, tileCount)
+        int length = alongX ? region.Size.X : region.Size.Z;
+        if (length < 2) return [];
+        int firstLength = length / 2;
+        var firstSize = alongX
+            ? new GridCoord3D(firstLength, region.Size.Y, region.Size.Z)
+            : new GridCoord3D(region.Size.X, region.Size.Y, firstLength);
+        var offset = alongX ? new GridCoord3D(firstLength, 0, 0) : new GridCoord3D(0, 0, firstLength);
+        return [new(region.Min, firstSize), new(region.Min + offset, region.Size - offset)];
+    }
+
+    private static List<List<(RecipeAllocation Alloc, MachineDef Def)>>? SplitAllocations(
+        List<(RecipeAllocation Alloc, MachineDef Def)> extractors,
+        int[] consumers, int[] individualSlots, int[] freeSlots)
+    {
+        var indices = Enumerable.Range(0, consumers.Length).ToArray();
+        var result = indices
             .Select(_ => new List<(RecipeAllocation, MachineDef)>())
             .ToList();
+        var assigned = new int[consumers.Length];
         foreach (var (alloc, def) in extractors)
         {
-            int q = alloc.RoundedMachines / tileCount;
-            int r = alloc.RoundedMachines % tileCount;
-            for (int i = 0; i < tileCount; i++)
-                result[i].Add((alloc with { RoundedMachines = q + (i < r ? 1 : 0) }, def));
+            var bySector = new int[consumers.Length];
+            for (int n = 0; n < alloc.RoundedMachines; n++)
+            {
+                int i = indices.Where(index => freeSlots[index] > 0 && assigned[index] < individualSlots[index])
+                    .OrderBy(index => (assigned[index] + 1) / (double)consumers[index]).FirstOrDefault(-1);
+                if (i < 0) return null;
+                freeSlots[i]--;
+                assigned[i]++;
+                bySector[i]++;
+            }
+            foreach (int i in indices.Where(index => bySector[index] > 0))
+                result[i].Add((alloc with { RoundedMachines = bySector[i] }, def));
         }
         return result;
     }
 
-    private static List<BoundingBox3D> DecomposeIntoHorizontalBands(IReadOnlyList<BoundingBox3D> regions)
+    private static List<BoundingBox3D> DecomposeIntoHorizontalBands(IReadOnlyList<BoundingBox3D> regions, bool alongX = true)
     {
         var list = new List<BoundingBox3D>(regions);
         bool merged = true;
@@ -803,9 +864,12 @@ internal static partial class SidePickupBusPlacer
                 {
                     var a = list[i];
                     var b = list[j];
-                    if (a.Min.Y == b.Min.Y && a.MaxExclusive.Y == b.MaxExclusive.Y &&
-                        a.Min.Z == b.Min.Z && a.MaxExclusive.Z == b.MaxExclusive.Z &&
-                        (a.MaxExclusive.X == b.Min.X || b.MaxExclusive.X == a.Min.X))
+                    bool adjacent = alongX
+                        ? a.Min.Z == b.Min.Z && a.MaxExclusive.Z == b.MaxExclusive.Z &&
+                          (a.MaxExclusive.X == b.Min.X || b.MaxExclusive.X == a.Min.X)
+                        : a.Min.X == b.Min.X && a.MaxExclusive.X == b.MaxExclusive.X &&
+                          (a.MaxExclusive.Z == b.Min.Z || b.MaxExclusive.Z == a.Min.Z);
+                    if (a.Min.Y == b.Min.Y && a.MaxExclusive.Y == b.MaxExclusive.Y && adjacent)
                     {
                         list[i] = a.Union(b);
                         list.RemoveAt(j);
@@ -818,14 +882,48 @@ internal static partial class SidePickupBusPlacer
         return list.OrderBy(b => b.Min.Z).ThenBy(b => b.Min.X).ToList();
     }
 
-    private static List<BoundingBox3D> DecomposeIntoDisjointBoxes(BuildSpace space)
+    internal static List<BoundingBox3D> DecomposeIntoDisjointBoxes(BuildSpace space)
     {
-        // Preserva regiões disjuntas já fornecidas (ex.: 3 blocos 30x14x30 do L).
-        var raw = space.AllowedRegions.OrderBy(r => r.Min.Z).ThenBy(r => r.Min.X).ToList();
-        bool anyOverlap = false;
-        for (int i = 0; i < raw.Count && !anyOverlap; i++)
-            for (int j = i + 1; j < raw.Count; j++)
-                if (raw[i].Intersects(raw[j])) { anyOverlap = true; break; }
-        return anyOverlap ? DecomposeIntoHorizontalBands(raw) : raw;
+        // Uma célula de duas regiões sobrepostas só pode pertencer a um setor.
+        var disjoint = new List<BoundingBox3D>();
+        foreach (var region in space.AllowedRegions.OrderBy(r => r.Min.Z).ThenBy(r => r.Min.X).ThenByDescending(r => r.Size.X))
+        {
+            var remaining = new List<BoundingBox3D> { region };
+            foreach (var earlier in disjoint.Where(region.Intersects))
+            {
+                remaining = remaining.SelectMany(box => Subtract(box, earlier)).ToList();
+                if (remaining.Count == 0) break;
+            }
+            disjoint.AddRange(remaining);
+        }
+        return disjoint;
+
+        static IEnumerable<BoundingBox3D> Subtract(BoundingBox3D box, BoundingBox3D occupied)
+        {
+            if (!box.Intersects(occupied))
+            {
+                yield return box;
+                yield break;
+            }
+
+            var min = box.Min;
+            var max = box.MaxExclusive;
+            var low = new GridCoord3D(System.Math.Max(min.X, occupied.Min.X), System.Math.Max(min.Y, occupied.Min.Y),
+                System.Math.Max(min.Z, occupied.Min.Z));
+            var high = new GridCoord3D(System.Math.Min(max.X, occupied.MaxExclusive.X), System.Math.Min(max.Y, occupied.MaxExclusive.Y),
+                System.Math.Min(max.Z, occupied.MaxExclusive.Z));
+
+            // Depois de recortar um eixo, só divida a faixa central nos demais eixos.
+            if (min.X < low.X) yield return new(min, max with { X = low.X } - min);
+            if (high.X < max.X) yield return new(min with { X = high.X }, max - (min with { X = high.X }));
+            min = min with { X = low.X };
+            max = max with { X = high.X };
+            if (min.Y < low.Y) yield return new(min, max with { Y = low.Y } - min);
+            if (high.Y < max.Y) yield return new(min with { Y = high.Y }, max - (min with { Y = high.Y }));
+            min = min with { Y = low.Y };
+            max = max with { Y = high.Y };
+            if (min.Z < low.Z) yield return new(min, max with { Z = low.Z } - min);
+            if (high.Z < max.Z) yield return new(min with { Z = high.Z }, max - (min with { Z = high.Z }));
+        }
     }
 }

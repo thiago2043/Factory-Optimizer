@@ -2,6 +2,7 @@ using FactoryOptimizer.Core.Application;
 using FactoryOptimizer.Core.Domain;
 using FactoryOptimizer.Core.Geometry;
 using FactoryOptimizer.Core.Layout;
+using FactoryOptimizer.Core.Optimization;
 using FactoryOptimizer.Core.Rules;
 using FactoryOptimizer.Core.Solvers.Placement;
 using FactoryOptimizer.Core.Solvers.Production;
@@ -17,6 +18,54 @@ namespace FactoryOptimizer.Core.Tests;
 /// </summary>
 public sealed class Stage44MultiRegionBusTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CompactT3CorridorFeedsBothBuffersInFiveBlocks(bool alreadyPacked)
+    {
+        var path = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..",
+            "src", "FactoryOptimizer.Godot", "t3.fopt.json"));
+        if (!File.Exists(path)) return;
+
+        var session = new FactorySession();
+        session.LoadProjectFromFile(path);
+        var catalog = session.Catalog;
+        var reference = session.ActiveLayout!;
+        var plan = new SimplexProductionSolver().Solve(catalog,
+            new ProductionRequest(new Dictionary<string, double> { ["diamond charm"] = 5 }));
+        var pieces = catalog.TransportPieces.Values.ToArray();
+        var options = RoutingOptions.FromPhysics(reference.Physics) with { TransportPieces = pieces };
+        var bus = SidePickupBusPlacer.TryBuild(catalog, plan, reference.Space, reference.Ruleset,
+            new PlacementOptions { Physics = reference.Physics }, options, compactCorridor: true);
+        Assert.NotNull(bus);
+        Assert.Equal(5, bus!.ReservedBusZones[0].Size.Z);
+
+        var layout = bus.Placement.Layout;
+        var occupied = new HashSet<GridCoord3D>();
+        foreach (var trunk in bus.Trunks)
+        {
+            var item = catalog.Items[trunk.ItemId];
+            double sourceRate = alreadyPacked ? 0.8 : 4;
+            var request = new RouteNetRequest(trunk.ItemId, item.Id, item.Channel, sourceRate,
+                trunk.Producer.GetExternalPorts().First(p => p.Definition.Direction != PortDirection.Input),
+                trunk.TailPorts[0], Package: alreadyPacked ? new PackageContents(item.Id, 5) : null);
+            var route = FlowPortMatcher.TryBuildGuidedBusTrunk(layout, catalog, pieces, trunk, request, sourceRate, occupied);
+            Assert.NotNull(route);
+            layout.SetRoute(route!);
+            occupied.UnionWith(route!.Cells.Select(c => c.Cell));
+        }
+        var stackCells = layout.Routes.Values.SelectMany(r => r.Cells).Where(c => c.PieceId is { } id &&
+            catalog.TransportPieces.GetValueOrDefault(id) is { StackSize: > 1 }).ToArray();
+        Assert.NotEmpty(stackCells);
+        Assert.All(stackCells, c => Assert.Equal(catalog.TransportPieces[c.PieceId!].StackSize, c.UnitsPerVolume));
+
+        int consumers = layout.Placeables.Values.OfType<MachineInstance>()
+            .Count(machine => catalog.Recipes[machine.AssignedRecipeIds[0]].InputPositions.Count == 2);
+        Assert.Equal(10, consumers);
+        Assert.Equal(2 * consumers - bus.Trunks.Count, SidePickupPlanner.Connect(layout, catalog, pieces));
+        Assert.Empty(LayoutValidationPipeline.CreateDefault().Validate(layout, pieces, catalog).Errors);
+    }
+
     private static (FactoryCatalog Catalog, ProductionPlan ProbePlan, Voxel3DRuleset Ruleset, PhysicsConfig Physics, FixedAnchor SellTemplate)
         CreateSyntheticBusCatalog()
     {
@@ -185,9 +234,8 @@ public sealed class Stage44MultiRegionBusTests
         var routing = RoutingOptions.FromPhysics(physics) with { TransportPieces = catalog.TransportPieces.Values.ToArray() };
 
         var defaultGeoms = SidePickupBusPlacer.TryAnalyzeMultiRegionGeometries(catalog, probePlan, lSpace, ruleset, routing);
-        var multiTile = Assert.Single(defaultGeoms);
-        Assert.Equal("multi_tile", multiTile.Strategy);
-        Assert.Equal(3, multiTile.ZoneCount);
+        Assert.DoesNotContain(defaultGeoms, g => g.Strategy == "dense_l");
+        var multiTile = Assert.Single(defaultGeoms, g => g.Strategy == "multi_tile" && g.ZoneCount == 3);
         Assert.Equal(3, multiTile.RequiredFixedPerChain);
 
         var allGeoms = SidePickupBusPlacer.TryAnalyzeMultiRegionGeometries(catalog, probePlan, lSpace, ruleset, routing,
@@ -250,37 +298,96 @@ public sealed class Stage44MultiRegionBusTests
         var routing = RoutingOptions.FromPhysics(physics) with { TransportPieces = catalog.TransportPieces.Values.ToArray() };
 
         var geoms = SidePickupBusPlacer.TryAnalyzeMultiRegionGeometries(catalog, probePlan, space, ruleset, routing);
-        var multiTile = Assert.Single(geoms);
-        Assert.Equal("multi_tile", multiTile.Strategy);
-        Assert.Equal(2, multiTile.ZoneCount);
+        var multiTile = Assert.Single(geoms, g => g.Strategy == "multi_tile" && g.ZoneCount == 2);
         Assert.Equal(2, multiTile.RequiredFixedPerChain);
+        Assert.Contains(geoms, g => g.Strategy == "multi_tile" && g.ZoneCount == 1 &&
+            g.SectorBounds!.Single().Size == new GridCoord3D(60, 14, 30));
+    }
+
+    [Fact]
+    public void DecomposeIntoDisjointBoxesPreservesTheUnionOfOverlappingRegions()
+    {
+        var space = new BuildSpace(
+            [new(new(-2, 0, -2), new(7, 5, 7)), new(new(0, 2, 0), new(7, 5, 7))]);
+        var boxes = SidePickupBusPlacer.DecomposeIntoDisjointBoxes(space);
+        var bounds = space.OverallBounds;
+        for (int y = bounds.Min.Y; y < bounds.MaxExclusive.Y; y++)
+        for (int z = bounds.Min.Z; z < bounds.MaxExclusive.Z; z++)
+        for (int x = bounds.Min.X; x < bounds.MaxExclusive.X; x++)
+        {
+            var cell = new GridCoord3D(x, y, z);
+            Assert.Equal(space.Contains(cell) ? 1 : 0, boxes.Count(box => box.Contains(cell)));
+        }
     }
 
     [Fact]
     [Trait("Category", "Integration")]
-    public void SavedT3LLayout_IsValid_SteadyState_AndHasFullBuildGuideCoverage()
+    public void CentralLOptimizer_T3L_Produces35Consumers_180Mines_3Procs_ValidAndSteadyState()
     {
-        string path = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,
-            "..", "..", "..", "..", "..", "src", "FactoryOptimizer.Godot", "t3-L.fopt.json"));
-        if (!File.Exists(path)) return;
+        string path = Path.Combine(AppContext.BaseDirectory, "Fixtures", "T3L-catalogo.fopt.json");
 
         var session = new FactorySession();
         session.LoadProjectFromFile(path);
-        var layout = session.ActiveLayout;
-        Assert.NotNull(layout);
-        Assert.Equal(3, layout!.Space.AllowedRegions.Count);
+        var catalog = session.Catalog;
+        var reference = session.ActiveLayout!;
+        var pieces = catalog.TransportPieces.Values.ToArray();
+        var routing = RoutingOptions.FromPhysics(reference.Physics) with
+        {
+            TransportPieces = pieces,
+            AllowIntermediateRoutingLayers = true
+        };
 
-        var validation = LayoutValidationPipeline.CreateDefault().Validate(layout, session.Catalog.TransportPieces.Values, session.Catalog);
+        var report = new PlotProfitOptimizer().OptimizeForMaxProfit(
+            catalog,
+            new PlotProfitRequest(cashBudget: null, maxTotalMachines: null, focusItemId: "diamond charm"),
+            reference.Space,
+            reference.Ruleset,
+            placementOptions: new PlacementOptions { Physics = reference.Physics },
+            routingOptions: routing,
+            physicsConfig: reference.Physics);
+
+        Assert.True(report.IsFeasible, report.Message);
+        Assert.NotNull(report.Layout);
+        var layout = report.Layout!;
+        var machines = layout.Placeables.Values.OfType<MachineInstance>().ToArray();
+
+        Assert.Equal(218, machines.Length);
+        Assert.Equal(35, machines.Count(m => m.Definition.Id == "dual assembler advanced"));
+        Assert.Equal(90, machines.Count(m => m.Definition.Id == "diamond mine advanced"));
+        Assert.Equal(90, machines.Count(m => m.Definition.Id == "titanium mine advanced"));
+        Assert.Equal(1, machines.Count(m => m.Definition.Id == "laser cutter"));
+        Assert.Equal(1, machines.Count(m => m.Definition.Id == "press"));
+        Assert.Equal(1, machines.Count(m => m.Definition.Id == "furnace"));
+
+        int sellZoneCount = layout.Space.FixedAnchors.Count(a => a.Kind == FixedAnchorKind.SellZone);
+        Assert.True(sellZoneCount <= 10, $"Esperava <= 10 SellZones, encontrou {sellZoneCount}.");
+
+        var distinctPieces = layout.Routes.Values
+            .SelectMany(r => r.Cells)
+            .Where(c => c.PieceId is not null)
+            .DistinctBy(c => (c.PieceId, c.PieceOrigin, c.PieceHeading))
+            .ToArray();
+        int stackPieceCount = distinctPieces.Count(c =>
+            catalog.TransportPieces.TryGetValue(c.PieceId!, out var def) && def.StackSize > 1);
+        Assert.True(stackPieceCount <= 15, $"Esperava <= 15 empilhadores, encontrou {stackPieceCount}.");
+        Assert.DoesNotContain(distinctPieces, c =>
+            catalog.TransportPieces.TryGetValue(c.PieceId!, out var def) && def.SegmentKind == TransportSegmentKind.RampOrLiftDown);
+
+        var validation = LayoutValidationPipeline.CreateDefault().Validate(layout, pieces, catalog);
         Assert.True(validation.IsValid, string.Join(" | ", validation.Errors.Select(e => $"{e.Code}:{e.Message}")));
         Assert.Empty(validation.Errors);
 
-        double slowestCycle = layout.Placeables.Values.OfType<MachineInstance>()
-            .SelectMany(m => m.AssignedRecipeIds.Select(r => 1.0 / session.Catalog.Recipes[r].CyclesPerSecond(m.Definition, 1)))
+        double slowestCycle = machines
+            .SelectMany(m => m.AssignedRecipeIds.Select(r => 1.0 / catalog.Recipes[r].CyclesPerSecond(m.Definition, 1)))
             .DefaultIfEmpty(1).Max();
-        var (before, after) = TransportTimeline.MeasureProduction(layout, session.Catalog, slowestCycle);
+        var (before, after) = TransportTimeline.MeasureProduction(layout, catalog, slowestCycle);
         Assert.False(before.Truncated);
         Assert.False(after.Truncated);
         Assert.DoesNotContain(after.Machines, m => m.WrongItemAtFront);
+
+        long waitBefore = before.Machines.Sum(m => m.WaitingUnitsOutside);
+        long waitAfter = after.Machines.Sum(m => m.WaitingUnitsOutside);
+        Assert.True(waitAfter <= waitBefore, $"Fila crescente: {waitBefore} -> {waitAfter}.");
 
         var sellPorts = layout.Space.FixedAnchors
             .Where(a => a.Kind == FixedAnchorKind.SellZone)
@@ -290,24 +397,11 @@ public sealed class Stage44MultiRegionBusTests
         double soldPerMin = after.Deliveries
             .Where(d => d.ProducedByRecipe && layout.Routes.TryGetValue(d.RouteId, out var r) && sellPorts.Contains(r.TargetPort.Key))
             .Sum(d => d.Units) / after.Seconds * 60.0;
-        Assert.True(soldPerMin >= 1019.0 - 1e-3, $"Taxa vendida abaixo do esperado: {soldPerMin:0.###}/min.");
+        Assert.True(soldPerMin >= 1079.0 - 1e-3, $"Taxa vendida abaixo do esperado: {soldPerMin:0.###}/min.");
 
-        int sellZoneCount = layout.Space.FixedAnchors.Count(a => a.Kind == FixedAnchorKind.SellZone);
-        Assert.True(sellZoneCount <= 14, $"Esperava <= 14 SellZones, encontrou {sellZoneCount}.");
-
-        var distinctPieces = layout.Routes.Values
-            .SelectMany(r => r.Cells)
-            .Where(c => c.PieceId is not null)
-            .DistinctBy(c => (c.PieceId, c.PieceOrigin, c.PieceHeading))
-            .ToArray();
-        int stackPieceCount = distinctPieces.Count(c =>
-            session.Catalog.TransportPieces.TryGetValue(c.PieceId!, out var def) && def.StackSize > 1);
-        Assert.True(stackPieceCount <= 6, $"Esperava <= 6 empilhadores, encontrou {stackPieceCount}.");
-        Assert.DoesNotContain(distinctPieces, c =>
-            session.Catalog.TransportPieces.TryGetValue(c.PieceId!, out var def) && def.SegmentKind == TransportSegmentKind.RampOrLiftDown);
-
-        var guide = BuildGuidePlanner.Create(layout, session.Catalog);
+        var guide = BuildGuidePlanner.Create(layout, catalog);
         Assert.True(guide.Steps.Count > 0);
+        Assert.All(guide.OrderHints, h => Assert.NotNull(h.FirstReceiver));
         var seenEntities = guide.Steps.SelectMany(s => s.EntityIds).ToList();
         var seenPieces = guide.Steps.SelectMany(s => s.TransportPieces.Select(p => p.Key)).ToList();
         Assert.Equal(seenEntities.Count, seenEntities.Distinct(StringComparer.OrdinalIgnoreCase).Count());
@@ -343,5 +437,45 @@ public sealed class Stage44MultiRegionBusTests
                             builtCells.Add(new GridCoord3D(x, y, z));
             }
         }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public void CentralLGeometry_FallsBackToUnifiedL_WhenPreserveStacksDisabled()
+    {
+        string path = Path.Combine(AppContext.BaseDirectory, "Fixtures", "T3L-catalogo.fopt.json");
+
+        var session = new FactorySession();
+        session.LoadProjectFromFile(path);
+        var reference = session.ActiveLayout!;
+        var catalog = session.Catalog.Clone();
+        var orig = catalog.Recipes["cut diamond craft"];
+        catalog.RegisterRecipe(new RecipeDef(
+            orig.Id,
+            orig.DurationSeconds,
+            orig.MachineReference,
+            orig.Inputs,
+            orig.Outputs,
+            orig.DisplayName,
+            orig.ExtraPower,
+            orig.Tags.Values,
+            orig.OperatingCosts,
+            orig.OperatingOutputs,
+            orig.InputPositions,
+            orig.OutputPorts,
+            preserveStacks: false));
+
+        var probePlan = new SimplexProductionSolver().Solve(catalog,
+            new ProductionRequest(new Dictionary<string, double> { ["diamond charm"] = 18.0 }));
+        var routing = RoutingOptions.FromPhysics(reference.Physics) with
+        {
+            TransportPieces = catalog.TransportPieces.Values.ToArray()
+        };
+
+        var geoms = SidePickupBusPlacer.TryAnalyzeMultiRegionGeometries(
+            catalog, probePlan, reference.Space, reference.Ruleset, routing);
+        Assert.NotEmpty(geoms);
+        Assert.DoesNotContain(geoms, g => g.Strategy == "central_l");
+        Assert.Equal("unified_l", geoms[0].Strategy);
     }
 }

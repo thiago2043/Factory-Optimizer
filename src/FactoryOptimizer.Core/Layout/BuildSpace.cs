@@ -382,6 +382,8 @@ public sealed class BuildSpace
 {
     private readonly List<BoundingBox3D> _allowedRegions;
     private readonly List<BoundingBox3D> _blockedRegions;
+    private readonly HashSet<GridCoord3D> _blockedCells = [];
+    private readonly List<BoundingBox3D> _blockedVolumes = [];
     private readonly List<FixedAnchor> _fixedAnchors;
     private readonly List<PlatformFloor> _platforms;
 
@@ -405,6 +407,12 @@ public sealed class BuildSpace
             throw new ArgumentException("BuildSpace precisa ter ao menos uma região permitida.", nameof(allowedRegions));
 
         _blockedRegions = (blockedRegions ?? Array.Empty<BoundingBox3D>()).ToList();
+        // O roteador reserva células de outros trajetos como bloqueios de um voxel.
+        foreach (var block in _blockedRegions)
+        {
+            if (block.Size == GridCoord3D.One) _blockedCells.Add(block.Min);
+            else _blockedVolumes.Add(block);
+        }
         _fixedAnchors = (fixedAnchors ?? Array.Empty<FixedAnchor>()).ToList();
         _platforms = (platforms ?? Array.Empty<PlatformFloor>()).ToList();
 
@@ -457,8 +465,9 @@ public sealed class BuildSpace
         }
         if (!insideAllowed) return false;
 
-        for (int i = 0; i < _blockedRegions.Count; i++)
-            if (_blockedRegions[i].Contains(cell)) return false;
+        if (_blockedCells.Contains(cell)) return false;
+        foreach (var block in _blockedVolumes)
+            if (block.Contains(cell)) return false;
 
         return true;
     }
@@ -471,8 +480,7 @@ public sealed class BuildSpace
         if (_allowedRegions.Count == 1 && _blockedRegions.Count == 0)
             return _allowedRegions[0].Contains(box);
 
-        for (int i = 0; i < _blockedRegions.Count; i++)
-            if (_blockedRegions[i].Intersects(box)) return false;
+        if (_blockedVolumes.Any(block => block.Intersects(box)) || IntersectsBlockedCell(box)) return false;
 
         for (int i = 0; i < _allowedRegions.Count; i++)
             if (_allowedRegions[i].Contains(box)) return true;
@@ -484,6 +492,20 @@ public sealed class BuildSpace
                     if (!Contains(new GridCoord3D(x, y, z)))
                         return false;
         return true;
+    }
+
+    private bool IntersectsBlockedCell(BoundingBox3D box)
+    {
+        if (_blockedCells.Count == 0) return false;
+        var size = box.Size;
+        if ((double)size.X * size.Y * size.Z >= _blockedCells.Count)
+            return _blockedCells.Any(box.Contains);
+        var max = box.MaxExclusive;
+        for (int y = box.Min.Y; y < max.Y; y++)
+            for (int z = box.Min.Z; z < max.Z; z++)
+                for (int x = box.Min.X; x < max.X; x++)
+                    if (_blockedCells.Contains(new GridCoord3D(x, y, z))) return true;
+        return false;
     }
 
     public bool IsCellOccupiedByAnchor(GridCoord3D cell)

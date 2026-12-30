@@ -14,6 +14,61 @@ namespace FactoryOptimizer.Core.Tests;
 public sealed class Stage38SidePickupTests
 {
     [Fact]
+    public void OneLimitAlternatesBetweenAdjacentBuffersAndTakesOncePerStack()
+    {
+        var catalog = new FactoryCatalog();
+        catalog.RegisterItem(new ItemDef("ore"));
+        catalog.RegisterItem(new ItemDef("product"));
+        var belt = TransportPieceDef.CreateStraightBelt("belt", "Esteira", FlowChannel.Solid, 1, 4);
+        catalog.RegisterTransportPiece(belt);
+        var zero = GridCoord3D.Zero;
+        var second = zero.Step(Direction3D.South);
+        catalog.RegisterTransportPiece(new TransportPieceDef("tap", "Retirada dupla", FlowChannel.Solid,
+            TransportSegmentKind.BeltOrPipe, zero, [zero, second], maxRatePerSecond: 4,
+            connections: new TransportConnections([], [new(zero, Direction3D.East), new(second, Direction3D.East)],
+                Distribution: OutputDistribution.RoundRobin, InputPorts: [new(zero, Direction3D.West), new(second, Direction3D.West)]),
+            bufferCapacity: 1, takeUnitsPerVolume: 1));
+        var machine = new MachineDef("assembler", GridCoord3D.One, ports:
+        [
+            new PortDef("in", zero, Direction3D.North, PortDirection.Input),
+            new PortDef("out", zero, Direction3D.South, PortDirection.Output)
+        ], buffers: [new MachineBuffer("slot", 1)], inputPaths: [new MachinePortPath("in", BufferId: "slot")]);
+        catalog.RegisterMachine(machine);
+        catalog.RegisterRecipe(new RecipeDef("make", 1, machine.Id,
+            new Dictionary<string, double> { ["ore"] = 1 }, new Dictionary<string, double> { ["product"] = 1 },
+            inputPositions: [new RecipePosition("slot", "ore")]));
+
+        var layout = new FactoryLayout(new BoundingBox3D(zero, new(5, 1, 4)), new Grid2DRuleset());
+        for (int x = 1; x <= 2; x++)
+        {
+            var placed = new MachineInstance($"assembler-{x}", machine, new(x, 0, 2), assignedRecipeId: "make");
+            layout.AddPlaceable(placed);
+            var sink = CreatePort($"sell-{x}", new(x, 0, 3), Direction3D.North, PortDirection.Input);
+            layout.SetRoute(new TransportRoute($"sale-{x}", "product", FlowChannel.Solid, 1,
+                placed.GetExternalPorts().Single(p => p.Definition.Id == "out"), sink, [], 0, isDirectCoupling: true));
+        }
+        var trunk = Enumerable.Range(1, 3).Select(x => new TransportCell(new(x, 0, 0), Direction3D.East, Direction3D.East,
+            FlowChannel.Solid, belt.SegmentKind, belt.Id, PieceOrigin: new(x - 1, 0, 0), PieceHeading: Direction3D.East)).ToArray();
+        layout.SetRoute(new TransportRoute("trunk", "ore", FlowChannel.Solid, 0.25,
+            CreatePort("supply", zero, Direction3D.East, PortDirection.Output),
+            CreatePort("end", new(4, 0, 0), Direction3D.West, PortDirection.Input),
+            trunk, 3, package: new PackageContents("ore", 5)));
+
+        Assert.Equal(2, SidePickupPlanner.Connect(layout, catalog, catalog.TransportPieces.Values, shareOutputs: true));
+        var pickups = layout.Routes.Values.Where(r => r.IsSidePickup).ToArray();
+        Assert.Single(pickups.Select(r => r.Cells[0].PieceOrigin).Distinct());
+        Assert.Equal(2, pickups.Select(r => r.Cells[0].OutputIndex).Distinct().Count());
+        Assert.Empty(LayoutValidationPipeline.CreateDefault().Validate(layout, catalog.TransportPieces.Values, catalog).Errors);
+        var deliveries = TransportTimeline.Run(layout, catalog, 27).Deliveries.ToDictionary(d => d.RouteId);
+        Assert.Equal(3, deliveries["sale-1"].Units);
+        Assert.Equal(3, deliveries["sale-2"].Units);
+        Assert.Equal(24, deliveries["trunk"].Units);
+
+        static WorldPort CreatePort(string id, GridCoord3D cell, Direction3D face, PortDirection direction) =>
+            new(new PortDef(id, GridCoord3D.Zero, face, direction), cell, face);
+    }
+
+    [Fact]
     public void RoutesOneSupplyLineToThreeBuffersAndCollectsProductsAtOneSellZone()
     {
         var catalog = new FactoryCatalog();
@@ -211,8 +266,11 @@ public sealed class Stage38SidePickupTests
         Assert.All(TransportTimeline.Run(layout, catalog, 23).Deliveries, delivery => Assert.Equal(0, delivery.Units));
     }
 
-    [Fact]
-    public void DescendingRelayFeedsLowerBufferFromElevatedPickup()
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(8)]
+    public void DescendingRelayFeedsLowerBufferFromElevatedPickup(int relayCount)
     {
         var catalog = new FactoryCatalog();
         catalog.RegisterItem(new ItemDef("ore"));
@@ -287,7 +345,7 @@ public sealed class Stage38SidePickupTests
                     FactoryRuleEffect.RequireBeltInput, FactoryRuleCondition.Always)
             ]
         };
-        var layout = new FactoryLayout(new BoundingBox3D(GridCoord3D.Zero, new GridCoord3D(12, 5, 6)),
+        var layout = new FactoryLayout(new BoundingBox3D(GridCoord3D.Zero, new GridCoord3D(12 + relayCount, 5, 6)),
             new Voxel3DRuleset(supportsFreefall: true), physics);
         var placed = new MachineInstance("receiver", machine, new GridCoord3D(7, 0, 1), assignedRecipeId: "make");
         layout.AddPlaceable(placed);
@@ -297,7 +355,7 @@ public sealed class Stage38SidePickupTests
         var main = Enumerable.Range(1, 3).Select(z => new TransportCell(new GridCoord3D(1, 2, z),
             Direction3D.South, Direction3D.South, FlowChannel.Solid, trunk.SegmentKind, trunk.Id,
             PieceOrigin: new GridCoord3D(1, 2, z - 1), PieceHeading: Direction3D.South)).ToArray();
-        layout.SetRoute(new TransportRoute("main", "ore", FlowChannel.Solid, 0.25,
+        layout.SetRoute(new TransportRoute("main", "ore", FlowChannel.Solid, relayCount > 1 ? 3 : 0.25,
             Port("source", new(1, 2, 0), Direction3D.South, PortDirection.Output),
             Port("remainder", new(1, 2, 4), Direction3D.North, PortDirection.Input), main, 3,
             package: new PackageContents("ore", 5)));
@@ -308,10 +366,52 @@ public sealed class Stage38SidePickupTests
         Assert.Equal(1, SidePickupPlanner.Connect(layout, catalog, catalog.TransportPieces.Values));
         var pickup = layout.Routes["pickup-receiver-slot"];
         Assert.Equal(new[] { "tap", "ramp" }, pickup.Cells.Select(c => c.PieceId).Distinct());
+        if (relayCount > 0)
+        {
+            var west = new TransportPort(GridCoord3D.Zero, Direction3D.West);
+            var relay = new TransportPieceDef("relay", "Esteira de ligação", FlowChannel.Solid,
+                TransportSegmentKind.BeltOrPipe, GridCoord3D.Zero, [GridCoord3D.Zero], maxRatePerSecond: 4,
+                connections: new TransportConnections([], [new(GridCoord3D.Zero, Direction3D.East)],
+                    InputPorts: [west], BeltInputs: [west]));
+            catalog.RegisterTransportPiece(relay);
+            layout.RemoveRoute(pickup.NetId);
+            layout.RemoveRoute("sale");
+            layout.RemovePlaceable(placed.InstanceId);
+            placed = new MachineInstance(placed.InstanceId, machine, placed.Origin.Step(Direction3D.East, relayCount), assignedRecipeId: "make");
+            layout.AddPlaceable(placed);
+
+            var target = placed.GetExternalPorts().Single(p => p.Definition.Id == pickup.TargetPort.Definition.Id);
+            var relayCells = Enumerable.Range(0, relayCount).Select(offset =>
+            {
+                var coordinate = pickup.TargetPort.WorldCell.Step(Direction3D.East, offset);
+                return new TransportCell(coordinate, Direction3D.East, Direction3D.East, FlowChannel.Solid,
+                    relay.SegmentKind, relay.Id, PieceOrigin: coordinate, PieceHeading: Direction3D.East,
+                    OutputIndex: 0, PieceEntryCell: coordinate, PieceEntryDirection: Direction3D.East);
+            }).ToArray();
+            var disconnected = new TransportRoute(pickup.NetId, pickup.ItemId, pickup.Channel, pickup.RequiredRatePerSecond,
+                pickup.SourcePort, target, pickup.Cells, pickup.TotalCost);
+            Assert.False(SidePickupPlanner.IsConnected(layout, disconnected, catalog.TransportPieces));
+            pickup = new TransportRoute(pickup.NetId, pickup.ItemId, pickup.Channel, pickup.RequiredRatePerSecond,
+                pickup.SourcePort, target, pickup.Cells.Concat(relayCells).ToArray(), pickup.TotalCost + relayCount * relay.RoutingCost);
+            layout.SetRoute(pickup);
+
+            var output = placed.GetExternalPorts().Single(p => p.Definition.Id == "out");
+            var sink = Port("sell", output.ExternalNeighborCell, Direction3D.West, PortDirection.Input);
+            layout.SetRoute(new TransportRoute("sale", "product", FlowChannel.Solid, 1, output, sink, [], 0, isDirectCoupling: true));
+        }
+
         Assert.True(SidePickupPlanner.IsConnected(layout, pickup, catalog.TransportPieces));
         Assert.Empty(LayoutValidationPipeline.CreateDefault().Validate(layout, catalog.TransportPieces.Values, catalog).Errors);
         var sim = TransportTimeline.Run(layout, catalog, 30);
         Assert.True(sim.Deliveries.Single(d => d.RouteId == "sale").Units > 0);
+        if (relayCount > 1)
+        {
+            var early = TransportTimeline.Run(layout, catalog, 15);
+            long produced = sim.Deliveries.Single(d => d.RouteId == "sale").Units - early.Deliveries.Single(d => d.RouteId == "sale").Units;
+            Assert.InRange(produced, 14, 15);
+            Assert.InRange(sim.Machines.Single().WaitingUnitsOutside, 0, 1);
+            Assert.True(sim.Deliveries.Single(d => d.RouteId == "main").Units > 0);
+        }
     }
 
     private static (FactoryCatalog Catalog, BuildSpace Space, Voxel3DRuleset Ruleset, PhysicsConfig Physics) CreateDoubleTier3DBusFixture()

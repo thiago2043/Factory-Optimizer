@@ -19,6 +19,7 @@ public sealed record RouteNetRequest(
     IReadOnlyList<WorldPort>? TargetPortOptions = null,
     bool PreferPackedDelivery = false)
 {
+    internal int MinimumArrivalUnitsPerVolume { get; init; } = 1;
     public int SourceUnitsPerVolume => Package?.Quantity ?? 1;
     public double VolumeRate(int unitsPerVolume) => RequiredRatePerSecond * SourceUnitsPerVolume / unitsPerVolume;
     public string EffectiveChannelId => string.IsNullOrWhiteSpace(CustomChannelId)
@@ -77,6 +78,9 @@ public sealed record RoutingOptions
     /// de prioridade FirstCompatible para impedir desvios em saídas secundárias.
     /// </summary>
     public IReadOnlySet<GridCoord3D>? ReservedFutureTransportCells { get; init; }
+
+    // A tentativa de reparo conserva as quedas e procura uma conexão física nos vãos horizontais.
+    internal bool AllowHorizontalAirGaps { get; init; } = true;
 
     /// <summary>
     /// Desativa o aborto precoce por tempo/conflitos moderados na negociação (útil em zonas isoladas

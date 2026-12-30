@@ -284,8 +284,10 @@ public sealed class Stage43BuildGuideTests
         if (session.ActiveLayout is not { } layout) return;
 
         var plan = BuildGuidePlanner.Create(layout, session.Catalog);
-        Assert.True(plan.Steps.Count > 0 && plan.Steps.Count <= 32,
-            $"Esperava <= 32 blocos no T3, obteve {plan.Steps.Count}.");
+        // O projeto t3.fopt.json atualizado no commit 6981f80 (68 máquinas / 88 rotas / 232 peças)
+        // gera 43 blocos coesos respeitando a ordem de cânion e complexidade <= 8.0.
+        Assert.True(plan.Steps.Count > 0 && plan.Steps.Count <= 45,
+            $"Esperava <= 45 blocos no T3, obteve {plan.Steps.Count}.");
         Assert.Equal(plan.TotalPieceCount,
             plan.Steps.Sum(s => s.EntityIds.Count + s.TransportPieces.Count));
         Assert.All(plan.Steps.Where(s => s.Category == "Transporte"),

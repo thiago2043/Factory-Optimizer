@@ -21,6 +21,7 @@ public sealed partial class BuildGuidePanel : VBoxContainer
     private Button _prevBtn = null!;
     private Button _focusBtn = null!;
     private Button _nextBtn = null!;
+    private Button _nextOrderBtn = null!;
     private RichTextLabel _stepDetails = null!;
     private CheckBox _autoFocusCheck = null!;
     private CheckBox _ghostFutureCheck = null!;
@@ -37,6 +38,10 @@ public sealed partial class BuildGuidePanel : VBoxContainer
     private bool _isActive;
     private bool _suppressSignals;
     private string? _highlightItemId;
+    private Dictionary<BuildGuidePieceKey, int> _stepByPiece = [];
+    private ILookup<int, BuildGuideOrderHint>? _ordersByStep;
+    private readonly List<BuildGuideTransportPiece> _orderLinks = [];
+    private BuildGuideTransportPiece? _focusedOrderPiece;
 
     public event Action? VisualStateChanged;
     public event Action<BoundingBox3D>? FocusBoundsRequested;
@@ -74,6 +79,14 @@ public sealed partial class BuildGuidePanel : VBoxContainer
                     foreach (var id in step.EntityIds) currentEntities.Add(id);
                     foreach (var p in step.TransportPieces) currentPieces.Add(p.Key);
                 }
+            }
+
+            // Inspecionar uma peça de outro bloco não avança o progresso do guia.
+            if (_focusedOrderPiece is { } focused)
+            {
+                currentEntities.Clear();
+                currentPieces.Clear();
+                currentPieces.Add(focused.Key);
             }
 
             return new BuildGuideRenderState(
@@ -169,6 +182,11 @@ public sealed partial class BuildGuidePanel : VBoxContainer
         navRow.AddChild(_nextBtn);
         guideBox.AddChild(navRow);
 
+        _nextOrderBtn = MakeBtn("Próxima ordem importante", FocusNextOrderStep,
+            "Pula para o próximo bloco que contém uma saída sensível à ordem de montagem.");
+        _nextOrderBtn.Visible = false;
+        guideBox.AddChild(_nextOrderBtn);
+
         _stepDetails = new RichTextLabel
         {
             BbcodeEnabled = true,
@@ -178,6 +196,7 @@ public sealed partial class BuildGuidePanel : VBoxContainer
             SizeFlagsHorizontal = SizeFlags.ExpandFill,
             Text = "Gere ou abra uma fábrica para liberar os blocos de montagem."
         };
+        _stepDetails.MetaClicked += FocusOrderPiece;
         guideBox.AddChild(_stepDetails);
 
         var optsRow = new HFlowContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
@@ -290,6 +309,8 @@ public sealed partial class BuildGuidePanel : VBoxContainer
                 _currentStepIndex = 0;
                 _isActive = false;
                 _highlightItemId = null;
+                _stepByPiece.Clear();
+                _ordersByStep = null;
                 _stepOption.Clear();
                 _highlightItemOption.Clear();
                 _highlightItemOption.AddItem("(Todos)");
@@ -322,9 +343,21 @@ public sealed partial class BuildGuidePanel : VBoxContainer
                 _currentStepIndex = Math.Clamp(_currentStepIndex, 0, newPlan.Steps.Count - 1);
             }
 
+            _stepByPiece = newPlan.Steps
+                .SelectMany(step => step.TransportPieces.Select(piece => (piece.Key, step.Index)))
+                .ToDictionary(entry => entry.Key, entry => entry.Index);
+            _ordersByStep = newPlan.OrderHints.SelectMany(hint =>
+                    new[] { _stepByPiece[hint.Source.Key], _stepByPiece[hint.SameLevelReceiver.Key],
+                        _stepByPiece[hint.LowerReceiver.Key] }
+                    .Distinct().Select(index => (Index: index, Hint: hint)))
+                .ToLookup(entry => entry.Index, entry => entry.Hint);
+
             _stepOption.Clear();
             foreach (var step in newPlan.Steps)
-                _stepOption.AddItem($"{step.Index}. {step.Title}");
+            {
+                string orderLabel = _ordersByStep.Contains(step.Index) ? "Ordem importante · " : "";
+                _stepOption.AddItem($"{step.Index}. {orderLabel}{step.Title}");
+            }
 
             PopulateHighlightItems(layout, catalog);
             PopulateTotalBom(newPlan);
@@ -358,8 +391,32 @@ public sealed partial class BuildGuidePanel : VBoxContainer
 
     private void FocusCurrentStep()
     {
-        if (CurrentStepBounds is { } b)
-            FocusBoundsRequested?.Invoke(b);
+        if (CurrentStepBounds is not { } bounds) return;
+        if (_focusedOrderPiece is not null)
+        {
+            _focusedOrderPiece = null;
+            VisualStateChanged?.Invoke();
+        }
+        FocusBoundsRequested?.Invoke(bounds);
+    }
+
+    private void FocusNextOrderStep()
+    {
+        if (!_isActive || _plan is not { OrderHints.Count: > 0 } plan) return;
+        var indices = plan.OrderHints.Select(hint => _stepByPiece[hint.Source.Key] - 1).Distinct().Order().ToArray();
+        _currentStepIndex = indices.FirstOrDefault(index => index > _currentStepIndex, indices[0]);
+        RefreshUiState(emitFocus: true);
+        EmitProgress();
+        VisualStateChanged?.Invoke();
+    }
+
+    private void FocusOrderPiece(Variant meta)
+    {
+        if (!_isActive || !int.TryParse(meta.AsString(), out int index) || index < 0 || index >= _orderLinks.Count)
+            return;
+        _focusedOrderPiece = _orderLinks[index];
+        VisualStateChanged?.Invoke();
+        FocusBoundsRequested?.Invoke(_focusedOrderPiece.Bounds);
     }
 
     private void EmitProgress()
@@ -428,6 +485,8 @@ public sealed partial class BuildGuidePanel : VBoxContainer
 
     private void RefreshUiState(bool emitFocus)
     {
+        _focusedOrderPiece = null;
+        _orderLinks.Clear();
         bool hasPlan = _plan is { Steps.Count: > 0 };
         _activeCheck.Disabled = !hasPlan;
         _activeCheck.SetPressedNoSignal(_isActive && hasPlan);
@@ -436,6 +495,8 @@ public sealed partial class BuildGuidePanel : VBoxContainer
         _nextBtn.Disabled = !hasPlan || !_isActive || _currentStepIndex >= (_plan?.Steps.Count ?? 1) - 1;
         _focusBtn.Disabled = !hasPlan || !_isActive;
         _resetBtn.Disabled = !hasPlan || !_isActive || _currentStepIndex == 0;
+        _nextOrderBtn.Visible = _plan is { OrderHints.Count: > 0 };
+        _nextOrderBtn.Disabled = !_isActive;
 
         if (!hasPlan)
         {
@@ -472,10 +533,56 @@ public sealed partial class BuildGuidePanel : VBoxContainer
         sb.AppendLine($"Posição: [b]{step.PlacementHint}[/b]");
         if (step.Bom.Count > 0)
             sb.AppendLine("Pegar neste bloco: " + string.Join(", ", step.Bom.Select(b => $"[b]{b.Quantity}×[/b] {b.DisplayName}")));
+        AppendOrderHints(sb, step.Index);
         _stepDetails.Text = sb.ToString().TrimEnd();
 
         if (emitFocus)
             FocusBoundsRequested?.Invoke(step.Bounds);
+    }
+
+    private void AppendOrderHints(StringBuilder text, int stepIndex)
+    {
+        if (_ordersByStep is null || !_ordersByStep.Contains(stepIndex)) return;
+        text.AppendLine();
+        text.AppendLine("[b][color=#facc15]Ordem importante[/color][/b]");
+        text.AppendLine("Siga a ordem indicada para essas peças, mesmo quando estiverem em blocos diferentes. Confira a ligação antes de liberar itens.");
+        if (_isActive)
+            text.AppendLine("Toque ou clique no nome da peça para localizá-la no mapa.");
+        foreach (var hint in _ordersByStep[stepIndex])
+        {
+            text.AppendLine();
+            text.AppendLine($"Saída {hint.ExitCell} de {OrderPieceLink(hint.Source)}");
+            if (hint.FirstReceiver is { } first && hint.LaterReceiver is { } later)
+            {
+                text.AppendLine($"[b]1. Monte primeiro[/b] {OrderPieceLink(first)}");
+                text.AppendLine($"[b]2. Monte depois[/b] {OrderPieceLink(later)}");
+            }
+            else
+            {
+                text.AppendLine("O layout não indica uma sequência compatível para este ponto. Confira a ligação entre os receptores abaixo.");
+                text.AppendLine($"• {OrderPieceLink(hint.SameLevelReceiver)}");
+                text.AppendLine($"• {OrderPieceLink(hint.LowerReceiver)}");
+            }
+        }
+    }
+
+    private string OrderPieceLink(BuildGuideTransportPiece piece)
+    {
+        var heading = piece.Key.Heading switch
+        {
+            Direction3D.North => "Norte",
+            Direction3D.East => "Leste",
+            Direction3D.South => "Sul",
+            Direction3D.West => "Oeste",
+            Direction3D.Up => "Cima",
+            _ => "Baixo"
+        };
+        string name = piece.DisplayName.Replace("[", "[lb]");
+        string label = $"{name} · {piece.Key.Origin} · {heading} (bloco {_stepByPiece[piece.Key]})";
+        if (!_isActive) return label;
+        int link = _orderLinks.Count;
+        _orderLinks.Add(piece);
+        return $"[url={link}]{label}[/url]";
     }
 
     private void CopyBomToClipboard()

@@ -434,6 +434,60 @@ public sealed class Stage42RampAndContainerMechanicsTests
         Assert.Contains(report.Warnings, w => w.Code == "AMBIGUOUS_RECEIVER_BUILD_ORDER");
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void BuildGuide_ShowsTheReceiverUsedByTheRouteOncePerPhysicalExit(bool usesLowerReceiver)
+    {
+        var layout = NewLayout(8, 6, 5);
+        var catalog = new FactoryCatalog();
+        var belt = Belt1();
+        var ramp = Ramp(upward: false);
+        catalog.RegisterTransportPiece(belt);
+        catalog.RegisterTransportPiece(ramp);
+
+        var source = PlaceMachine(layout, "source", new GridCoord3D(0, 1, 1), Direction3D.East, PortDirection.Output);
+        var straightTarget = PlaceMachine(layout, "straight", new GridCoord3D(3, 1, 1), Direction3D.West, PortDirection.Input);
+        var lowTarget = PlaceMachine(layout, "low", new GridCoord3D(2, 0, 3), Direction3D.North, PortDirection.Input);
+        var sourceCell = new GridCoord3D(1, 1, 1);
+        var directCell = new GridCoord3D(2, 1, 1);
+        var emitter = new TransportCell(sourceCell, Direction3D.East, Direction3D.East, FlowChannel.Solid,
+            belt.SegmentKind, belt.Id, PieceOrigin: new GridCoord3D(0, 1, 1), PieceHeading: Direction3D.East, OutputIndex: 0);
+        var sameLevel = emitter with { Cell = directCell, PieceOrigin = sourceCell };
+        var lower = new TransportCell(new GridCoord3D(2, 0, 1), Direction3D.Down, Direction3D.South, FlowChannel.Solid,
+            ramp.SegmentKind, ramp.Id, PieceOrigin: new GridCoord3D(2, 0, 0), PieceHeading: Direction3D.South);
+        var fall = new TransportCell(directCell, Direction3D.East, Direction3D.Down, FlowChannel.Solid, TransportSegmentKind.FreefallDrop);
+
+        TransportRoute MakeRoute(string id, bool drop) => new(id, "ore", FlowChannel.Solid, 1, source,
+            drop ? lowTarget : straightTarget, drop ? [emitter, fall, lower] : [emitter, sameLevel], 1);
+
+        // A outra peça existe no mapa, mas a sua rota manual não determina o destino da emissora.
+        layout.SetRoute(new TransportRoute("manual-transport:other", "ore", FlowChannel.Solid, 0, source,
+            usesLowerReceiver ? straightTarget : lowTarget, usesLowerReceiver ? [sameLevel] : [lower], 0));
+        layout.SetRoute(MakeRoute("shared-a", usesLowerReceiver));
+        layout.SetRoute(MakeRoute("shared-b", usesLowerReceiver));
+
+        var plan = BuildGuidePlanner.Create(layout, catalog);
+        var hint = Assert.Single(plan.OrderHints);
+        Assert.Equal(sourceCell, hint.ExitCell);
+        Assert.Equal(emitter.PieceOrigin!.Value, hint.Source.Key.Origin);
+        Assert.Equal(sameLevel.PieceOrigin!.Value, hint.SameLevelReceiver.Key.Origin);
+        Assert.Equal(lower.PieceOrigin!.Value, hint.LowerReceiver.Key.Origin);
+        Assert.Equal((usesLowerReceiver ? lower : sameLevel).PieceId, hint.FirstReceiver?.Key.PieceId);
+        Assert.Equal((usesLowerReceiver ? sameLevel : lower).PieceId, hint.LaterReceiver?.Key.PieceId);
+        Assert.Equal(3, plan.Steps.Sum(s => s.TransportPieces.Count));
+
+        layout.SetRoute(MakeRoute("shared-c", !usesLowerReceiver));
+        var conflicting = Assert.Single(BuildGuidePlanner.Create(layout, catalog).OrderHints);
+        Assert.Null(conflicting.FirstReceiver);
+        Assert.Null(conflicting.LaterReceiver);
+
+        // Com a queda desativada, a rampa abaixo deixa de disputar essa saída.
+        layout.Physics = BasePhysics(new FactoryRule(belt.Id, GridCoord3D.Zero, "*", false,
+            FactoryRuleEffect.SetDropSightHeight, FactoryRuleCondition.Always, DropSightHeight: 0));
+        Assert.Empty(BuildGuidePlanner.Create(layout, catalog).OrderHints);
+    }
+
     [Fact]
     public void JsonProjectRepository_RoundTripsNewPortFieldsAndRuleEffect()
     {

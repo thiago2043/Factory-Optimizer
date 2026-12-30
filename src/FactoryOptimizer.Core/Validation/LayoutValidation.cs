@@ -699,7 +699,7 @@ public sealed class LayoutValidationPipeline
             }
             foreach (var amb in TransportTopology.DetectAmbiguousBuildOrderReceivers(layout, pieceLookupVal))
                 allIssues.Add(new ValidationIssue("AMBIGUOUS_RECEIVER_BUILD_ORDER", ValidationSeverity.Warning,
-                    $"A saída em {amb.ExitCell} da rota '{amb.NetId}' pode priorizar '{amb.PrimaryPieceId}' ou '{amb.CompetingPieceId}' conforme a ordem de construção.",
+                    $"A saída em {amb.ExitCell} da rota '{amb.NetId}' pode priorizar '{amb.SameLevel.PieceId}' em {amb.SameLevel.Origin} ou '{amb.Below.PieceId}' em {amb.Below.Origin} conforme a ordem de construção.",
                     amb.ExitCell, amb.NetId));
         }
         if (transportPieces is not null)
@@ -717,13 +717,13 @@ public sealed class LayoutValidationPipeline
                             ? layout.Ruleset.SupportsFreefall && layout.Physics.EnableBallisticArcs
                             : cell.Kind == TransportSegmentKind.FreefallDrop && cell.PieceId is null
                             ? (layout.Ruleset.SupportsFreefall || !cell.OutgoingDirection.IsVertical())
-                            : cell.PieceId is { } id && pieces.TryGetValue(id, out var piece) && piece.ChannelId == route.ChannelId
-                                && ((cell.UnitsPerVolume ?? route.SourceUnitsPerVolume) == 1
-                                    ? piece.SupportsRates(route.VolumeRate(cell), 0) : piece.SupportsRates(0, route.VolumeRate(cell)))));
+                            : cell.PieceId is { } id && pieces.TryGetValue(id, out var piece) && piece.ChannelId == route.ChannelId));
                 if (!available)
                     allIssues.Add(new ValidationIssue("TRANSPORT_NOT_REGISTERED", ValidationSeverity.Error,
-                        $"A rota '{route.NetId}' usa uma conexão, peça ou vazão indisponível nas regras atuais. Recalcule o layout."));
+                        $"A rota '{route.NetId}' usa uma conexão ou peça indisponível nas regras atuais. Recalcule o layout."));
             }
+            // A capacidade é da peça física e usa a vazão residual, inclusive quando passa uma única rota.
+            var (adjustedLoose, adjustedPacked) = ComputeSidePickupAdjustedRates(layout, pieces, catalog);
             var physicalPieces = layout.Routes.Values
                 .SelectMany(route => route.Cells.Select(cell => (route, cell)))
                 .Where(use => use.cell.Kind != TransportSegmentKind.MachineBypass && use.cell.PieceId is not null)
@@ -732,10 +732,54 @@ public sealed class LayoutValidationPipeline
             {
                 if (!pieces.TryGetValue(group.Key.PieceId!, out var piece)) continue;
                 double loose = 0, packed = 0;
+                Dictionary<(string ChannelId, string ItemId), double>? pieceAdjustedLoose = null;
+                Dictionary<(string ChannelId, string ItemId), double>? pieceAdjustedPacked = null;
+                if (group.Key.PieceHeading is { } heading)
+                {
+                    adjustedLoose?.TryGetValue((group.Key.PieceId!, group.Key.Origin, heading), out pieceAdjustedLoose);
+                    adjustedPacked?.TryGetValue((group.Key.PieceId!, group.Key.Origin, heading), out pieceAdjustedPacked);
+                }
+                HashSet<(string ChannelId, string ItemId)>? appliedLooseStreams = null;
+                HashSet<(string ChannelId, string ItemId)>? appliedPackedStreams = null;
                 foreach (var (route, cell) in group.DistinctBy(use => use.route.NetId))
                 {
-                    if ((cell.UnitsPerVolume ?? route.SourceUnitsPerVolume) > 1) packed += route.VolumeRate(cell);
-                    else loose += route.VolumeRate(cell);
+                    if ((cell.UnitsPerVolume ?? route.SourceUnitsPerVolume) > 1)
+                    {
+                        if (!route.IsSidePickup && pieceAdjustedPacked is not null)
+                        {
+                            var streamKey = (route.ChannelId.ToLowerInvariant(), route.ItemId.ToLowerInvariant());
+                            if (pieceAdjustedPacked.TryGetValue(streamKey, out double netPacked))
+                            {
+                                appliedPackedStreams ??= [];
+                                if (appliedPackedStreams.Add(streamKey)) packed += netPacked;
+                            }
+                            else
+                            {
+                                packed += route.VolumeRate(cell);
+                            }
+                        }
+                        else
+                        {
+                            packed += route.VolumeRate(cell);
+                        }
+                    }
+                    else if (!route.IsSidePickup && pieceAdjustedLoose is not null)
+                    {
+                        var streamKey = (route.ChannelId.ToLowerInvariant(), route.ItemId.ToLowerInvariant());
+                        if (pieceAdjustedLoose.TryGetValue(streamKey, out double netLoose))
+                        {
+                            appliedLooseStreams ??= [];
+                            if (appliedLooseStreams.Add(streamKey)) loose += netLoose;
+                        }
+                        else
+                        {
+                            loose += route.VolumeRate(cell);
+                        }
+                    }
+                    else
+                    {
+                        loose += route.VolumeRate(cell);
+                    }
                 }
                 if (!piece.SupportsRates(loose, packed))
                     allIssues.Add(new ValidationIssue(packed > 0 ? "TRANSPORT_PACKAGE_CAP" : "TRANSPORT_CAPACITY",
@@ -744,5 +788,367 @@ public sealed class LayoutValidationPipeline
             }
         }
         return new LayoutValidationReport(allIssues) { ChangedExits = priorities.ChangedExits };
+    }
+
+    /// <summary>
+    /// Calcula a vazão líquida ajustada em peças de transporte ao longo de linhas compartilhadas com
+    /// retiradas laterais conectadas. Fluxos soltos (<c>UnitsPerVolume == 1</c>) ajustam diretamente
+    /// peças em linha sem bifurcações; fluxos empilhados (<c>UnitsPerVolume &gt; 1</c>) propagam a vazão
+    /// em DAG acíclico permitindo bifurcações apenas em peças <see cref="OutputDistribution.RoundRobin"/>
+    /// e emitem ajuste somente para peças físicas reempilhadoras (<c>StackSize &gt; 1</c>), mantendo
+    /// esteiras comuns conservadoras na soma bruta de volumes.
+    /// </summary>
+    private static (
+        Dictionary<(string PieceId, GridCoord3D Origin, Direction3D Heading), Dictionary<(string ChannelId, string ItemId), double>>? Loose,
+        Dictionary<(string PieceId, GridCoord3D Origin, Direction3D Heading), Dictionary<(string ChannelId, string ItemId), double>>? Packed)
+        ComputeSidePickupAdjustedRates(
+            FactoryLayout layout,
+            IReadOnlyDictionary<string, TransportPieceDef> pieces,
+            FactoryCatalog? catalog)
+    {
+        if (!layout.Routes.Values.Any(r => r.IsSidePickup)) return (null, null);
+
+        var drainsByBuffer = new Dictionary<(string BufferKey, string ChannelId, string ItemId), (double? MachineCap, Dictionary<((string PieceId, GridCoord3D Origin, Direction3D Heading) TapKey, (string PieceId, GridCoord3D Origin, Direction3D Heading) SupplyKey), double> Raw)>();
+
+        foreach (var route in layout.Routes.Values)
+        {
+            if (!route.IsSidePickup || route.Cells.Count == 0 ||
+                !SidePickupPlanner.IsConnected(layout, route, pieces))
+                continue;
+
+            var first = route.Cells[0];
+            if (first.PieceId is not { } tapId || !pieces.TryGetValue(tapId, out var tapPiece) ||
+                tapPiece.TakeUnitsPerVolume <= 0 ||
+                first.PieceOrigin is not { } tapOrigin || first.PieceHeading is not { } tapHeading ||
+                first.PieceEntryCell is not { } entry || first.PieceEntryDirection is not { } direction ||
+                !tapPiece.TryFindInputPort(tapOrigin, tapHeading, entry, direction.Opposite(), requireBelt: false, out _, out var inPort))
+                continue;
+
+            int maxInDist = inPort.MaxHorizontalSight ?? 1;
+            (string PieceId, GridCoord3D Origin, Direction3D Heading)? supplyKey = null;
+            for (int dist = 1; dist <= maxInDist && supplyKey is null; dist++)
+            {
+                if (dist > 1)
+                {
+                    var mid = entry.Step(direction.Opposite(), dist - 1);
+                    if (!layout.Space.Contains(mid) || layout.IsCellOccupiedByPlaceable(mid) ||
+                        layout.Space.IsCellOccupiedByAnchor(mid) || layout.GetRouteIdsAt(mid).Count > 0)
+                        break;
+                }
+                var neighbor = entry.Step(direction.Opposite(), dist);
+                foreach (var lineId in layout.GetRouteIdsAt(neighbor))
+                {
+                    if (!layout.Routes.TryGetValue(lineId, out var line) || line.IsSidePickup ||
+                        line.SourcePort.Key != route.SourcePort.Key ||
+                        !string.Equals(line.ChannelId, route.ChannelId, StringComparison.OrdinalIgnoreCase) ||
+                        !string.Equals(line.ItemId, route.ItemId, StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    var supplyCell = line.Cells.FirstOrDefault(c =>
+                        c.Cell == neighbor && c.Kind != TransportSegmentKind.MachineBypass &&
+                        c.PieceId is not null && c.PieceHeading.HasValue);
+                    if (supplyCell.PieceId is not null)
+                    {
+                        supplyKey = (supplyCell.PieceId, supplyCell.PieceOrigin ?? supplyCell.Cell, supplyCell.PieceHeading!.Value);
+                        break;
+                    }
+                }
+            }
+            if (supplyKey is not { } qKey) continue;
+
+            string bufferKey = $"p:{route.TargetPort.Key}";
+            double? machineCap = null;
+            var targetMachine = layout.GetPlaceableIdsAt(route.TargetPort.WorldCell)
+                .Select(id => layout.Placeables[id]).OfType<MachineInstance>()
+                .FirstOrDefault(m => m.Definition.InputPaths.GetValueOrDefault(route.TargetPort.Definition.Id)?.BufferId is not null);
+            if (targetMachine is not null &&
+                targetMachine.Definition.InputPaths.GetValueOrDefault(route.TargetPort.Definition.Id)?.BufferId is { } bufId)
+            {
+                bufferKey = $"m:{targetMachine.InstanceId}:b:{bufId}";
+                if (catalog is not null && targetMachine.AssignedRecipeIds.Count == 1 &&
+                    catalog.Recipes.TryGetValue(targetMachine.AssignedRecipeIds[0], out var recipe))
+                {
+                    var pos = recipe.InputPositions.FirstOrDefault(p =>
+                        string.Equals(p.BufferId, bufId, StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(p.ItemId, route.ItemId, StringComparison.OrdinalIgnoreCase));
+                    if (pos is not null)
+                        machineCap = pos.Quantity * recipe.CyclesPerSecond(targetMachine.Definition, 1);
+                }
+            }
+
+            var groupKey = (bufferKey, route.ChannelId.ToLowerInvariant(), route.ItemId.ToLowerInvariant());
+            if (!drainsByBuffer.TryGetValue(groupKey, out var entryData))
+            {
+                entryData = (machineCap, []);
+                drainsByBuffer[groupKey] = entryData;
+            }
+            var tapSupplyKey = ((tapId, tapOrigin, tapHeading), qKey);
+            entryData.Raw[tapSupplyKey] = entryData.Raw.GetValueOrDefault(tapSupplyKey) + route.UnitsPerSecond;
+        }
+
+        if (drainsByBuffer.Count == 0) return (null, null);
+
+        var requestedByTap = drainsByBuffer.Values.SelectMany(buffer => buffer.Raw)
+            .GroupBy(entry => entry.Key.TapKey)
+            .ToDictionary(group => group.Key, group => group.Sum(entry => entry.Value));
+        var drainByStream = new Dictionary<(string ChannelId, string ItemId),
+            Dictionary<(string PieceId, GridCoord3D Origin, Direction3D Heading),
+                Dictionary<(string PieceId, GridCoord3D Origin, Direction3D Heading), double>>>();
+        foreach (var ((_, chKey, itemKey), (machineCap, rawMap)) in drainsByBuffer)
+        {
+            var cappedByTap = new Dictionary<((string PieceId, GridCoord3D Origin, Direction3D Heading) TapKey,
+                (string PieceId, GridCoord3D Origin, Direction3D Heading) SupplyKey), double>();
+            double totalBufferDrain = 0.0;
+            foreach (var ((tapKey, qKey), rawRate) in rawMap)
+            {
+                double tapCap = pieces[tapKey.PieceId].MaxRatePerSecond * pieces[tapKey.PieceId].TakeUnitsPerVolume;
+                // As saídas e os materiais que compartilham o Limit usam a mesma capacidade física.
+                double wanted = requestedByTap[tapKey];
+                double capped = wanted > tapCap ? rawRate * (tapCap / wanted) : rawRate;
+                cappedByTap[(tapKey, qKey)] = capped;
+                totalBufferDrain += capped;
+            }
+            double scale = machineCap is { } cap && totalBufferDrain > cap + 1e-9 ? cap / totalBufferDrain : 1.0;
+            var streamKey = (chKey, itemKey);
+            if (!drainByStream.TryGetValue(streamKey, out var perPiece))
+            {
+                perPiece = [];
+                drainByStream[streamKey] = perPiece;
+            }
+            foreach (var ((tapKey, qKey), capped) in cappedByTap)
+            {
+                if (!perPiece.TryGetValue(qKey, out var byTap))
+                {
+                    byTap = [];
+                    perPiece.Add(qKey, byTap);
+                }
+                byTap[tapKey] = byTap.GetValueOrDefault(tapKey) + capped * scale;
+            }
+        }
+
+        var looseResult = new Dictionary<(string PieceId, GridCoord3D Origin, Direction3D Heading), Dictionary<(string ChannelId, string ItemId), double>>();
+        var packedResult = new Dictionary<(string PieceId, GridCoord3D Origin, Direction3D Heading), Dictionary<(string ChannelId, string ItemId), double>>();
+        foreach (var (streamKey, perPieceDrain) in drainByStream)
+        {
+            double Drain((string PieceId, GridCoord3D Origin, Direction3D Heading) at, double arrivingVolumes)
+            {
+                if (!perPieceDrain.TryGetValue(at, out var taps)) return 0;
+                return taps.Sum(tap => System.Math.Min(tap.Value,
+                    arrivingVolumes * pieces[tap.Key.PieceId].TakeUnitsPerVolume));
+            }
+
+            var sourceUnits = new Dictionary<(string PieceId, GridCoord3D Origin, Direction3D Heading), double>();
+            var successor = new Dictionary<(string PieceId, GridCoord3D Origin, Direction3D Heading), (string PieceId, GridCoord3D Origin, Direction3D Heading)>();
+            var inDegree = new Dictionary<(string PieceId, GridCoord3D Origin, Direction3D Heading), int>();
+            var allNodes = new HashSet<(string PieceId, GridCoord3D Origin, Direction3D Heading)>();
+            bool hasSplit = false;
+
+            foreach (var route in layout.Routes.Values)
+            {
+                if (route.IsSidePickup ||
+                    !string.Equals(route.ChannelId, streamKey.ChannelId, StringComparison.OrdinalIgnoreCase) ||
+                    !string.Equals(route.ItemId, streamKey.ItemId, StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                var ordered = new List<(string PieceId, GridCoord3D Origin, Direction3D Heading)>();
+                foreach (var cell in route.Cells)
+                {
+                    if (cell.Kind == TransportSegmentKind.MachineBypass || cell.PieceId is null ||
+                        !cell.PieceHeading.HasValue || (cell.UnitsPerVolume ?? route.SourceUnitsPerVolume) != 1)
+                        continue;
+                    var pk = (cell.PieceId, cell.PieceOrigin ?? cell.Cell, cell.PieceHeading.Value);
+                    if (ordered.Count == 0 || ordered[^1] != pk) ordered.Add(pk);
+                }
+                if (ordered.Count == 0) continue;
+
+                sourceUnits[ordered[0]] = sourceUnits.GetValueOrDefault(ordered[0]) + route.UnitsPerSecond;
+                foreach (var node in ordered)
+                {
+                    allNodes.Add(node);
+                    inDegree.TryAdd(node, 0);
+                }
+                for (int i = 0; i < ordered.Count - 1; i++)
+                {
+                    var from = ordered[i];
+                    var to = ordered[i + 1];
+                    if (successor.TryGetValue(from, out var existing))
+                    {
+                        if (existing != to) { hasSplit = true; break; }
+                    }
+                    else
+                    {
+                        successor[from] = to;
+                        inDegree[to] = inDegree.GetValueOrDefault(to) + 1;
+                    }
+                }
+                if (hasSplit) break;
+            }
+            if (!hasSplit && allNodes.Count > 0)
+            {
+                var queue = new Queue<(string PieceId, GridCoord3D Origin, Direction3D Heading)>(
+                    allNodes.Where(n => inDegree.GetValueOrDefault(n) == 0));
+                var topoOrder = new List<(string PieceId, GridCoord3D Origin, Direction3D Heading)>(allNodes.Count);
+                while (queue.Count > 0)
+                {
+                    var cur = queue.Dequeue();
+                    topoOrder.Add(cur);
+                    if (successor.TryGetValue(cur, out var next))
+                    {
+                        int deg = inDegree[next] - 1;
+                        inDegree[next] = deg;
+                        if (deg == 0) queue.Enqueue(next);
+                    }
+                }
+                if (topoOrder.Count == allNodes.Count)
+                {
+                    var incoming = new Dictionary<(string PieceId, GridCoord3D Origin, Direction3D Heading), double>();
+                    foreach (var p in topoOrder)
+                    {
+                        double inflow = sourceUnits.GetValueOrDefault(p) + incoming.GetValueOrDefault(p);
+                        if (!looseResult.TryGetValue(p, out var perStream))
+                        {
+                            perStream = [];
+                            looseResult[p] = perStream;
+                        }
+                        perStream[streamKey] = inflow;
+                        double outflow = System.Math.Max(0.0, inflow - Drain(p, inflow));
+                        if (successor.TryGetValue(p, out var next))
+                            incoming[next] = incoming.GetValueOrDefault(next) + outflow;
+                    }
+                }
+            }
+
+            // DAG empilhado (UnitsPerVolume > 1): ajusta apenas peças físicas reempilhadoras (StackSize > 1),
+            // pois esteiras comuns não reagrupam volumes parcialmente esvaziados por retiradas laterais.
+            var packedSourceUnits = new Dictionary<(string PieceId, GridCoord3D Origin, Direction3D Heading), double>();
+            var packedSourceVolumes = new Dictionary<(string PieceId, GridCoord3D Origin, Direction3D Heading), double>();
+            var packedSuccessors = new Dictionary<(string PieceId, GridCoord3D Origin, Direction3D Heading), HashSet<(string PieceId, GridCoord3D Origin, Direction3D Heading)>>();
+            var packedEdgeWeight = new Dictionary<((string PieceId, GridCoord3D Origin, Direction3D Heading) From, (string PieceId, GridCoord3D Origin, Direction3D Heading) To), double>();
+            var packedInDegree = new Dictionary<(string PieceId, GridCoord3D Origin, Direction3D Heading), int>();
+            var packedNodes = new HashSet<(string PieceId, GridCoord3D Origin, Direction3D Heading)>();
+
+            foreach (var route in layout.Routes.Values)
+            {
+                if (route.IsSidePickup ||
+                    !string.Equals(route.ChannelId, streamKey.ChannelId, StringComparison.OrdinalIgnoreCase) ||
+                    !string.Equals(route.ItemId, streamKey.ItemId, StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                var ordered = new List<(string PieceId, GridCoord3D Origin, Direction3D Heading)>();
+                double firstVolumeRate = 0;
+                foreach (var cell in route.Cells)
+                {
+                    if (cell.Kind == TransportSegmentKind.MachineBypass || cell.PieceId is null ||
+                        !cell.PieceHeading.HasValue || (cell.UnitsPerVolume ?? route.SourceUnitsPerVolume) <= 1)
+                        continue;
+                    var pk = (cell.PieceId, cell.PieceOrigin ?? cell.Cell, cell.PieceHeading.Value);
+                    if (ordered.Count == 0) firstVolumeRate = route.VolumeRate(cell);
+                    if (ordered.Count == 0 || ordered[^1] != pk) ordered.Add(pk);
+                }
+                if (ordered.Count == 0) continue;
+
+                packedSourceUnits[ordered[0]] = packedSourceUnits.GetValueOrDefault(ordered[0]) + route.UnitsPerSecond;
+                packedSourceVolumes[ordered[0]] = packedSourceVolumes.GetValueOrDefault(ordered[0]) + firstVolumeRate;
+                foreach (var node in ordered)
+                {
+                    packedNodes.Add(node);
+                    packedInDegree.TryAdd(node, 0);
+                }
+                for (int i = 0; i < ordered.Count - 1; i++)
+                {
+                    var from = ordered[i];
+                    var to = ordered[i + 1];
+                    if (!packedSuccessors.TryGetValue(from, out var succSet))
+                    {
+                        succSet = [];
+                        packedSuccessors[from] = succSet;
+                    }
+                    if (succSet.Add(to))
+                        packedInDegree[to] = packedInDegree.GetValueOrDefault(to) + 1;
+                    packedEdgeWeight[(from, to)] = packedEdgeWeight.GetValueOrDefault((from, to)) + route.UnitsPerSecond;
+                }
+            }
+            if (packedNodes.Count == 0) continue;
+
+            // Bifurcações em fluxos empilhados só são ajustadas quando a peça distribui em RoundRobin.
+            bool hasUnsupportedSplit = false;
+            foreach (var (from, succs) in packedSuccessors)
+            {
+                if (succs.Count <= 1) continue;
+                if (!pieces.TryGetValue(from.PieceId, out var fromPiece) ||
+                    fromPiece.Connections?.Distribution != OutputDistribution.RoundRobin)
+                {
+                    hasUnsupportedSplit = true;
+                    break;
+                }
+            }
+            if (hasUnsupportedSplit) continue;
+
+            var packedQueue = new Queue<(string PieceId, GridCoord3D Origin, Direction3D Heading)>(
+                packedNodes.Where(n => packedInDegree.GetValueOrDefault(n) == 0));
+            var packedTopo = new List<(string PieceId, GridCoord3D Origin, Direction3D Heading)>(packedNodes.Count);
+            while (packedQueue.Count > 0)
+            {
+                var cur = packedQueue.Dequeue();
+                packedTopo.Add(cur);
+                if (packedSuccessors.TryGetValue(cur, out var succs))
+                {
+                    foreach (var next in succs)
+                    {
+                        int deg = packedInDegree[next] - 1;
+                        packedInDegree[next] = deg;
+                        if (deg == 0) packedQueue.Enqueue(next);
+                    }
+                }
+            }
+            if (packedTopo.Count != packedNodes.Count) continue;
+
+            var packedIncoming = new Dictionary<(string PieceId, GridCoord3D Origin, Direction3D Heading), (double Units, double Volumes)>();
+            foreach (var p in packedTopo)
+            {
+                var incoming = packedIncoming.GetValueOrDefault(p);
+                double inflow = packedSourceUnits.GetValueOrDefault(p) + incoming.Units;
+                double volumes = packedSourceVolumes.GetValueOrDefault(p) + incoming.Volumes;
+                if (pieces.TryGetValue(p.PieceId, out var pDef) && pDef.StackSize > 1)
+                {
+                    if (!packedResult.TryGetValue(p, out var perStream))
+                    {
+                        perStream = [];
+                        packedResult[p] = perStream;
+                    }
+                    volumes = inflow / pDef.StackSize;
+                    perStream[streamKey] = volumes;
+                }
+
+                double outflow = System.Math.Max(0.0, inflow - Drain(p, volumes));
+                // A retirada diminui o conteúdo da pilha. Apenas um reempilhador muda o tamanho dos volumes.
+                double outVolumes = System.Math.Min(volumes, outflow);
+                if (!packedSuccessors.TryGetValue(p, out var succs) || succs.Count == 0) continue;
+                if (succs.Count == 1)
+                {
+                    Send(succs.First(), 1);
+                }
+                else
+                {
+                    double totalOutWeight = succs.Sum(s => packedEdgeWeight.GetValueOrDefault((p, s)));
+                    foreach (var s in succs)
+                    {
+                        // Limite superior conservador: nunca subestima divisões equilibradas ou desequilibradas.
+                        double share = totalOutWeight > 1e-9
+                            ? System.Math.Max(1.0 / succs.Count, packedEdgeWeight.GetValueOrDefault((p, s)) / totalOutWeight)
+                            : 1.0 / succs.Count;
+                        Send(s, share);
+                    }
+                }
+
+                void Send((string PieceId, GridCoord3D Origin, Direction3D Heading) target, double share)
+                {
+                    var previous = packedIncoming.GetValueOrDefault(target);
+                    packedIncoming[target] = (previous.Units + outflow * share, previous.Volumes + outVolumes * share);
+                }
+            }
+        }
+
+        return (looseResult.Count > 0 ? looseResult : null, packedResult.Count > 0 ? packedResult : null);
     }
 }

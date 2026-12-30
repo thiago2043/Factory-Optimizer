@@ -9,10 +9,89 @@ namespace FactoryOptimizer.Core.Solvers.Routing;
 internal static class SidePickupPlanner
 {
     private readonly record struct Relay(TransportPieceDef Piece, GridCoord3D Origin, Direction3D Heading, int OutputIndex);
+    private sealed record Receiver(MachineInstance Machine, RecipeDef Recipe, RecipePosition Position, WorldPort[] Ports)
+    {
+        public string RouteId => $"pickup-{Machine.InstanceId}-{Position.BufferId}";
+    }
 
     // O ramal guarda só a peça de retirada. A linha principal já contabiliza a vazão
     // na saída do produtor e ocupa todas as células percorridas pela pilha.
-    public static int Connect(FactoryLayout layout, FactoryCatalog catalog, IEnumerable<TransportPieceDef> pieces)
+    public static int Connect(FactoryLayout layout, FactoryCatalog catalog, IEnumerable<TransportPieceDef> pieces,
+        bool shareOutputs = false) =>
+        ConnectCore(layout, catalog, pieces, shareOutputs, targetPriorities: null, maxAdditions: int.MaxValue);
+
+    /// <summary>
+    /// Identifica buffers sub-alimentados na simulação temporal (entrega abaixo de 95% da taxa nominal
+    /// e sem fila aguardando fora) e tenta anexar uma retirada lateral adicional (<c>-reforco</c>) em cada um.
+    /// </summary>
+    public static int TryReinforceBottlenecks(
+        FactoryLayout layout,
+        FactoryCatalog catalog,
+        IEnumerable<TransportPieceDef> pieces,
+        TransportTimelineResult afterReport,
+        int maxAdditions = 4)
+    {
+        if (maxAdditions <= 0 || afterReport.Seconds <= 1e-6) return 0;
+
+        var machineReadings = afterReport.Machines
+            .ToDictionary(m => m.MachineId, StringComparer.OrdinalIgnoreCase);
+        var deliveredByRoute = afterReport.Deliveries
+            .ToDictionary(d => d.RouteId, d => d.Units, StringComparer.OrdinalIgnoreCase);
+
+        var starved = new List<(string MachineId, string BufferId, double DeficitRatio)>();
+        foreach (var machine in layout.Placeables.Values.OfType<MachineInstance>())
+        {
+            if (machine.AssignedRecipeIds.Count != 1 ||
+                !catalog.Recipes.TryGetValue(machine.AssignedRecipeIds[0], out var recipe) ||
+                recipe.InputPositions.Count < 2)
+                continue;
+
+            // 1–4 unidades na fila de um buffer saudável de máquina com 2 entradas não devem impedir reforçar o buffer faminto.
+            if (machineReadings.TryGetValue(machine.InstanceId, out var reading) &&
+                reading.WaitingUnitsOutside > 4)
+                continue;
+
+            double cyclesPerSec = recipe.CyclesPerSecond(machine.Definition, 1);
+            foreach (var pos in recipe.InputPositions)
+            {
+                double expectedRate = pos.Quantity * cyclesPerSec;
+                if (expectedRate <= 1e-9) continue;
+
+                var portKeys = machine.GetExternalPorts()
+                    .Where(p => machine.Definition.InputPaths.GetValueOrDefault(p.Definition.Id)?.BufferId == pos.BufferId)
+                    .Select(p => p.Key)
+                    .ToHashSet();
+                double deliveredUnits = layout.Routes.Values
+                    .Where(r => portKeys.Contains(r.TargetPort.Key))
+                    .Sum(r => deliveredByRoute.GetValueOrDefault(r.NetId, 0));
+                double actualRate = deliveredUnits / afterReport.Seconds;
+                if (actualRate < 0.95 * expectedRate)
+                    starved.Add((machine.InstanceId, pos.BufferId, (expectedRate - actualRate) / expectedRate));
+            }
+        }
+
+        if (starved.Count == 0) return 0;
+        // Mantém todos os buffers famintos ordenados por déficit para que o limite maxAdditions conte apenas reforços efetivamente anexados.
+        var targetPriorities = new Dictionary<(string MachineId, string BufferId), double>();
+        foreach (var (machineId, bufferId, deficitRatio) in starved)
+        {
+            var key = (machineId, bufferId);
+            if (!targetPriorities.TryGetValue(key, out double current) || deficitRatio > current)
+                targetPriorities[key] = deficitRatio;
+        }
+
+        return ConnectCore(layout, catalog, pieces, shareOutputs: false,
+            targetPriorities: targetPriorities, maxAdditions: maxAdditions, suffix: "-reforco");
+    }
+
+    private static int ConnectCore(
+        FactoryLayout layout,
+        FactoryCatalog catalog,
+        IEnumerable<TransportPieceDef> pieces,
+        bool shareOutputs,
+        IReadOnlyDictionary<(string MachineId, string BufferId), double>? targetPriorities,
+        int maxAdditions,
+        string suffix = "")
     {
         var registered = pieces.ToArray();
         var taps = registered.Where(p => p.TakeUnitsPerVolume > 0 && p.Connections is not null).ToArray();
@@ -26,31 +105,70 @@ internal static class SidePickupPlanner
         if (lines.Count == 0) return 0;
         var pieceLookup = catalog.TransportPieces;
         var used = layout.Routes.Values.Select(r => r.TargetPort.Key).ToHashSet();
+        bool reinforceMode = targetPriorities is not null;
         int count = 0;
-        foreach (var machine in layout.Placeables.Values.OfType<MachineInstance>())
+        var receivers = layout.Placeables.Values.OfType<MachineInstance>()
+            .Where(m => m.AssignedRecipeIds.Count == 1)
+            .SelectMany(m => catalog.Recipes.GetValueOrDefault(m.AssignedRecipeIds[0]) is { } recipe
+                ? recipe.InputPositions.Select(position => new Receiver(m, recipe, position,
+                    m.GetExternalPorts().Where(p => m.Definition.InputPaths.GetValueOrDefault(p.Definition.Id)?.BufferId ==
+                        position.BufferId).ToArray()))
+                : [])
+            .Where(r => r.Ports.Length > 0).ToArray();
+        if (reinforceMode)
         {
-            if (machine.AssignedRecipeIds.Count != 1 ||
-                !catalog.Recipes.TryGetValue(machine.AssignedRecipeIds[0], out var recipe)) continue;
-            foreach (var position in recipe.InputPositions)
+            receivers = receivers
+                .Where(r => targetPriorities!.ContainsKey((r.Machine.InstanceId, r.Position.BufferId)))
+                .OrderByDescending(r => targetPriorities![(r.Machine.InstanceId, r.Position.BufferId)])
+                .ToArray();
+        }
+        foreach (var receiver in receivers)
+        {
+            if (count >= maxAdditions) break;
+            if (!reinforceMode && receiver.Ports.Any(p => used.Contains(p.Key)))
             {
-                var targets = machine.GetExternalPorts().Where(p =>
-                    machine.Definition.InputPaths.GetValueOrDefault(p.Definition.Id)?.BufferId == position.BufferId).ToArray();
-                if (targets.Any(p => used.Contains(p.Key))) continue;
-                var route = TryConnect(targets, position);
-                if (route is null) continue;
-                layout.SetRoute(route);
+                continue;
+            }
+
+            var candidatePorts = reinforceMode
+                ? receiver.Ports.Where(p => !used.Contains(p.Key)).ToArray()
+                : receiver.Ports;
+            if (candidatePorts.Length == 0) continue;
+
+            var routes = TryConnect(candidatePorts, receiver.Ports, receiver.Position);
+            if (routes is null) continue;
+            foreach (var route in routes)
+            {
+                if (!IsConnected(layout, route, pieceLookup)) continue;
+                if (reinforceMode)
+                {
+                    var beforePrio = TransportTopology.ResolveOutputPriorities(layout, registered, pieceLookup, catalog);
+                    layout.SetRoute(route);
+                    var afterPrio = TransportTopology.ResolveOutputPriorities(layout, registered, pieceLookup, catalog);
+                    if (afterPrio.Conflicts.Count > beforePrio.Conflicts.Count ||
+                        afterPrio.MissingInputs.Count > beforePrio.MissingInputs.Count)
+                    {
+                        layout.RemoveRoute(route.NetId);
+                        continue;
+                    }
+                }
+                else
+                {
+                    layout.SetRoute(route);
+                }
+                used.Add(route.TargetPort.Key);
                 count++;
             }
 
-            TransportRoute? TryConnect(WorldPort[] targets, RecipePosition position)
+            TransportRoute[]? TryConnect(WorldPort[] targets, WorldPort[] allBufferPorts, RecipePosition position)
             {
-                TransportRoute? best = null;
+                TransportRoute[]? best = null;
                 int bestSpill = int.MaxValue;
                 int bestDistPenalty = int.MaxValue;
                 int bestVerticalGap = int.MaxValue;
                 int bestStraightPenalty = int.MaxValue;
                 int firstContact = int.MaxValue;
-                var mBounds = machine.Bounds;
+                var mBounds = receiver.Machine.Bounds;
                 int SpillOutsideMachine(IEnumerable<GridCoord3D> segCells, Direction3D pickupFace)
                 {
                     bool checkX = pickupFace is Direction3D.North or Direction3D.South;
@@ -58,8 +176,9 @@ internal static class SidePickupPlanner
                         ? (c.X < mBounds.Min.X || c.X >= mBounds.MaxExclusive.X)
                         : (c.Z < mBounds.Min.Z || c.Z >= mBounds.MaxExclusive.Z));
                 }
+                // Usa todas as portas do buffer para validar saídas alternadas no reforço, mesmo se uma porta já estiver conectada.
                 foreach (var target in targets)
-                    Consider(target, target, targets);
+                    Consider(target, target, allBufferPorts);
                 if (best is not null && bestSpill == 0 && bestDistPenalty == 0 &&
                     bestVerticalGap == 0 && bestStraightPenalty == 0) return best;
 
@@ -95,7 +214,10 @@ internal static class SidePickupPlanner
                         // As saídas alternadas alimentam o mesmo buffer, diretamente ou através da mesma esteira.
                         IEnumerable<WorldPort> Receivers(TransportPort port) => alternateInlets.Where(t =>
                             (!needsBelt || t.Definition.IsBeltInput) && Reaches(layout, origin, heading, piece, port, t, relay?.Piece));
-                        if (piece.Connections.Outputs.Any(o => !Receivers(o).Any())) continue;
+                        bool dedicated = piece.Connections.Outputs.All(o => Receivers(o).Any());
+                        bool canShare = shareOutputs && relay is null && piece.Connections.Distribution == OutputDistribution.RoundRobin &&
+                            piece.Connections.Outputs.Count > 1;
+                        if (!dedicated && !canShare) continue;
                         var cells = piece.ProjectSweptCells(origin, heading);
                         if (!IsFree(cells) || (bridgeCells is not null && cells.Any(bridgeCells.Contains))) continue;
                         foreach (var input in piece.LocalInputPorts.OrderBy(p => p.Cell.X).ThenBy(p => p.Cell.Z))
@@ -124,30 +246,99 @@ internal static class SidePickupPlanner
                                     // Prioriza troncos no mesmo nível do receptor e com continuação reta para evitar quedas desnecessárias e travamentos.
                                     int verticalGap = System.Math.Abs(probe.Y - target.WorldCell.Y);
                                     int straightPenalty = HasValidSidePickupContinuation(layout, line, belt, pieceLookup) ? 0 : 1;
-                                    if ((spill, distPenalty, verticalGap, straightPenalty, contact)
-                                        .CompareTo((bestSpill, bestDistPenalty, bestVerticalGap, bestStraightPenalty, firstContact)) >= 0)
-                                        continue;
                                     if (piece.Connections.Distribution == OutputDistribution.FirstCompatible &&
                                         TransportTopology.OrderTransportOutputs(layout, piece, heading).FirstOrDefault(i =>
                                             Receivers(piece.Connections.Outputs[i]).Any(t => t.Definition.AllowsItem(
                                                 PortDirection.Input, line.ChannelId, item.Id, item.Tags)), -1) != index) continue;
-                                    string id = $"pickup-{machine.InstanceId}-{position.BufferId}";
-                                    if (layout.Routes.ContainsKey(id)) continue;
 
-                                    var segments = BuildSegments(piece, origin, heading, index, entry, face.Opposite(), sidePickup: true);
-                                    if (relay is { } link)
-                                        segments = segments.Concat(BuildSegments(link.Piece, link.Origin, link.Heading,
-                                            link.OutputIndex, inlet.WorldCell, inlet.WorldFace.Opposite(), sidePickup: false));
-                                    var rate = System.Math.Min(piece.MaxRatePerSecond, position.Quantity *
-                                        recipe.CyclesPerSecond(machine.Definition, 1));
+                                    if (relay is { } link &&
+                                        link.Piece.Connections!.Distribution == OutputDistribution.FirstCompatible &&
+                                        link.Piece.Connections.Outputs.Count > 1)
+                                    {
+                                        var relayOrder = TransportTopology.OrderTransportOutputs(layout, link.Piece, link.Heading).ToArray();
+                                        if (relayOrder.Length > 0 && relayOrder[0] != link.OutputIndex)
+                                        {
+                                            bool higherCaptured = false;
+                                            var machineInputs = receiver.Machine.GetExternalPorts()
+                                                .Where(p => p.Definition.Direction != PortDirection.Output &&
+                                                            p.Definition.AllowsItem(PortDirection.Input, line.ChannelId, item.Id, item.Tags))
+                                                .ToArray();
+                                            foreach (int prioIdx in relayOrder)
+                                            {
+                                                if (prioIdx == link.OutputIndex) break;
+                                                var prioOut = link.Piece.Connections.Outputs[prioIdx];
+                                                if (machineInputs.Any(p => Reaches(layout, link.Origin, link.Heading, link.Piece, prioOut, p)))
+                                                {
+                                                    higherCaptured = true;
+                                                    break;
+                                                }
+                                                var prioFace = TransportPieceDef.OrientFace(prioOut.Face, link.Heading);
+                                                var prioNeighbor = (link.Origin + TransportPieceDef.OrientOffset(prioOut.ExitCell, link.Heading)).Step(prioFace);
+                                                if (layout.GetRouteIdsAt(prioNeighbor).Count > 0 ||
+                                                    layout.Space.IsCellOccupiedByAnchor(prioNeighbor) ||
+                                                    layout.IsCellOccupiedByPlaceable(prioNeighbor))
+                                                {
+                                                    higherCaptured = true;
+                                                    break;
+                                                }
+                                            }
+                                            if (higherCaptured) continue;
+                                        }
+                                    }
+
+                                    var matches = new List<(int Index, Receiver Receiver, WorldPort Port)> { (index, receiver, target) };
+                                    if (!dedicated)
+                                    {
+                                        // Cada saída alternada precisa de um buffer válido para o mesmo item.
+                                        // Mantém o Limit único nas duas rotas, com a mesma entrada e o mesmo tronco.
+                                        for (int outputIndex = 0; outputIndex < piece.Connections.Outputs.Count; outputIndex++)
+                                        {
+                                            if (outputIndex == index) continue;
+                                            var outputPort = piece.Connections.Outputs[outputIndex];
+                                            var match = receivers
+                                                .Where(r => !matches.Any(m => m.Receiver == r) &&
+                                                    !r.Ports.Any(p => used.Contains(p.Key)) &&
+                                                    TagSet.MatchesReference(item.Id, item.Tags, r.Position.ItemId))
+                                                .SelectMany(r => r.Ports
+                                                    .Where(p => p.Definition.AllowsItem(PortDirection.Input, line.ChannelId, item.Id, item.Tags) &&
+                                                        (!needsBelt || p.Definition.IsBeltInput) &&
+                                                        Reaches(layout, origin, heading, piece, outputPort, p))
+                                                    .Select(p => (r, p)))
+                                                .FirstOrDefault();
+                                            if (match.r is null) break;
+                                            matches.Add((outputIndex, match.r, match.p));
+                                        }
+                                        if (matches.Count != piece.Connections.Outputs.Count) continue;
+                                    }
+                                    if ((-matches.Count, spill, distPenalty, verticalGap, straightPenalty, contact)
+                                        .CompareTo((-(best?.Length ?? 0), bestSpill, bestDistPenalty, bestVerticalGap, bestStraightPenalty, firstContact)) >= 0)
+                                        continue;
+                                    if (matches.Sum(m => m.Receiver.Position.Quantity *
+                                            m.Receiver.Recipe.CyclesPerSecond(m.Receiver.Machine.Definition, 1)) >
+                                        piece.MaxRatePerSecond + 1e-9 && matches.Count > 1) continue;
                                     bestSpill = spill;
                                     bestDistPenalty = distPenalty;
                                     bestVerticalGap = verticalGap;
                                     bestStraightPenalty = straightPenalty;
                                     firstContact = contact;
-                                    best = new TransportRoute(id, item.Id, piece.Channel, rate, line.SourcePort, target,
-                                        segments.ToArray(), piece.RoutingCost + (relay?.Piece.RoutingCost ?? 0),
-                                        customChannelId: piece.CustomChannelId);
+                                    best = matches.Select(match =>
+                                    {
+                                        var segments = BuildSegments(piece, origin, heading, match.Index, entry, face.Opposite(), sidePickup: true);
+                                        if (relay is { } link)
+                                            segments = segments.Concat(BuildSegments(link.Piece, link.Origin, link.Heading,
+                                                link.OutputIndex, inlet.WorldCell, inlet.WorldFace.Opposite(), sidePickup: false));
+                                        double rate = System.Math.Min(piece.MaxRatePerSecond, match.Receiver.Position.Quantity *
+                                            match.Receiver.Recipe.CyclesPerSecond(match.Receiver.Machine.Definition, 1));
+                                        string routeId = match.Receiver.RouteId;
+                                        if (!string.IsNullOrEmpty(suffix))
+                                        {
+                                            int n = 1;
+                                            do { routeId = n == 1 ? $"{match.Receiver.RouteId}{suffix}" : $"{match.Receiver.RouteId}{suffix}{n}"; n++; }
+                                            while (layout.Routes.ContainsKey(routeId));
+                                        }
+                                        return new TransportRoute(routeId, item.Id, piece.Channel, rate, line.SourcePort, match.Port,
+                                            segments.ToArray(), piece.RoutingCost + (relay?.Piece.RoutingCost ?? 0), customChannelId: piece.CustomChannelId);
+                                    }).ToArray();
                                 }
                             }
                         }
@@ -355,29 +546,50 @@ internal static class SidePickupPlanner
         }
         else
         {
-            var bridge = route.Cells[tapCells.Length];
-            if (bridge.PieceId is not { } bridgeId || !pieces.TryGetValue(bridgeId, out var piece) ||
-                !IsRelay(piece) || piece.Connections is null || bridge.PieceOrigin is not { } bridgeOrigin ||
-                bridge.PieceHeading is not { } bridgeHeading || bridge.OutputIndex is not { } exit ||
-                exit < 0 || exit >= piece.Connections.Outputs.Count ||
-                bridge.PieceEntryCell is not { } inletCell || bridge.PieceEntryDirection is not { } incoming ||
-                !piece.AcceptsInputAt(bridgeOrigin, bridgeHeading, inletCell, incoming.Opposite(), requireBelt: true))
+            var previousPiece = tap;
+            var previousOrigin = origin;
+            var previousHeading = heading;
+            var previousOutput = output;
+            int offset = tapCells.Length;
+            while (offset < route.Cells.Count)
             {
-                failureCode = "SIDE_PICKUP_DISCONNECTED";
-                return false;
+                var bridge = route.Cells[offset];
+                if (bridge.IsSidePickup || bridge.PieceId is not { } bridgeId || !pieces.TryGetValue(bridgeId, out var piece) ||
+                    !IsRelay(piece) || piece.Connections is null || bridge.PieceOrigin is not { } bridgeOrigin ||
+                    bridge.PieceHeading is not { } bridgeHeading || bridge.OutputIndex is not { } exit ||
+                    exit < 0 || exit >= piece.Connections.Outputs.Count ||
+                    bridge.PieceEntryCell is not { } inletCell || bridge.PieceEntryDirection is not { } incoming ||
+                    !piece.AcceptsInputAt(bridgeOrigin, bridgeHeading, inletCell, incoming.Opposite(), requireBelt: true))
+                {
+                    failureCode = "SIDE_PICKUP_DISCONNECTED";
+                    return false;
+                }
+
+                var bridgeCells = route.Cells.Skip(offset).TakeWhile(c => !c.IsSidePickup && c.PieceId == bridgeId &&
+                    c.PieceOrigin == bridgeOrigin && c.PieceHeading == bridgeHeading).ToArray();
+                if (!piece.ProjectSweptCells(bridgeOrigin, bridgeHeading).ToHashSet().SetEquals(bridgeCells.Select(c => c.Cell)))
+                {
+                    failureCode = "SIDE_PICKUP_DISCONNECTED";
+                    return false;
+                }
+
+                // A próxima esteira precisa receber de fato a saída da peça anterior, inclusive nas curvas e quedas.
+                var inlet = RelayInputs(new Relay(piece, bridgeOrigin, bridgeHeading, exit))
+                    .FirstOrDefault(p => p.WorldCell == inletCell && p.WorldFace == incoming.Opposite());
+                if (inlet.Definition is null || !Reaches(layout, previousOrigin, previousHeading, previousPiece, previousOutput, inlet, piece))
+                {
+                    failureCode = "SIDE_PICKUP_DISCONNECTED";
+                    return false;
+                }
+
+                previousPiece = piece;
+                previousOrigin = bridgeOrigin;
+                previousHeading = bridgeHeading;
+                previousOutput = piece.Connections.Outputs[exit];
+                offset += bridgeCells.Length;
             }
-            var bridgeCells = route.Cells.Skip(tapCells.Length).ToArray();
-            if (bridgeCells.Any(c => c.IsSidePickup || c.PieceId != bridgeId ||
-                    c.PieceOrigin != bridgeOrigin || c.PieceHeading != bridgeHeading) ||
-                !piece.ProjectSweptCells(bridgeOrigin, bridgeHeading).ToHashSet().SetEquals(bridgeCells.Select(c => c.Cell)))
-            {
-                failureCode = "SIDE_PICKUP_DISCONNECTED";
-                return false;
-            }
-            var inlet = RelayInputs(new Relay(piece, bridgeOrigin, bridgeHeading, exit))
-                .FirstOrDefault(p => p.WorldCell == inletCell && p.WorldFace == incoming.Opposite());
-            if (inlet.Definition is null || !Reaches(layout, origin, heading, tap, output, inlet, piece) ||
-                !Reaches(layout, bridgeOrigin, bridgeHeading, piece, piece.Connections.Outputs[exit], target))
+
+            if (!Reaches(layout, previousOrigin, previousHeading, previousPiece, previousOutput, target))
             {
                 failureCode = "SIDE_PICKUP_DISCONNECTED";
                 return false;

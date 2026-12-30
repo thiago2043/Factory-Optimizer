@@ -493,12 +493,12 @@ public static class TransportTopology
     /// Identifica pontos onde uma saída horizontal encontra um receptor em ΔY=0 e uma rampa diferente
     /// imediatamente abaixo em ΔY=-1, cuja prioridade no jogo depende da ordem de construção.
     /// </summary>
-    internal static IEnumerable<(string NetId, GridCoord3D ExitCell, string PrimaryPieceId, string CompetingPieceId)>
+    internal static IEnumerable<(string NetId, GridCoord3D ExitCell, BuildGuidePieceKey Source,
+        BuildGuidePieceKey SameLevel, BuildGuidePieceKey Below, BuildGuidePieceKey? RouteReceiver)>
         DetectAmbiguousBuildOrderReceivers(FactoryLayout layout, IReadOnlyDictionary<string, TransportPieceDef> pieceLookup)
     {
-        if (layout.Routes.Count == 0 || pieceLookup.Count == 0) yield break;
+        if (!layout.Ruleset.SupportsFreefall || layout.Routes.Count == 0 || pieceLookup.Count == 0) yield break;
         var occupied = layout.Routes.Values.SelectMany(route => route.Cells).ToLookup(seg => seg.Cell);
-        var reported = new HashSet<(string NetId, GridCoord3D ExitCell, string Primary, string Competing)>();
 
         foreach (var route in layout.Routes.Values)
         {
@@ -506,61 +506,69 @@ public static class TransportTopology
                 route.NetId.StartsWith("manual-transport:", StringComparison.OrdinalIgnoreCase))
                 continue;
 
-            var seenInst = new HashSet<(string PieceId, GridCoord3D Origin, Direction3D Heading, int OutIdx)>();
-            foreach (var seg in route.Cells)
+            var seenInst = new HashSet<(BuildGuidePieceKey Piece, int OutputIndex)>();
+            for (int i = 0; i < route.Cells.Count; i++)
             {
-                if (seg is not { PieceId: { } id, PieceOrigin: { } origin, PieceHeading: { } heading, OutputIndex: { } outIdx } ||
-                    !seenInst.Add((id, origin, heading, outIdx)) ||
-                    !pieceLookup.TryGetValue(id, out var piece) ||
+                var seg = route.Cells[i];
+                if (PlacedPiece(seg) is not { } source || seg.OutputIndex is not { } outIdx ||
+                    !seenInst.Add((source, outIdx)) ||
+                    !pieceLookup.TryGetValue(source.PieceId, out var piece) ||
                     piece.Connections is not { } conn ||
                     outIdx < 0 || outIdx >= conn.Outputs.Count)
                     continue;
 
                 var port = conn.Outputs[outIdx];
-                var face = TransportPieceDef.OrientFace(port.Face, heading);
+                var face = TransportPieceDef.OrientFace(port.Face, source.Heading);
                 if (face.IsVertical()) continue;
 
-                var exitCell = origin + TransportPieceDef.OrientOffset(port.ExitCell, heading);
+                var exitCell = source.Origin + TransportPieceDef.OrientOffset(port.ExitCell, source.Heading);
                 var neighbor = exitCell.Step(face);
                 var below = neighbor.Step(Direction3D.Down);
-                if (!layout.Space.Contains(below)) continue;
+                if (!layout.Space.Contains(below) || !occupied.Contains(below)) continue;
 
-                int? sight = port.MaxDropSightHeight;
-                if (sight == 0) continue;
+                bool requiresBelt = FactoryRuleEvaluator.RequiresBeltInput(layout, piece.Id, source.Heading, piece.Tags);
+                var direct = occupied[neighbor].Select(PlacedPiece).FirstOrDefault(other =>
+                    other is { } candidate && candidate != source &&
+                    pieceLookup.TryGetValue(candidate.PieceId, out var receiver) &&
+                    receiver.ChannelId == route.ChannelId &&
+                    receiver.AcceptsInputAt(candidate.Origin, candidate.Heading, neighbor, face.Opposite(), requiresBelt));
+                if (direct is not { } sameLevel) continue;
 
-                var primary = occupied[neighbor].FirstOrDefault(other =>
-                    other.PieceId is not null &&
-                    (other.PieceId != id || other.PieceOrigin != origin || other.PieceHeading != heading) &&
-                    pieceLookup.TryGetValue(other.PieceId, out var pDef) &&
-                    pDef.Connections is not null && other.PieceOrigin is { } po && other.PieceHeading is { } ph &&
-                    pDef.AcceptsInputAt(po, ph, neighbor, face.Opposite()));
-                if (primary.PieceId is null) continue;
+                // A rota diz qual receptor deve receber, inclusive quando desce pelo vão.
+                int next = i + 1;
+                while (next < route.Cells.Count && (PlacedPiece(route.Cells[next]) == source ||
+                    route.Cells[next].Kind == TransportSegmentKind.FreefallDrop))
+                    next++;
+                var routeReceiver = next < route.Cells.Count ? PlacedPiece(route.Cells[next]) : null;
+                var sight = port.MaxDropSightHeight;
+                var dropRules = FactoryRuleEvaluator.GetDropSightRules(layout, piece.Id, face, sight, piece.Tags);
+                if ((dropRules is null ? sight : dropRules.SearchHeight) == 0) continue;
 
-                foreach (var comp in occupied[below])
+                foreach (var comp in occupied[below].Select(PlacedPiece).Distinct())
                 {
-                    if (comp.PieceId is null ||
-                        (comp.PieceId == id && comp.PieceOrigin == origin && comp.PieceHeading == heading) ||
-                        (comp.PieceId == primary.PieceId && comp.PieceOrigin == primary.PieceOrigin && comp.PieceHeading == primary.PieceHeading))
+                    if (comp is not { } lower || lower == source || lower == sameLevel)
                         continue;
-                    if (!pieceLookup.TryGetValue(comp.PieceId, out var cDef) ||
+                    if (!pieceLookup.TryGetValue(lower.PieceId, out var cDef) ||
                         cDef.SegmentKind is not (TransportSegmentKind.RampOrLiftDown or TransportSegmentKind.RampOrLiftUp) ||
-                        cDef.Connections is null || comp.PieceOrigin is not { } co || comp.PieceHeading is not { } ch)
+                        cDef.ChannelId != route.ChannelId)
                         continue;
-                    if (!cDef.TryFindInputPort(co, ch, below, Direction3D.Up, requireBelt: false, out int depth, out var inPort))
+                    if (!cDef.TryFindInputPort(lower.Origin, lower.Heading, below, Direction3D.Up, requiresBelt,
+                            out int depth, out var inPort))
                         continue;
-                    var dropRules = FactoryRuleEvaluator.GetDropSightRules(layout, id, face, sight, piece.Tags);
                     int? limit = dropRules is null
                         ? (sight is int s ? s + inPort.DropReceiveBonus : null)
                         : dropRules.ForReceiver(cDef.Id, cDef.Tags, inPort.DropReceiveBonus);
                     if (limit is null || 1 + depth <= limit.Value)
-                    {
-                        var key = (route.NetId, exitCell, primary.PieceId, comp.PieceId);
-                        if (reported.Add(key))
-                            yield return key;
-                    }
+                        yield return (route.NetId, exitCell, source, sameLevel, lower, routeReceiver);
                 }
             }
         }
+
+        static BuildGuidePieceKey? PlacedPiece(TransportCell cell) =>
+            cell is { PieceId: { } id, PieceOrigin: { } origin, PieceHeading: { } heading } &&
+            cell.Kind != TransportSegmentKind.MachineBypass
+                ? new BuildGuidePieceKey(id, origin, heading)
+                : null;
     }
 
     internal static bool UsesLowerPriorityPassage(FactoryLayout layout, IEnumerable<MachinePassage> passages,

@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using FactoryOptimizer.Core.Domain;
 using FactoryOptimizer.Core.Geometry;
+using FactoryOptimizer.Core.Solvers.Routing;
 
 namespace FactoryOptimizer.Core.Layout;
 
@@ -29,6 +30,19 @@ public sealed record BuildGuideTransportPiece(
 /// <summary>Linha consolidada da lista de materiais (BOM) de um bloco ou da fábrica inteira.</summary>
 public sealed record BuildGuideBomEntry(string Kind, string TypeId, string DisplayName, int Quantity);
 
+/// <summary>Dois receptores disputam uma saída. A rota indica qual deve estar pronto primeiro.</summary>
+public sealed record BuildGuideOrderHint(
+    GridCoord3D ExitCell,
+    BuildGuideTransportPiece Source,
+    BuildGuideTransportPiece SameLevelReceiver,
+    BuildGuideTransportPiece LowerReceiver,
+    BuildGuideTransportPiece? FirstReceiver)
+{
+    public BuildGuideTransportPiece? LaterReceiver => FirstReceiver is not { } first
+        ? null
+        : first.Key == SameLevelReceiver.Key ? LowerReceiver : SameLevelReceiver;
+}
+
 /// <summary>Bloco de montagem agrupado por complexidade cognitiva e ordem construtiva de baixo para cima.</summary>
 public sealed record BuildGuideStep(
     int Index,
@@ -50,7 +64,10 @@ public sealed record BuildGuidePlan(
     string LayoutSignature,
     IReadOnlyList<BuildGuideStep> Steps,
     IReadOnlyList<BuildGuideBomEntry> TotalBom,
-    int TotalPieceCount);
+    int TotalPieceCount)
+{
+    public IReadOnlyList<BuildGuideOrderHint> OrderHints { get; init; } = [];
+}
 
 /// <summary>
 /// Organiza um layout em blocos construtivos coesos (âncoras pareadas, baías intercaladas com seus
@@ -194,7 +211,62 @@ public static class BuildGuidePlanner
         var totalBom = AggregateBom(indexedSteps.SelectMany(s => s.Bom));
         int totalPieces = anchors.Count + machines.Count + transportPieces.Count;
 
-        return new BuildGuidePlan(signature, indexedSteps, totalBom, totalPieces);
+        return new BuildGuidePlan(signature, indexedSteps, totalBom, totalPieces)
+        {
+            OrderHints = CollectOrderHints(layout, catalog, transportPieces)
+        };
+    }
+
+    private static IReadOnlyList<BuildGuideOrderHint> CollectOrderHints(
+        FactoryLayout layout, FactoryCatalog catalog, List<BuildGuideTransportPiece> transportPieces)
+    {
+        var piecesByKey = transportPieces.ToDictionary(piece => piece.Key);
+        var hints = new List<BuildGuideOrderHint>();
+        var points = TransportTopology.DetectAmbiguousBuildOrderReceivers(layout, catalog.TransportPieces)
+            .GroupBy(hit => (hit.ExitCell, hit.Source, hit.SameLevel, hit.Below))
+            .OrderBy(g => g.Key.ExitCell.Y).ThenBy(g => g.Key.ExitCell.Z).ThenBy(g => g.Key.ExitCell.X);
+        foreach (var point in points)
+        {
+            var (exit, source, sameLevel, below) = point.Key;
+            if (!piecesByKey.TryGetValue(source, out var emitter) ||
+                !piecesByKey.TryGetValue(sameLevel, out var direct) ||
+                !piecesByKey.TryGetValue(below, out var lower))
+                continue;
+
+            var used = point.First().RouteReceiver;
+            BuildGuideTransportPiece? first = null;
+            if (point.All(hit => hit.RouteReceiver == used))
+            {
+                if (used == sameLevel) first = direct;
+                else if (used == below) first = lower;
+            }
+            hints.Add(new BuildGuideOrderHint(exit, emitter, direct, lower, first));
+        }
+
+        // A mesma peça pode disputar saídas de pontos diferentes. Não recomende uma sequência circular.
+        var mustPrecede = hints.Where(hint => hint.FirstReceiver is not null)
+            .ToLookup(hint => hint.FirstReceiver!.Key, hint => hint.LaterReceiver!.Key);
+        for (int i = 0; i < hints.Count; i++)
+        {
+            var hint = hints[i];
+            if (hint.FirstReceiver is { } first && Reaches(hint.LaterReceiver!.Key, first.Key))
+                hints[i] = hint with { FirstReceiver = null };
+        }
+        return hints;
+
+        bool Reaches(BuildGuidePieceKey start, BuildGuidePieceKey target)
+        {
+            var seen = new HashSet<BuildGuidePieceKey>();
+            var pending = new Stack<BuildGuidePieceKey>();
+            pending.Push(start);
+            while (pending.TryPop(out var key))
+            {
+                if (key == target) return true;
+                if (!seen.Add(key)) continue;
+                foreach (var next in mustPrecede[key]) pending.Push(next);
+            }
+            return false;
+        }
     }
 
     private static bool IsFlatBelt(string pieceId, FactoryCatalog catalog) =>

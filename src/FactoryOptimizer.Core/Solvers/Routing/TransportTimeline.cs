@@ -52,7 +52,10 @@ public static class TransportTimeline
         public bool BufferReleaseScheduled { get; set; }
         public List<(Track Track, int Stage, int Length)> OutputTracks { get; } = new();
         public int RoundRobinCursor { get; set; }
-        public List<(int Position, Track Pickup)> SidePickups { get; } = [];
+        public List<(int Position, Lane Tap, string MaterialId, List<Track> Outputs)> SidePickups { get; } = [];
+        public int RelayLength { get; set; }
+        public int RelayVolumes { get; set; }
+        public Queue<Action<double>>? WaitingForRelay { get; set; }
     }
 
     private sealed class PackingQueue
@@ -71,6 +74,7 @@ public static class TransportTimeline
         public int Emitted { get; set; }
         public long EmittedUnits { get; set; }
         public bool ProducedByRecipe { get; set; }
+        public bool HasRelayBuffers { get; set; }
     }
 
     private sealed class Packer(PackageContents contents, double cycleSeconds, Track[] outputTracks)
@@ -264,7 +268,12 @@ public static class TransportTimeline
                         // direção da correia mesmo se as máquinas forem cadastradas ao contrário.
                         var flow = cell.OutgoingDirection.ToUnitVector();
                         int position = neighbor.X * flow.X + neighbor.Z * flow.Z;
-                        if (!lane.SidePickups.Contains((position, pickup))) lane.SidePickups.Add((position, pickup));
+                        var tap = pickup.Stages[0].Lane;
+                        // As várias saídas do mesmo Limit correspondem a uma única retirada da pilha.
+                        var link = lane.SidePickups.FirstOrDefault(link => link.Tap == tap &&
+                            string.Equals(link.MaterialId, pickup.MaterialId, StringComparison.OrdinalIgnoreCase));
+                        if (link.Outputs is null) lane.SidePickups.Add((position, tap, pickup.MaterialId, [pickup]));
+                        else if (!link.Outputs.Contains(pickup)) link.Outputs.Add(pickup);
                         matchedSupply = true;
                     }
                 }
@@ -273,8 +282,19 @@ public static class TransportTimeline
 
         foreach (var (key, lane) in lanes)
         {
+            if (lane.Piece is { StackSize: 1, TakeUnitsPerVolume: 0 } relay && lane.SidePickups.Count == 0 && lane.OutputTracks.Count > 0 &&
+                lane.OutputTracks.All(output => output.Track.Route.IsSidePickup && output.Stage > 0))
+                lane.RelayLength = relay.SweptLocalCells.Max(cell => cell.X) - relay.SweptLocalCells.Min(cell => cell.X) + 1;
             if (lane.SidePickups.Count > 1)
                 lane.SidePickups.Sort((a, b) => a.Position.CompareTo(b.Position));
+            foreach (var (_, tap, _, outputs) in lane.SidePickups)
+            {
+                if (outputs.Count < 2 || tap.Piece is not { } tapPiece ||
+                    outputs[0].Stages[0].Cell.PieceHeading is not { } tapHeading) continue;
+                var orderByPort = TransportTopology.OrderTransportOutputs(layout, tapPiece, tapHeading).ToList();
+                outputs.Sort((a, b) => orderByPort.IndexOf(a.Stages[0].Cell.OutputIndex ?? 0)
+                    .CompareTo(orderByPort.IndexOf(b.Stages[0].Cell.OutputIndex ?? 0)));
+            }
             if (lane.OutputTracks.Count < 2 || lane.Piece is not { BufferCapacity: > 0, Connections.Outputs.Count: > 1 } piece ||
                 key.Heading is not { } heading) continue;
             // Calcule a ordem uma vez por peça, antes de liberar os itens do buffer.
@@ -283,6 +303,21 @@ public static class TransportTimeline
             lane.OutputTracks.Clear();
             lane.OutputTracks.AddRange(sorted);
         }
+        var relays = tracks.Where(track => track.Route.IsSidePickup && track.Stages.Count > 1 &&
+            !blocked.Contains(track.Route.NetId) && bufferInputs.ContainsKey(track)).ToArray();
+        // Um ramal sem controle de fila também invalida a reserva das esteiras que ele compartilha.
+        var unbuffered = new Queue<Track>(relays.Where(track => track.Stages.Skip(1).Any(stage => stage.Lane.RelayLength == 0)));
+        while (unbuffered.TryDequeue(out var relayTrack))
+        {
+            foreach (var (lane, _, _) in relayTrack.Stages.Skip(1).Where(stage => stage.Lane.RelayLength > 0))
+            {
+                lane.RelayLength = 0;
+                foreach (var output in lane.OutputTracks)
+                    if (output.Track != relayTrack) unbuffered.Enqueue(output.Track);
+            }
+        }
+        foreach (var track in relays)
+            track.HasRelayBuffers = track.Stages.Skip(1).All(stage => stage.Lane.RelayLength > 0);
 
         var events = new PriorityQueue<Action<double>, (double At, int Order)>();
         var releaseAvailableAt = new Dictionary<(string Machine, string Buffer), double>();
@@ -300,6 +335,7 @@ public static class TransportTimeline
             Schedule(time, at => Move(track, stage, at, units));
         }
 
+        double elapsed = 0;
         foreach (var track in tracks.Where(track => !track.Route.IsSidePickup && !packedOutputs.Contains(track)))
             Enqueue(track, -1, 1 / track.Route.RequiredRatePerSecond, track.Route.SourceUnitsPerVolume);
         foreach (var machine in bufferMachines.Keys)
@@ -310,7 +346,6 @@ public static class TransportTimeline
         }
 
         int processed = 0;
-        double elapsed = 0;
         while (processed < maxEvents && events.TryDequeue(out var transfer, out var priority))
         {
             processed++;
@@ -525,7 +560,7 @@ public static class TransportTimeline
             }
         }
 
-        void Arrive(Track track, double at, long units)
+        void Arrive(Track track, double at, long units, Action<double>? onAccepted = null)
         {
             if (bufferInputs.TryGetValue(track, out var input))
             {
@@ -533,8 +568,8 @@ public static class TransportTimeline
                 input.State.Receive(input.Buffer, expectsLegacy ? track.Route.ItemId : track.MaterialId, expectsLegacy ? 1 : units,
                     () =>
                     {
-                        // Se o buffer estiver cheio, a retirada continua ocupada e a próxima pilha segue viagem.
-                        if (track.Route.IsSidePickup) track.Stages[0].Lane.BufferedUnits -= units;
+                        if (onAccepted is not null) onAccepted(elapsed);
+                        else if (track.Route.IsSidePickup) track.Stages[0].Lane.BufferedUnits -= units;
                         Delivered(track, units);
                     });
                 StartMachine(input.State, at);
@@ -567,7 +602,37 @@ public static class TransportTimeline
             track.DeliveredUnits = SumUnits(track.DeliveredUnits, units);
         }
 
-        bool MoveThroughLane(Track track, int stage, double at, long units)
+        void MovePickupRelay(Track track, int stage, double at, long units, Action<double> releasePrevious)
+        {
+            if (stage == track.Stages.Count)
+            {
+                Schedule(ReservePort(track.Route.TargetPort, at), now => Arrive(track, now, units, releasePrevious));
+                return;
+            }
+
+            var lane = track.Stages[stage].Lane;
+            if (lane.RelayVolumes >= lane.RelayLength)
+                (lane.WaitingForRelay ??= new()).Enqueue(Admit);
+            else
+                Admit(at);
+
+            void Admit(double admittedAt)
+            {
+                lane.RelayVolumes++;
+                MoveThroughLane(track, stage, admittedAt, units,
+                    next => MovePickupRelay(track, stage + 1, next, units, Release));
+                releasePrevious(admittedAt);
+            }
+
+            void Release(double releasedAt)
+            {
+                lane.RelayVolumes--;
+                if (lane.WaitingForRelay?.TryDequeue(out var admit) == true)
+                    admit(releasedAt);
+            }
+        }
+
+        bool MoveThroughLane(Track track, int stage, double at, long units, Action<double>? onExit = null)
         {
             var (lane, cell, length) = track.Stages[stage];
             bool packed = units > 1;
@@ -581,29 +646,41 @@ public static class TransportTimeline
             lane.Schedule.AvailableAt = begin + 1 / limit;
             if (packed && lane.Piece?.MaxPackedRatePerSecond is { } packedLimit)
                 lane.NextPacked = begin + 1 / packedLimit;
+            int travelCells = onExit is not null ? lane.RelayLength : length;
             double transit = cell.Kind == TransportSegmentKind.TeleportJump ? 0
-                : length / System.Math.Max(0.1, layout.Physics.BeltSpeedCellsPerSecond);
-            if (lane.SidePickups.Count == 0)
+                : travelCells / System.Math.Max(0.1, layout.Physics.BeltSpeedCellsPerSecond);
+            if (onExit is not null)
+                Schedule(begin + transit, onExit);
+            else if (lane.SidePickups.Count == 0)
                 Enqueue(track, stage + 1, begin + transit, units);
             else
                 Schedule(begin + transit, time =>
                 {
-                    foreach (var (_, pickup) in lane.SidePickups)
+                    foreach (var (_, tap, material, outputs) in lane.SidePickups)
                     {
                         // A esteira pode receber o mesmo material de vários produtores.
-                        if (pickup.MaterialId != track.MaterialId) continue;
-                        var tap = pickup.Stages[0].Lane;
-                        if (tap.Piece is not { TakeUnitsPerVolume: > 0 } piece) continue;
+                        if (!string.Equals(material, track.MaterialId, StringComparison.OrdinalIgnoreCase) ||
+                            tap.Piece is not { TakeUnitsPerVolume: > 0 } piece) continue;
                         long free = piece.BufferCapacity - tap.BufferedUnits;
                         long taken = System.Math.Min(units, System.Math.Min(free, piece.TakeUnitsPerVolume));
                         if (taken <= 0) continue;
+                        int outputIndex = 0;
+                        if (piece.Connections?.Distribution == OutputDistribution.RoundRobin)
+                        {
+                            outputIndex = tap.RoundRobinCursor % outputs.Count;
+                            tap.RoundRobinCursor = (outputIndex + 1) % outputs.Count;
+                        }
+                        var pickup = outputs[outputIndex];
                         units -= taken;
                         tap.BufferedUnits += taken;
                         double ready = System.Math.Max(time, tap.BufferAvailableAt) + 1 / tap.Capacity;
                         tap.BufferAvailableAt = ready;
                         pickup.ProducedByRecipe = track.ProducedByRecipe;
-                        // A primeira etapa é a própria retirada, que já contou seu tempo de liberação.
-                        Enqueue(pickup, 1, ready, taken);
+                        // Se a esteira aceitar o volume, o Limit libera espaço. Um ramal cheio repassa o bloqueio até a retirada.
+                        if (pickup.HasRelayBuffers)
+                            Schedule(ready, now => MovePickupRelay(pickup, 1, now, taken, _ => tap.BufferedUnits -= taken));
+                        else
+                            Enqueue(pickup, 1, ready, taken);
                         if (units == 0) return;
                     }
                     Enqueue(track, stage + 1, time, units);

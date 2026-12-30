@@ -157019,7 +157019,7 @@
       "customChannelId": null,
       "requiredRatePerSecond": 0.5333333333333333,
       "package": null,
-      "totalCost": 2,
+      "totalCost": 1,
       "isDirectCoupling": false,
       "placedObjectCount": 0,
       "sourcePort": {
@@ -157057,15 +157057,15 @@
           "y": 0,
           "z": 10
         },
-        "worldFace": "South",
+        "worldFace": "Up",
         "port": {
-          "id": "in-23",
+          "id": "in-8",
           "localOffset": {
             "x": 0,
             "y": 0,
             "z": 4
           },
-          "face": "West",
+          "face": "Up",
           "direction": "Input",
           "channel": "Solid",
           "customChannelId": null,
@@ -157100,7 +157100,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 5,
             "y": 0,
@@ -157131,7 +157131,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 5,
             "y": 0,
@@ -157162,7 +157162,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 5,
             "y": 0,
@@ -157193,7 +157193,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 5,
             "y": 0,
@@ -157224,7 +157224,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 5,
             "y": 0,
@@ -157255,38 +157255,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 0,
-          "pieceEntryCell": {
-            "x": 5,
-            "y": 0,
-            "z": 13
-          },
-          "pieceEntryDirection": "North",
-          "machineEntryPortId": null,
-          "machineExitPortId": null,
-          "unitsPerVolume": null,
-          "isSidePickup": true
-        },
-        {
-          "cell": {
-            "x": 4,
-            "y": 1,
-            "z": 12
-          },
-          "incomingDirection": "North",
-          "outgoingDirection": "North",
-          "channel": "Solid",
-          "customChannelId": null,
-          "kind": "BeltOrPipe",
-          "pieceId": "limit container",
-          "pieceOrigin": {
-            "x": 4,
-            "y": 0,
-            "z": 14
-          },
-          "pieceObjectCount": 0,
-          "pieceHeading": "North",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 5,
             "y": 0,
@@ -157317,7 +157286,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 5,
             "y": 0,
@@ -157331,63 +157300,34 @@
         },
         {
           "cell": {
-            "x": 5,
-            "y": 0,
-            "z": 11
+            "x": 4,
+            "y": 1,
+            "z": 12
           },
-          "incomingDirection": "Down",
+          "incomingDirection": "North",
           "outgoingDirection": "North",
           "channel": "Solid",
           "customChannelId": null,
           "kind": "BeltOrPipe",
-          "pieceId": "esteira 2x1",
+          "pieceId": "limit container",
           "pieceOrigin": {
             "x": 4,
             "y": 0,
-            "z": 12
+            "z": 14
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 5,
             "y": 0,
-            "z": 11
+            "z": 13
           },
-          "pieceEntryDirection": "Down",
+          "pieceEntryDirection": "North",
           "machineEntryPortId": null,
           "machineExitPortId": null,
-          "unitsPerVolume": null
-        },
-        {
-          "cell": {
-            "x": 4,
-            "y": 0,
-            "z": 11
-          },
-          "incomingDirection": "Down",
-          "outgoingDirection": "North",
-          "channel": "Solid",
-          "customChannelId": null,
-          "kind": "BeltOrPipe",
-          "pieceId": "esteira 2x1",
-          "pieceOrigin": {
-            "x": 4,
-            "y": 0,
-            "z": 12
-          },
-          "pieceObjectCount": 0,
-          "pieceHeading": "North",
-          "outputIndex": 0,
-          "pieceEntryCell": {
-            "x": 5,
-            "y": 0,
-            "z": 11
-          },
-          "pieceEntryDirection": "Down",
-          "machineEntryPortId": null,
-          "machineExitPortId": null,
-          "unitsPerVolume": null
+          "unitsPerVolume": null,
+          "isSidePickup": true
         }
       ]
     },
@@ -157479,7 +157419,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 2,
             "y": 2,
@@ -157510,7 +157450,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 2,
             "y": 2,
@@ -157541,7 +157481,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 2,
             "y": 2,
@@ -157572,7 +157512,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 2,
             "y": 2,
@@ -157603,7 +157543,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 2,
             "y": 2,
@@ -157634,38 +157574,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 1,
-          "pieceEntryCell": {
-            "x": 2,
-            "y": 2,
-            "z": 13
-          },
-          "pieceEntryDirection": "North",
-          "machineEntryPortId": null,
-          "machineExitPortId": null,
-          "unitsPerVolume": null,
-          "isSidePickup": true
-        },
-        {
-          "cell": {
-            "x": 2,
-            "y": 3,
-            "z": 12
-          },
-          "incomingDirection": "North",
-          "outgoingDirection": "North",
-          "channel": "Solid",
-          "customChannelId": null,
-          "kind": "BeltOrPipe",
-          "pieceId": "limit container",
-          "pieceOrigin": {
-            "x": 1,
-            "y": 2,
-            "z": 14
-          },
-          "pieceObjectCount": 0,
-          "pieceHeading": "North",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 2,
             "y": 2,
@@ -157696,7 +157605,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 2,
             "y": 2,
@@ -157712,9 +157621,40 @@
           "cell": {
             "x": 2,
             "y": 3,
+            "z": 12
+          },
+          "incomingDirection": "North",
+          "outgoingDirection": "North",
+          "channel": "Solid",
+          "customChannelId": null,
+          "kind": "BeltOrPipe",
+          "pieceId": "limit container",
+          "pieceOrigin": {
+            "x": 1,
+            "y": 2,
+            "z": 14
+          },
+          "pieceObjectCount": 0,
+          "pieceHeading": "North",
+          "outputIndex": 0,
+          "pieceEntryCell": {
+            "x": 2,
+            "y": 2,
+            "z": 13
+          },
+          "pieceEntryDirection": "North",
+          "machineEntryPortId": null,
+          "machineExitPortId": null,
+          "unitsPerVolume": null,
+          "isSidePickup": true
+        },
+        {
+          "cell": {
+            "x": 2,
+            "y": 2,
             "z": 11
           },
-          "incomingDirection": "North",
+          "incomingDirection": "Down",
           "outgoingDirection": "North",
           "channel": "Solid",
           "customChannelId": null,
@@ -157722,18 +157662,18 @@
           "pieceId": "esteira 2x1",
           "pieceOrigin": {
             "x": 1,
-            "y": 3,
+            "y": 2,
             "z": 12
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
           "outputIndex": 0,
           "pieceEntryCell": {
-            "x": 1,
-            "y": 3,
+            "x": 2,
+            "y": 2,
             "z": 11
           },
-          "pieceEntryDirection": "North",
+          "pieceEntryDirection": "Down",
           "machineEntryPortId": null,
           "machineExitPortId": null,
           "unitsPerVolume": null
@@ -157741,10 +157681,10 @@
         {
           "cell": {
             "x": 1,
-            "y": 3,
+            "y": 2,
             "z": 11
           },
-          "incomingDirection": "North",
+          "incomingDirection": "Down",
           "outgoingDirection": "North",
           "channel": "Solid",
           "customChannelId": null,
@@ -157752,18 +157692,18 @@
           "pieceId": "esteira 2x1",
           "pieceOrigin": {
             "x": 1,
-            "y": 3,
+            "y": 2,
             "z": 12
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
           "outputIndex": 0,
           "pieceEntryCell": {
-            "x": 1,
-            "y": 3,
+            "x": 2,
+            "y": 2,
             "z": 11
           },
-          "pieceEntryDirection": "North",
+          "pieceEntryDirection": "Down",
           "machineEntryPortId": null,
           "machineExitPortId": null,
           "unitsPerVolume": null
@@ -157777,7 +157717,7 @@
       "customChannelId": null,
       "requiredRatePerSecond": 0.5333333333333333,
       "package": null,
-      "totalCost": 2,
+      "totalCost": 1,
       "isDirectCoupling": false,
       "placedObjectCount": 0,
       "sourcePort": {
@@ -157815,15 +157755,15 @@
           "y": 0,
           "z": 10
         },
-        "worldFace": "South",
+        "worldFace": "Up",
         "port": {
-          "id": "in-23",
+          "id": "in-8",
           "localOffset": {
             "x": 0,
             "y": 0,
             "z": 4
           },
-          "face": "West",
+          "face": "Up",
           "direction": "Input",
           "channel": "Solid",
           "customChannelId": null,
@@ -157858,7 +157798,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 11,
             "y": 0,
@@ -157889,7 +157829,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 11,
             "y": 0,
@@ -157920,7 +157860,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 11,
             "y": 0,
@@ -157951,7 +157891,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 11,
             "y": 0,
@@ -157982,7 +157922,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 11,
             "y": 0,
@@ -158013,38 +157953,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 0,
-          "pieceEntryCell": {
-            "x": 11,
-            "y": 0,
-            "z": 13
-          },
-          "pieceEntryDirection": "North",
-          "machineEntryPortId": null,
-          "machineExitPortId": null,
-          "unitsPerVolume": null,
-          "isSidePickup": true
-        },
-        {
-          "cell": {
-            "x": 10,
-            "y": 1,
-            "z": 12
-          },
-          "incomingDirection": "North",
-          "outgoingDirection": "North",
-          "channel": "Solid",
-          "customChannelId": null,
-          "kind": "BeltOrPipe",
-          "pieceId": "limit container",
-          "pieceOrigin": {
-            "x": 10,
-            "y": 0,
-            "z": 14
-          },
-          "pieceObjectCount": 0,
-          "pieceHeading": "North",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 11,
             "y": 0,
@@ -158075,7 +157984,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 11,
             "y": 0,
@@ -158089,63 +157998,34 @@
         },
         {
           "cell": {
-            "x": 11,
-            "y": 0,
-            "z": 11
+            "x": 10,
+            "y": 1,
+            "z": 12
           },
-          "incomingDirection": "Down",
+          "incomingDirection": "North",
           "outgoingDirection": "North",
           "channel": "Solid",
           "customChannelId": null,
           "kind": "BeltOrPipe",
-          "pieceId": "esteira 2x1",
+          "pieceId": "limit container",
           "pieceOrigin": {
             "x": 10,
             "y": 0,
-            "z": 12
+            "z": 14
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 11,
             "y": 0,
-            "z": 11
+            "z": 13
           },
-          "pieceEntryDirection": "Down",
+          "pieceEntryDirection": "North",
           "machineEntryPortId": null,
           "machineExitPortId": null,
-          "unitsPerVolume": null
-        },
-        {
-          "cell": {
-            "x": 10,
-            "y": 0,
-            "z": 11
-          },
-          "incomingDirection": "Down",
-          "outgoingDirection": "North",
-          "channel": "Solid",
-          "customChannelId": null,
-          "kind": "BeltOrPipe",
-          "pieceId": "esteira 2x1",
-          "pieceOrigin": {
-            "x": 10,
-            "y": 0,
-            "z": 12
-          },
-          "pieceObjectCount": 0,
-          "pieceHeading": "North",
-          "outputIndex": 0,
-          "pieceEntryCell": {
-            "x": 11,
-            "y": 0,
-            "z": 11
-          },
-          "pieceEntryDirection": "Down",
-          "machineEntryPortId": null,
-          "machineExitPortId": null,
-          "unitsPerVolume": null
+          "unitsPerVolume": null,
+          "isSidePickup": true
         }
       ]
     },
@@ -158237,7 +158117,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 8,
             "y": 2,
@@ -158268,7 +158148,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 8,
             "y": 2,
@@ -158299,7 +158179,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 8,
             "y": 2,
@@ -158330,7 +158210,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 8,
             "y": 2,
@@ -158361,7 +158241,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 8,
             "y": 2,
@@ -158392,38 +158272,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 1,
-          "pieceEntryCell": {
-            "x": 8,
-            "y": 2,
-            "z": 13
-          },
-          "pieceEntryDirection": "North",
-          "machineEntryPortId": null,
-          "machineExitPortId": null,
-          "unitsPerVolume": null,
-          "isSidePickup": true
-        },
-        {
-          "cell": {
-            "x": 8,
-            "y": 3,
-            "z": 12
-          },
-          "incomingDirection": "North",
-          "outgoingDirection": "North",
-          "channel": "Solid",
-          "customChannelId": null,
-          "kind": "BeltOrPipe",
-          "pieceId": "limit container",
-          "pieceOrigin": {
-            "x": 7,
-            "y": 2,
-            "z": 14
-          },
-          "pieceObjectCount": 0,
-          "pieceHeading": "North",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 8,
             "y": 2,
@@ -158454,7 +158303,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 8,
             "y": 2,
@@ -158470,9 +158319,40 @@
           "cell": {
             "x": 8,
             "y": 3,
+            "z": 12
+          },
+          "incomingDirection": "North",
+          "outgoingDirection": "North",
+          "channel": "Solid",
+          "customChannelId": null,
+          "kind": "BeltOrPipe",
+          "pieceId": "limit container",
+          "pieceOrigin": {
+            "x": 7,
+            "y": 2,
+            "z": 14
+          },
+          "pieceObjectCount": 0,
+          "pieceHeading": "North",
+          "outputIndex": 0,
+          "pieceEntryCell": {
+            "x": 8,
+            "y": 2,
+            "z": 13
+          },
+          "pieceEntryDirection": "North",
+          "machineEntryPortId": null,
+          "machineExitPortId": null,
+          "unitsPerVolume": null,
+          "isSidePickup": true
+        },
+        {
+          "cell": {
+            "x": 8,
+            "y": 2,
             "z": 11
           },
-          "incomingDirection": "North",
+          "incomingDirection": "Down",
           "outgoingDirection": "North",
           "channel": "Solid",
           "customChannelId": null,
@@ -158480,18 +158360,18 @@
           "pieceId": "esteira 2x1",
           "pieceOrigin": {
             "x": 7,
-            "y": 3,
+            "y": 2,
             "z": 12
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
           "outputIndex": 0,
           "pieceEntryCell": {
-            "x": 7,
-            "y": 3,
+            "x": 8,
+            "y": 2,
             "z": 11
           },
-          "pieceEntryDirection": "North",
+          "pieceEntryDirection": "Down",
           "machineEntryPortId": null,
           "machineExitPortId": null,
           "unitsPerVolume": null
@@ -158499,10 +158379,10 @@
         {
           "cell": {
             "x": 7,
-            "y": 3,
+            "y": 2,
             "z": 11
           },
-          "incomingDirection": "North",
+          "incomingDirection": "Down",
           "outgoingDirection": "North",
           "channel": "Solid",
           "customChannelId": null,
@@ -158510,18 +158390,18 @@
           "pieceId": "esteira 2x1",
           "pieceOrigin": {
             "x": 7,
-            "y": 3,
+            "y": 2,
             "z": 12
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
           "outputIndex": 0,
           "pieceEntryCell": {
-            "x": 7,
-            "y": 3,
+            "x": 8,
+            "y": 2,
             "z": 11
           },
-          "pieceEntryDirection": "North",
+          "pieceEntryDirection": "Down",
           "machineEntryPortId": null,
           "machineExitPortId": null,
           "unitsPerVolume": null
@@ -158535,7 +158415,7 @@
       "customChannelId": null,
       "requiredRatePerSecond": 0.5333333333333333,
       "package": null,
-      "totalCost": 2,
+      "totalCost": 1,
       "isDirectCoupling": false,
       "placedObjectCount": 0,
       "sourcePort": {
@@ -158573,15 +158453,15 @@
           "y": 0,
           "z": 10
         },
-        "worldFace": "South",
+        "worldFace": "Up",
         "port": {
-          "id": "in-23",
+          "id": "in-8",
           "localOffset": {
             "x": 0,
             "y": 0,
             "z": 4
           },
-          "face": "West",
+          "face": "Up",
           "direction": "Input",
           "channel": "Solid",
           "customChannelId": null,
@@ -158616,7 +158496,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 17,
             "y": 0,
@@ -158647,7 +158527,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 17,
             "y": 0,
@@ -158678,7 +158558,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 17,
             "y": 0,
@@ -158709,7 +158589,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 17,
             "y": 0,
@@ -158740,7 +158620,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 17,
             "y": 0,
@@ -158771,38 +158651,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 0,
-          "pieceEntryCell": {
-            "x": 17,
-            "y": 0,
-            "z": 13
-          },
-          "pieceEntryDirection": "North",
-          "machineEntryPortId": null,
-          "machineExitPortId": null,
-          "unitsPerVolume": null,
-          "isSidePickup": true
-        },
-        {
-          "cell": {
-            "x": 16,
-            "y": 1,
-            "z": 12
-          },
-          "incomingDirection": "North",
-          "outgoingDirection": "North",
-          "channel": "Solid",
-          "customChannelId": null,
-          "kind": "BeltOrPipe",
-          "pieceId": "limit container",
-          "pieceOrigin": {
-            "x": 16,
-            "y": 0,
-            "z": 14
-          },
-          "pieceObjectCount": 0,
-          "pieceHeading": "North",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 17,
             "y": 0,
@@ -158833,7 +158682,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 17,
             "y": 0,
@@ -158847,63 +158696,34 @@
         },
         {
           "cell": {
-            "x": 17,
-            "y": 0,
-            "z": 11
+            "x": 16,
+            "y": 1,
+            "z": 12
           },
-          "incomingDirection": "Down",
+          "incomingDirection": "North",
           "outgoingDirection": "North",
           "channel": "Solid",
           "customChannelId": null,
           "kind": "BeltOrPipe",
-          "pieceId": "esteira 2x1",
+          "pieceId": "limit container",
           "pieceOrigin": {
             "x": 16,
             "y": 0,
-            "z": 12
+            "z": 14
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 17,
             "y": 0,
-            "z": 11
+            "z": 13
           },
-          "pieceEntryDirection": "Down",
+          "pieceEntryDirection": "North",
           "machineEntryPortId": null,
           "machineExitPortId": null,
-          "unitsPerVolume": null
-        },
-        {
-          "cell": {
-            "x": 16,
-            "y": 0,
-            "z": 11
-          },
-          "incomingDirection": "Down",
-          "outgoingDirection": "North",
-          "channel": "Solid",
-          "customChannelId": null,
-          "kind": "BeltOrPipe",
-          "pieceId": "esteira 2x1",
-          "pieceOrigin": {
-            "x": 16,
-            "y": 0,
-            "z": 12
-          },
-          "pieceObjectCount": 0,
-          "pieceHeading": "North",
-          "outputIndex": 0,
-          "pieceEntryCell": {
-            "x": 17,
-            "y": 0,
-            "z": 11
-          },
-          "pieceEntryDirection": "Down",
-          "machineEntryPortId": null,
-          "machineExitPortId": null,
-          "unitsPerVolume": null
+          "unitsPerVolume": null,
+          "isSidePickup": true
         }
       ]
     },
@@ -158995,7 +158815,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 14,
             "y": 2,
@@ -159026,7 +158846,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 14,
             "y": 2,
@@ -159057,7 +158877,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 14,
             "y": 2,
@@ -159088,7 +158908,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 14,
             "y": 2,
@@ -159119,7 +158939,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 14,
             "y": 2,
@@ -159150,38 +158970,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 1,
-          "pieceEntryCell": {
-            "x": 14,
-            "y": 2,
-            "z": 13
-          },
-          "pieceEntryDirection": "North",
-          "machineEntryPortId": null,
-          "machineExitPortId": null,
-          "unitsPerVolume": null,
-          "isSidePickup": true
-        },
-        {
-          "cell": {
-            "x": 14,
-            "y": 3,
-            "z": 12
-          },
-          "incomingDirection": "North",
-          "outgoingDirection": "North",
-          "channel": "Solid",
-          "customChannelId": null,
-          "kind": "BeltOrPipe",
-          "pieceId": "limit container",
-          "pieceOrigin": {
-            "x": 13,
-            "y": 2,
-            "z": 14
-          },
-          "pieceObjectCount": 0,
-          "pieceHeading": "North",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 14,
             "y": 2,
@@ -159212,7 +159001,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 14,
             "y": 2,
@@ -159228,9 +159017,40 @@
           "cell": {
             "x": 14,
             "y": 3,
+            "z": 12
+          },
+          "incomingDirection": "North",
+          "outgoingDirection": "North",
+          "channel": "Solid",
+          "customChannelId": null,
+          "kind": "BeltOrPipe",
+          "pieceId": "limit container",
+          "pieceOrigin": {
+            "x": 13,
+            "y": 2,
+            "z": 14
+          },
+          "pieceObjectCount": 0,
+          "pieceHeading": "North",
+          "outputIndex": 0,
+          "pieceEntryCell": {
+            "x": 14,
+            "y": 2,
+            "z": 13
+          },
+          "pieceEntryDirection": "North",
+          "machineEntryPortId": null,
+          "machineExitPortId": null,
+          "unitsPerVolume": null,
+          "isSidePickup": true
+        },
+        {
+          "cell": {
+            "x": 14,
+            "y": 2,
             "z": 11
           },
-          "incomingDirection": "North",
+          "incomingDirection": "Down",
           "outgoingDirection": "North",
           "channel": "Solid",
           "customChannelId": null,
@@ -159238,18 +159058,18 @@
           "pieceId": "esteira 2x1",
           "pieceOrigin": {
             "x": 13,
-            "y": 3,
+            "y": 2,
             "z": 12
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
           "outputIndex": 0,
           "pieceEntryCell": {
-            "x": 13,
-            "y": 3,
+            "x": 14,
+            "y": 2,
             "z": 11
           },
-          "pieceEntryDirection": "North",
+          "pieceEntryDirection": "Down",
           "machineEntryPortId": null,
           "machineExitPortId": null,
           "unitsPerVolume": null
@@ -159257,10 +159077,10 @@
         {
           "cell": {
             "x": 13,
-            "y": 3,
+            "y": 2,
             "z": 11
           },
-          "incomingDirection": "North",
+          "incomingDirection": "Down",
           "outgoingDirection": "North",
           "channel": "Solid",
           "customChannelId": null,
@@ -159268,18 +159088,18 @@
           "pieceId": "esteira 2x1",
           "pieceOrigin": {
             "x": 13,
-            "y": 3,
+            "y": 2,
             "z": 12
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
           "outputIndex": 0,
           "pieceEntryCell": {
-            "x": 13,
-            "y": 3,
+            "x": 14,
+            "y": 2,
             "z": 11
           },
-          "pieceEntryDirection": "North",
+          "pieceEntryDirection": "Down",
           "machineEntryPortId": null,
           "machineExitPortId": null,
           "unitsPerVolume": null
@@ -159293,7 +159113,7 @@
       "customChannelId": null,
       "requiredRatePerSecond": 0.5333333333333333,
       "package": null,
-      "totalCost": 2,
+      "totalCost": 1,
       "isDirectCoupling": false,
       "placedObjectCount": 0,
       "sourcePort": {
@@ -159331,15 +159151,15 @@
           "y": 0,
           "z": 10
         },
-        "worldFace": "South",
+        "worldFace": "Up",
         "port": {
-          "id": "in-23",
+          "id": "in-8",
           "localOffset": {
             "x": 0,
             "y": 0,
             "z": 4
           },
-          "face": "West",
+          "face": "Up",
           "direction": "Input",
           "channel": "Solid",
           "customChannelId": null,
@@ -159374,7 +159194,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 23,
             "y": 0,
@@ -159405,7 +159225,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 23,
             "y": 0,
@@ -159436,7 +159256,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 23,
             "y": 0,
@@ -159467,7 +159287,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 23,
             "y": 0,
@@ -159498,7 +159318,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 23,
             "y": 0,
@@ -159529,38 +159349,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 0,
-          "pieceEntryCell": {
-            "x": 23,
-            "y": 0,
-            "z": 13
-          },
-          "pieceEntryDirection": "North",
-          "machineEntryPortId": null,
-          "machineExitPortId": null,
-          "unitsPerVolume": null,
-          "isSidePickup": true
-        },
-        {
-          "cell": {
-            "x": 22,
-            "y": 1,
-            "z": 12
-          },
-          "incomingDirection": "North",
-          "outgoingDirection": "North",
-          "channel": "Solid",
-          "customChannelId": null,
-          "kind": "BeltOrPipe",
-          "pieceId": "limit container",
-          "pieceOrigin": {
-            "x": 22,
-            "y": 0,
-            "z": 14
-          },
-          "pieceObjectCount": 0,
-          "pieceHeading": "North",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 23,
             "y": 0,
@@ -159591,7 +159380,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 23,
             "y": 0,
@@ -159605,63 +159394,34 @@
         },
         {
           "cell": {
-            "x": 23,
-            "y": 0,
-            "z": 11
+            "x": 22,
+            "y": 1,
+            "z": 12
           },
-          "incomingDirection": "Down",
+          "incomingDirection": "North",
           "outgoingDirection": "North",
           "channel": "Solid",
           "customChannelId": null,
           "kind": "BeltOrPipe",
-          "pieceId": "esteira 2x1",
+          "pieceId": "limit container",
           "pieceOrigin": {
             "x": 22,
             "y": 0,
-            "z": 12
+            "z": 14
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 23,
             "y": 0,
-            "z": 11
+            "z": 13
           },
-          "pieceEntryDirection": "Down",
+          "pieceEntryDirection": "North",
           "machineEntryPortId": null,
           "machineExitPortId": null,
-          "unitsPerVolume": null
-        },
-        {
-          "cell": {
-            "x": 22,
-            "y": 0,
-            "z": 11
-          },
-          "incomingDirection": "Down",
-          "outgoingDirection": "North",
-          "channel": "Solid",
-          "customChannelId": null,
-          "kind": "BeltOrPipe",
-          "pieceId": "esteira 2x1",
-          "pieceOrigin": {
-            "x": 22,
-            "y": 0,
-            "z": 12
-          },
-          "pieceObjectCount": 0,
-          "pieceHeading": "North",
-          "outputIndex": 0,
-          "pieceEntryCell": {
-            "x": 23,
-            "y": 0,
-            "z": 11
-          },
-          "pieceEntryDirection": "Down",
-          "machineEntryPortId": null,
-          "machineExitPortId": null,
-          "unitsPerVolume": null
+          "unitsPerVolume": null,
+          "isSidePickup": true
         }
       ]
     },
@@ -159753,7 +159513,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 20,
             "y": 2,
@@ -159784,7 +159544,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 20,
             "y": 2,
@@ -159815,7 +159575,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 20,
             "y": 2,
@@ -159846,7 +159606,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 20,
             "y": 2,
@@ -159877,7 +159637,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 20,
             "y": 2,
@@ -159908,38 +159668,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 1,
-          "pieceEntryCell": {
-            "x": 20,
-            "y": 2,
-            "z": 13
-          },
-          "pieceEntryDirection": "North",
-          "machineEntryPortId": null,
-          "machineExitPortId": null,
-          "unitsPerVolume": null,
-          "isSidePickup": true
-        },
-        {
-          "cell": {
-            "x": 20,
-            "y": 3,
-            "z": 12
-          },
-          "incomingDirection": "North",
-          "outgoingDirection": "North",
-          "channel": "Solid",
-          "customChannelId": null,
-          "kind": "BeltOrPipe",
-          "pieceId": "limit container",
-          "pieceOrigin": {
-            "x": 19,
-            "y": 2,
-            "z": 14
-          },
-          "pieceObjectCount": 0,
-          "pieceHeading": "North",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 20,
             "y": 2,
@@ -159970,7 +159699,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 20,
             "y": 2,
@@ -159986,9 +159715,40 @@
           "cell": {
             "x": 20,
             "y": 3,
+            "z": 12
+          },
+          "incomingDirection": "North",
+          "outgoingDirection": "North",
+          "channel": "Solid",
+          "customChannelId": null,
+          "kind": "BeltOrPipe",
+          "pieceId": "limit container",
+          "pieceOrigin": {
+            "x": 19,
+            "y": 2,
+            "z": 14
+          },
+          "pieceObjectCount": 0,
+          "pieceHeading": "North",
+          "outputIndex": 0,
+          "pieceEntryCell": {
+            "x": 20,
+            "y": 2,
+            "z": 13
+          },
+          "pieceEntryDirection": "North",
+          "machineEntryPortId": null,
+          "machineExitPortId": null,
+          "unitsPerVolume": null,
+          "isSidePickup": true
+        },
+        {
+          "cell": {
+            "x": 20,
+            "y": 2,
             "z": 11
           },
-          "incomingDirection": "North",
+          "incomingDirection": "Down",
           "outgoingDirection": "North",
           "channel": "Solid",
           "customChannelId": null,
@@ -159996,18 +159756,18 @@
           "pieceId": "esteira 2x1",
           "pieceOrigin": {
             "x": 19,
-            "y": 3,
+            "y": 2,
             "z": 12
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
           "outputIndex": 0,
           "pieceEntryCell": {
-            "x": 19,
-            "y": 3,
+            "x": 20,
+            "y": 2,
             "z": 11
           },
-          "pieceEntryDirection": "North",
+          "pieceEntryDirection": "Down",
           "machineEntryPortId": null,
           "machineExitPortId": null,
           "unitsPerVolume": null
@@ -160015,10 +159775,10 @@
         {
           "cell": {
             "x": 19,
-            "y": 3,
+            "y": 2,
             "z": 11
           },
-          "incomingDirection": "North",
+          "incomingDirection": "Down",
           "outgoingDirection": "North",
           "channel": "Solid",
           "customChannelId": null,
@@ -160026,18 +159786,18 @@
           "pieceId": "esteira 2x1",
           "pieceOrigin": {
             "x": 19,
-            "y": 3,
+            "y": 2,
             "z": 12
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
           "outputIndex": 0,
           "pieceEntryCell": {
-            "x": 19,
-            "y": 3,
+            "x": 20,
+            "y": 2,
             "z": 11
           },
-          "pieceEntryDirection": "North",
+          "pieceEntryDirection": "Down",
           "machineEntryPortId": null,
           "machineExitPortId": null,
           "unitsPerVolume": null
@@ -160051,7 +159811,7 @@
       "customChannelId": null,
       "requiredRatePerSecond": 0.5333333333333333,
       "package": null,
-      "totalCost": 2,
+      "totalCost": 1,
       "isDirectCoupling": false,
       "placedObjectCount": 0,
       "sourcePort": {
@@ -160089,15 +159849,15 @@
           "y": 0,
           "z": 10
         },
-        "worldFace": "South",
+        "worldFace": "Up",
         "port": {
-          "id": "in-23",
+          "id": "in-8",
           "localOffset": {
             "x": 0,
             "y": 0,
             "z": 4
           },
-          "face": "West",
+          "face": "Up",
           "direction": "Input",
           "channel": "Solid",
           "customChannelId": null,
@@ -160132,7 +159892,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 29,
             "y": 0,
@@ -160163,7 +159923,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 29,
             "y": 0,
@@ -160194,7 +159954,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 29,
             "y": 0,
@@ -160225,7 +159985,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 29,
             "y": 0,
@@ -160256,7 +160016,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 29,
             "y": 0,
@@ -160287,38 +160047,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 0,
-          "pieceEntryCell": {
-            "x": 29,
-            "y": 0,
-            "z": 13
-          },
-          "pieceEntryDirection": "North",
-          "machineEntryPortId": null,
-          "machineExitPortId": null,
-          "unitsPerVolume": null,
-          "isSidePickup": true
-        },
-        {
-          "cell": {
-            "x": 28,
-            "y": 1,
-            "z": 12
-          },
-          "incomingDirection": "North",
-          "outgoingDirection": "North",
-          "channel": "Solid",
-          "customChannelId": null,
-          "kind": "BeltOrPipe",
-          "pieceId": "limit container",
-          "pieceOrigin": {
-            "x": 28,
-            "y": 0,
-            "z": 14
-          },
-          "pieceObjectCount": 0,
-          "pieceHeading": "North",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 29,
             "y": 0,
@@ -160349,7 +160078,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 29,
             "y": 0,
@@ -160363,63 +160092,34 @@
         },
         {
           "cell": {
-            "x": 29,
-            "y": 0,
-            "z": 11
+            "x": 28,
+            "y": 1,
+            "z": 12
           },
-          "incomingDirection": "Down",
+          "incomingDirection": "North",
           "outgoingDirection": "North",
           "channel": "Solid",
           "customChannelId": null,
           "kind": "BeltOrPipe",
-          "pieceId": "esteira 2x1",
+          "pieceId": "limit container",
           "pieceOrigin": {
             "x": 28,
             "y": 0,
-            "z": 12
+            "z": 14
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 29,
             "y": 0,
-            "z": 11
+            "z": 13
           },
-          "pieceEntryDirection": "Down",
+          "pieceEntryDirection": "North",
           "machineEntryPortId": null,
           "machineExitPortId": null,
-          "unitsPerVolume": null
-        },
-        {
-          "cell": {
-            "x": 28,
-            "y": 0,
-            "z": 11
-          },
-          "incomingDirection": "Down",
-          "outgoingDirection": "North",
-          "channel": "Solid",
-          "customChannelId": null,
-          "kind": "BeltOrPipe",
-          "pieceId": "esteira 2x1",
-          "pieceOrigin": {
-            "x": 28,
-            "y": 0,
-            "z": 12
-          },
-          "pieceObjectCount": 0,
-          "pieceHeading": "North",
-          "outputIndex": 0,
-          "pieceEntryCell": {
-            "x": 29,
-            "y": 0,
-            "z": 11
-          },
-          "pieceEntryDirection": "Down",
-          "machineEntryPortId": null,
-          "machineExitPortId": null,
-          "unitsPerVolume": null
+          "unitsPerVolume": null,
+          "isSidePickup": true
         }
       ]
     },
@@ -160511,7 +160211,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 24,
             "y": 2,
@@ -160542,7 +160242,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 24,
             "y": 2,
@@ -160573,7 +160273,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 24,
             "y": 2,
@@ -160604,7 +160304,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 24,
             "y": 2,
@@ -160635,7 +160335,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 24,
             "y": 2,
@@ -160666,38 +160366,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 1,
-          "pieceEntryCell": {
-            "x": 24,
-            "y": 2,
-            "z": 13
-          },
-          "pieceEntryDirection": "North",
-          "machineEntryPortId": null,
-          "machineExitPortId": null,
-          "unitsPerVolume": null,
-          "isSidePickup": true
-        },
-        {
-          "cell": {
-            "x": 25,
-            "y": 3,
-            "z": 12
-          },
-          "incomingDirection": "North",
-          "outgoingDirection": "North",
-          "channel": "Solid",
-          "customChannelId": null,
-          "kind": "BeltOrPipe",
-          "pieceId": "limit container",
-          "pieceOrigin": {
-            "x": 24,
-            "y": 2,
-            "z": 14
-          },
-          "pieceObjectCount": 0,
-          "pieceHeading": "North",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 24,
             "y": 2,
@@ -160728,7 +160397,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 24,
             "y": 2,
@@ -160744,9 +160413,40 @@
           "cell": {
             "x": 25,
             "y": 3,
+            "z": 12
+          },
+          "incomingDirection": "North",
+          "outgoingDirection": "North",
+          "channel": "Solid",
+          "customChannelId": null,
+          "kind": "BeltOrPipe",
+          "pieceId": "limit container",
+          "pieceOrigin": {
+            "x": 24,
+            "y": 2,
+            "z": 14
+          },
+          "pieceObjectCount": 0,
+          "pieceHeading": "North",
+          "outputIndex": 0,
+          "pieceEntryCell": {
+            "x": 24,
+            "y": 2,
+            "z": 13
+          },
+          "pieceEntryDirection": "North",
+          "machineEntryPortId": null,
+          "machineExitPortId": null,
+          "unitsPerVolume": null,
+          "isSidePickup": true
+        },
+        {
+          "cell": {
+            "x": 25,
+            "y": 2,
             "z": 11
           },
-          "incomingDirection": "North",
+          "incomingDirection": "Down",
           "outgoingDirection": "North",
           "channel": "Solid",
           "customChannelId": null,
@@ -160754,18 +160454,18 @@
           "pieceId": "esteira 2x1",
           "pieceOrigin": {
             "x": 24,
-            "y": 3,
+            "y": 2,
             "z": 12
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
           "outputIndex": 0,
           "pieceEntryCell": {
-            "x": 24,
-            "y": 3,
+            "x": 25,
+            "y": 2,
             "z": 11
           },
-          "pieceEntryDirection": "North",
+          "pieceEntryDirection": "Down",
           "machineEntryPortId": null,
           "machineExitPortId": null,
           "unitsPerVolume": null
@@ -160773,10 +160473,10 @@
         {
           "cell": {
             "x": 24,
-            "y": 3,
+            "y": 2,
             "z": 11
           },
-          "incomingDirection": "North",
+          "incomingDirection": "Down",
           "outgoingDirection": "North",
           "channel": "Solid",
           "customChannelId": null,
@@ -160784,18 +160484,18 @@
           "pieceId": "esteira 2x1",
           "pieceOrigin": {
             "x": 24,
-            "y": 3,
+            "y": 2,
             "z": 12
           },
           "pieceObjectCount": 0,
           "pieceHeading": "North",
           "outputIndex": 0,
           "pieceEntryCell": {
-            "x": 24,
-            "y": 3,
+            "x": 25,
+            "y": 2,
             "z": 11
           },
-          "pieceEntryDirection": "North",
+          "pieceEntryDirection": "Down",
           "machineEntryPortId": null,
           "machineExitPortId": null,
           "unitsPerVolume": null
@@ -160890,7 +160590,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 8,
             "y": 2,
@@ -160921,7 +160621,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 8,
             "y": 2,
@@ -160952,7 +160652,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 8,
             "y": 2,
@@ -160983,7 +160683,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 8,
             "y": 2,
@@ -161014,7 +160714,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 8,
             "y": 2,
@@ -161045,7 +160745,38 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 1,
+          "outputIndex": 0,
+          "pieceEntryCell": {
+            "x": 8,
+            "y": 2,
+            "z": 16
+          },
+          "pieceEntryDirection": "South",
+          "machineEntryPortId": null,
+          "machineExitPortId": null,
+          "unitsPerVolume": null,
+          "isSidePickup": true
+        },
+        {
+          "cell": {
+            "x": 8,
+            "y": 3,
+            "z": 17
+          },
+          "incomingDirection": "South",
+          "outgoingDirection": "South",
+          "channel": "Solid",
+          "customChannelId": null,
+          "kind": "BeltOrPipe",
+          "pieceId": "limit container",
+          "pieceOrigin": {
+            "x": 8,
+            "y": 2,
+            "z": 15
+          },
+          "pieceObjectCount": 0,
+          "pieceHeading": "South",
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 8,
             "y": 2,
@@ -161076,7 +160807,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 8,
             "y": 2,
@@ -161091,41 +160822,10 @@
         {
           "cell": {
             "x": 8,
-            "y": 3,
-            "z": 17
-          },
-          "incomingDirection": "South",
-          "outgoingDirection": "South",
-          "channel": "Solid",
-          "customChannelId": null,
-          "kind": "BeltOrPipe",
-          "pieceId": "limit container",
-          "pieceOrigin": {
-            "x": 8,
             "y": 2,
-            "z": 15
-          },
-          "pieceObjectCount": 0,
-          "pieceHeading": "South",
-          "outputIndex": 1,
-          "pieceEntryCell": {
-            "x": 8,
-            "y": 2,
-            "z": 16
-          },
-          "pieceEntryDirection": "South",
-          "machineEntryPortId": null,
-          "machineExitPortId": null,
-          "unitsPerVolume": null,
-          "isSidePickup": true
-        },
-        {
-          "cell": {
-            "x": 8,
-            "y": 3,
             "z": 18
           },
-          "incomingDirection": "South",
+          "incomingDirection": "Down",
           "outgoingDirection": "South",
           "channel": "Solid",
           "customChannelId": null,
@@ -161133,18 +160833,18 @@
           "pieceId": "esteira 2x1",
           "pieceOrigin": {
             "x": 8,
-            "y": 3,
+            "y": 2,
             "z": 17
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
           "outputIndex": 1,
           "pieceEntryCell": {
-            "x": 8,
-            "y": 3,
+            "x": 7,
+            "y": 2,
             "z": 18
           },
-          "pieceEntryDirection": "South",
+          "pieceEntryDirection": "Down",
           "machineEntryPortId": null,
           "machineExitPortId": null,
           "unitsPerVolume": null
@@ -161152,10 +160852,10 @@
         {
           "cell": {
             "x": 7,
-            "y": 3,
+            "y": 2,
             "z": 18
           },
-          "incomingDirection": "South",
+          "incomingDirection": "Down",
           "outgoingDirection": "South",
           "channel": "Solid",
           "customChannelId": null,
@@ -161163,18 +160863,18 @@
           "pieceId": "esteira 2x1",
           "pieceOrigin": {
             "x": 8,
-            "y": 3,
+            "y": 2,
             "z": 17
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
           "outputIndex": 1,
           "pieceEntryCell": {
-            "x": 8,
-            "y": 3,
+            "x": 7,
+            "y": 2,
             "z": 18
           },
-          "pieceEntryDirection": "South",
+          "pieceEntryDirection": "Down",
           "machineEntryPortId": null,
           "machineExitPortId": null,
           "unitsPerVolume": null
@@ -161188,7 +160888,7 @@
       "customChannelId": null,
       "requiredRatePerSecond": 0.5333333333333333,
       "package": null,
-      "totalCost": 2,
+      "totalCost": 1,
       "isDirectCoupling": false,
       "placedObjectCount": 0,
       "sourcePort": {
@@ -161226,15 +160926,15 @@
           "y": 0,
           "z": 19
         },
-        "worldFace": "North",
+        "worldFace": "Up",
         "port": {
-          "id": "in-52",
+          "id": "in-12",
           "localOffset": {
             "x": 0,
             "y": 0,
             "z": 0
           },
-          "face": "West",
+          "face": "Up",
           "direction": "Input",
           "channel": "Solid",
           "customChannelId": null,
@@ -161269,7 +160969,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 11,
             "y": 0,
@@ -161300,7 +161000,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 11,
             "y": 0,
@@ -161331,7 +161031,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 11,
             "y": 0,
@@ -161362,7 +161062,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 11,
             "y": 0,
@@ -161393,7 +161093,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 11,
             "y": 0,
@@ -161424,38 +161124,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 0,
-          "pieceEntryCell": {
-            "x": 11,
-            "y": 0,
-            "z": 16
-          },
-          "pieceEntryDirection": "South",
-          "machineEntryPortId": null,
-          "machineExitPortId": null,
-          "unitsPerVolume": null,
-          "isSidePickup": true
-        },
-        {
-          "cell": {
-            "x": 11,
-            "y": 1,
-            "z": 17
-          },
-          "incomingDirection": "South",
-          "outgoingDirection": "South",
-          "channel": "Solid",
-          "customChannelId": null,
-          "kind": "BeltOrPipe",
-          "pieceId": "limit container",
-          "pieceOrigin": {
-            "x": 11,
-            "y": 0,
-            "z": 15
-          },
-          "pieceObjectCount": 0,
-          "pieceHeading": "South",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 11,
             "y": 0,
@@ -161486,7 +161155,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 11,
             "y": 0,
@@ -161500,63 +161169,34 @@
         },
         {
           "cell": {
-            "x": 10,
-            "y": 0,
-            "z": 18
+            "x": 11,
+            "y": 1,
+            "z": 17
           },
-          "incomingDirection": "Down",
+          "incomingDirection": "South",
           "outgoingDirection": "South",
           "channel": "Solid",
           "customChannelId": null,
           "kind": "BeltOrPipe",
-          "pieceId": "esteira 2x1",
+          "pieceId": "limit container",
           "pieceOrigin": {
             "x": 11,
             "y": 0,
-            "z": 17
+            "z": 15
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
-            "x": 10,
-            "y": 0,
-            "z": 18
-          },
-          "pieceEntryDirection": "Down",
-          "machineEntryPortId": null,
-          "machineExitPortId": null,
-          "unitsPerVolume": null
-        },
-        {
-          "cell": {
             "x": 11,
             "y": 0,
-            "z": 18
+            "z": 16
           },
-          "incomingDirection": "Down",
-          "outgoingDirection": "South",
-          "channel": "Solid",
-          "customChannelId": null,
-          "kind": "BeltOrPipe",
-          "pieceId": "esteira 2x1",
-          "pieceOrigin": {
-            "x": 11,
-            "y": 0,
-            "z": 17
-          },
-          "pieceObjectCount": 0,
-          "pieceHeading": "South",
-          "outputIndex": 0,
-          "pieceEntryCell": {
-            "x": 10,
-            "y": 0,
-            "z": 18
-          },
-          "pieceEntryDirection": "Down",
+          "pieceEntryDirection": "South",
           "machineEntryPortId": null,
           "machineExitPortId": null,
-          "unitsPerVolume": null
+          "unitsPerVolume": null,
+          "isSidePickup": true
         }
       ]
     },
@@ -161648,7 +161288,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 14,
             "y": 2,
@@ -161679,7 +161319,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 14,
             "y": 2,
@@ -161710,7 +161350,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 14,
             "y": 2,
@@ -161741,7 +161381,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 14,
             "y": 2,
@@ -161772,7 +161412,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 14,
             "y": 2,
@@ -161803,7 +161443,38 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 1,
+          "outputIndex": 0,
+          "pieceEntryCell": {
+            "x": 14,
+            "y": 2,
+            "z": 16
+          },
+          "pieceEntryDirection": "South",
+          "machineEntryPortId": null,
+          "machineExitPortId": null,
+          "unitsPerVolume": null,
+          "isSidePickup": true
+        },
+        {
+          "cell": {
+            "x": 14,
+            "y": 3,
+            "z": 17
+          },
+          "incomingDirection": "South",
+          "outgoingDirection": "South",
+          "channel": "Solid",
+          "customChannelId": null,
+          "kind": "BeltOrPipe",
+          "pieceId": "limit container",
+          "pieceOrigin": {
+            "x": 14,
+            "y": 2,
+            "z": 15
+          },
+          "pieceObjectCount": 0,
+          "pieceHeading": "South",
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 14,
             "y": 2,
@@ -161834,7 +161505,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 14,
             "y": 2,
@@ -161849,41 +161520,10 @@
         {
           "cell": {
             "x": 14,
-            "y": 3,
-            "z": 17
-          },
-          "incomingDirection": "South",
-          "outgoingDirection": "South",
-          "channel": "Solid",
-          "customChannelId": null,
-          "kind": "BeltOrPipe",
-          "pieceId": "limit container",
-          "pieceOrigin": {
-            "x": 14,
             "y": 2,
-            "z": 15
-          },
-          "pieceObjectCount": 0,
-          "pieceHeading": "South",
-          "outputIndex": 1,
-          "pieceEntryCell": {
-            "x": 14,
-            "y": 2,
-            "z": 16
-          },
-          "pieceEntryDirection": "South",
-          "machineEntryPortId": null,
-          "machineExitPortId": null,
-          "unitsPerVolume": null,
-          "isSidePickup": true
-        },
-        {
-          "cell": {
-            "x": 14,
-            "y": 3,
             "z": 18
           },
-          "incomingDirection": "South",
+          "incomingDirection": "Down",
           "outgoingDirection": "South",
           "channel": "Solid",
           "customChannelId": null,
@@ -161891,18 +161531,18 @@
           "pieceId": "esteira 2x1",
           "pieceOrigin": {
             "x": 14,
-            "y": 3,
+            "y": 2,
             "z": 17
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
           "outputIndex": 1,
           "pieceEntryCell": {
-            "x": 14,
-            "y": 3,
+            "x": 13,
+            "y": 2,
             "z": 18
           },
-          "pieceEntryDirection": "South",
+          "pieceEntryDirection": "Down",
           "machineEntryPortId": null,
           "machineExitPortId": null,
           "unitsPerVolume": null
@@ -161910,10 +161550,10 @@
         {
           "cell": {
             "x": 13,
-            "y": 3,
+            "y": 2,
             "z": 18
           },
-          "incomingDirection": "South",
+          "incomingDirection": "Down",
           "outgoingDirection": "South",
           "channel": "Solid",
           "customChannelId": null,
@@ -161921,18 +161561,18 @@
           "pieceId": "esteira 2x1",
           "pieceOrigin": {
             "x": 14,
-            "y": 3,
+            "y": 2,
             "z": 17
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
           "outputIndex": 1,
           "pieceEntryCell": {
-            "x": 14,
-            "y": 3,
+            "x": 13,
+            "y": 2,
             "z": 18
           },
-          "pieceEntryDirection": "South",
+          "pieceEntryDirection": "Down",
           "machineEntryPortId": null,
           "machineExitPortId": null,
           "unitsPerVolume": null
@@ -161946,7 +161586,7 @@
       "customChannelId": null,
       "requiredRatePerSecond": 0.5333333333333333,
       "package": null,
-      "totalCost": 2,
+      "totalCost": 1,
       "isDirectCoupling": false,
       "placedObjectCount": 0,
       "sourcePort": {
@@ -161984,15 +161624,15 @@
           "y": 0,
           "z": 19
         },
-        "worldFace": "North",
+        "worldFace": "Up",
         "port": {
-          "id": "in-52",
+          "id": "in-12",
           "localOffset": {
             "x": 0,
             "y": 0,
             "z": 0
           },
-          "face": "West",
+          "face": "Up",
           "direction": "Input",
           "channel": "Solid",
           "customChannelId": null,
@@ -162027,7 +161667,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 17,
             "y": 0,
@@ -162058,7 +161698,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 17,
             "y": 0,
@@ -162089,7 +161729,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 17,
             "y": 0,
@@ -162120,7 +161760,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 17,
             "y": 0,
@@ -162151,7 +161791,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 17,
             "y": 0,
@@ -162182,38 +161822,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 0,
-          "pieceEntryCell": {
-            "x": 17,
-            "y": 0,
-            "z": 16
-          },
-          "pieceEntryDirection": "South",
-          "machineEntryPortId": null,
-          "machineExitPortId": null,
-          "unitsPerVolume": null,
-          "isSidePickup": true
-        },
-        {
-          "cell": {
-            "x": 17,
-            "y": 1,
-            "z": 17
-          },
-          "incomingDirection": "South",
-          "outgoingDirection": "South",
-          "channel": "Solid",
-          "customChannelId": null,
-          "kind": "BeltOrPipe",
-          "pieceId": "limit container",
-          "pieceOrigin": {
-            "x": 17,
-            "y": 0,
-            "z": 15
-          },
-          "pieceObjectCount": 0,
-          "pieceHeading": "South",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 17,
             "y": 0,
@@ -162244,7 +161853,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 17,
             "y": 0,
@@ -162258,63 +161867,34 @@
         },
         {
           "cell": {
-            "x": 16,
-            "y": 0,
-            "z": 18
+            "x": 17,
+            "y": 1,
+            "z": 17
           },
-          "incomingDirection": "Down",
+          "incomingDirection": "South",
           "outgoingDirection": "South",
           "channel": "Solid",
           "customChannelId": null,
           "kind": "BeltOrPipe",
-          "pieceId": "esteira 2x1",
+          "pieceId": "limit container",
           "pieceOrigin": {
             "x": 17,
             "y": 0,
-            "z": 17
+            "z": 15
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
-            "x": 16,
-            "y": 0,
-            "z": 18
-          },
-          "pieceEntryDirection": "Down",
-          "machineEntryPortId": null,
-          "machineExitPortId": null,
-          "unitsPerVolume": null
-        },
-        {
-          "cell": {
             "x": 17,
             "y": 0,
-            "z": 18
+            "z": 16
           },
-          "incomingDirection": "Down",
-          "outgoingDirection": "South",
-          "channel": "Solid",
-          "customChannelId": null,
-          "kind": "BeltOrPipe",
-          "pieceId": "esteira 2x1",
-          "pieceOrigin": {
-            "x": 17,
-            "y": 0,
-            "z": 17
-          },
-          "pieceObjectCount": 0,
-          "pieceHeading": "South",
-          "outputIndex": 0,
-          "pieceEntryCell": {
-            "x": 16,
-            "y": 0,
-            "z": 18
-          },
-          "pieceEntryDirection": "Down",
+          "pieceEntryDirection": "South",
           "machineEntryPortId": null,
           "machineExitPortId": null,
-          "unitsPerVolume": null
+          "unitsPerVolume": null,
+          "isSidePickup": true
         }
       ]
     },
@@ -162406,7 +161986,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 20,
             "y": 2,
@@ -162437,7 +162017,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 20,
             "y": 2,
@@ -162468,7 +162048,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 20,
             "y": 2,
@@ -162499,7 +162079,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 20,
             "y": 2,
@@ -162530,7 +162110,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 20,
             "y": 2,
@@ -162561,7 +162141,38 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 1,
+          "outputIndex": 0,
+          "pieceEntryCell": {
+            "x": 20,
+            "y": 2,
+            "z": 16
+          },
+          "pieceEntryDirection": "South",
+          "machineEntryPortId": null,
+          "machineExitPortId": null,
+          "unitsPerVolume": null,
+          "isSidePickup": true
+        },
+        {
+          "cell": {
+            "x": 20,
+            "y": 3,
+            "z": 17
+          },
+          "incomingDirection": "South",
+          "outgoingDirection": "South",
+          "channel": "Solid",
+          "customChannelId": null,
+          "kind": "BeltOrPipe",
+          "pieceId": "limit container",
+          "pieceOrigin": {
+            "x": 20,
+            "y": 2,
+            "z": 15
+          },
+          "pieceObjectCount": 0,
+          "pieceHeading": "South",
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 20,
             "y": 2,
@@ -162592,7 +162203,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 20,
             "y": 2,
@@ -162607,41 +162218,10 @@
         {
           "cell": {
             "x": 20,
-            "y": 3,
-            "z": 17
-          },
-          "incomingDirection": "South",
-          "outgoingDirection": "South",
-          "channel": "Solid",
-          "customChannelId": null,
-          "kind": "BeltOrPipe",
-          "pieceId": "limit container",
-          "pieceOrigin": {
-            "x": 20,
             "y": 2,
-            "z": 15
-          },
-          "pieceObjectCount": 0,
-          "pieceHeading": "South",
-          "outputIndex": 1,
-          "pieceEntryCell": {
-            "x": 20,
-            "y": 2,
-            "z": 16
-          },
-          "pieceEntryDirection": "South",
-          "machineEntryPortId": null,
-          "machineExitPortId": null,
-          "unitsPerVolume": null,
-          "isSidePickup": true
-        },
-        {
-          "cell": {
-            "x": 20,
-            "y": 3,
             "z": 18
           },
-          "incomingDirection": "South",
+          "incomingDirection": "Down",
           "outgoingDirection": "South",
           "channel": "Solid",
           "customChannelId": null,
@@ -162649,18 +162229,18 @@
           "pieceId": "esteira 2x1",
           "pieceOrigin": {
             "x": 20,
-            "y": 3,
+            "y": 2,
             "z": 17
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
           "outputIndex": 1,
           "pieceEntryCell": {
-            "x": 20,
-            "y": 3,
+            "x": 19,
+            "y": 2,
             "z": 18
           },
-          "pieceEntryDirection": "South",
+          "pieceEntryDirection": "Down",
           "machineEntryPortId": null,
           "machineExitPortId": null,
           "unitsPerVolume": null
@@ -162668,10 +162248,10 @@
         {
           "cell": {
             "x": 19,
-            "y": 3,
+            "y": 2,
             "z": 18
           },
-          "incomingDirection": "South",
+          "incomingDirection": "Down",
           "outgoingDirection": "South",
           "channel": "Solid",
           "customChannelId": null,
@@ -162679,18 +162259,18 @@
           "pieceId": "esteira 2x1",
           "pieceOrigin": {
             "x": 20,
-            "y": 3,
+            "y": 2,
             "z": 17
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
           "outputIndex": 1,
           "pieceEntryCell": {
-            "x": 20,
-            "y": 3,
+            "x": 19,
+            "y": 2,
             "z": 18
           },
-          "pieceEntryDirection": "South",
+          "pieceEntryDirection": "Down",
           "machineEntryPortId": null,
           "machineExitPortId": null,
           "unitsPerVolume": null
@@ -162704,7 +162284,7 @@
       "customChannelId": null,
       "requiredRatePerSecond": 0.5333333333333333,
       "package": null,
-      "totalCost": 2,
+      "totalCost": 1,
       "isDirectCoupling": false,
       "placedObjectCount": 0,
       "sourcePort": {
@@ -162742,15 +162322,15 @@
           "y": 0,
           "z": 19
         },
-        "worldFace": "North",
+        "worldFace": "Up",
         "port": {
-          "id": "in-52",
+          "id": "in-12",
           "localOffset": {
             "x": 0,
             "y": 0,
             "z": 0
           },
-          "face": "West",
+          "face": "Up",
           "direction": "Input",
           "channel": "Solid",
           "customChannelId": null,
@@ -162785,7 +162365,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 23,
             "y": 0,
@@ -162816,7 +162396,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 23,
             "y": 0,
@@ -162847,7 +162427,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 23,
             "y": 0,
@@ -162878,7 +162458,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 23,
             "y": 0,
@@ -162909,7 +162489,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 23,
             "y": 0,
@@ -162940,38 +162520,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 0,
-          "pieceEntryCell": {
-            "x": 23,
-            "y": 0,
-            "z": 16
-          },
-          "pieceEntryDirection": "South",
-          "machineEntryPortId": null,
-          "machineExitPortId": null,
-          "unitsPerVolume": null,
-          "isSidePickup": true
-        },
-        {
-          "cell": {
-            "x": 23,
-            "y": 1,
-            "z": 17
-          },
-          "incomingDirection": "South",
-          "outgoingDirection": "South",
-          "channel": "Solid",
-          "customChannelId": null,
-          "kind": "BeltOrPipe",
-          "pieceId": "limit container",
-          "pieceOrigin": {
-            "x": 23,
-            "y": 0,
-            "z": 15
-          },
-          "pieceObjectCount": 0,
-          "pieceHeading": "South",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 23,
             "y": 0,
@@ -163002,7 +162551,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 23,
             "y": 0,
@@ -163016,63 +162565,34 @@
         },
         {
           "cell": {
-            "x": 22,
-            "y": 0,
-            "z": 18
+            "x": 23,
+            "y": 1,
+            "z": 17
           },
-          "incomingDirection": "Down",
+          "incomingDirection": "South",
           "outgoingDirection": "South",
           "channel": "Solid",
           "customChannelId": null,
           "kind": "BeltOrPipe",
-          "pieceId": "esteira 2x1",
+          "pieceId": "limit container",
           "pieceOrigin": {
             "x": 23,
             "y": 0,
-            "z": 17
+            "z": 15
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
-            "x": 22,
-            "y": 0,
-            "z": 18
-          },
-          "pieceEntryDirection": "Down",
-          "machineEntryPortId": null,
-          "machineExitPortId": null,
-          "unitsPerVolume": null
-        },
-        {
-          "cell": {
             "x": 23,
             "y": 0,
-            "z": 18
+            "z": 16
           },
-          "incomingDirection": "Down",
-          "outgoingDirection": "South",
-          "channel": "Solid",
-          "customChannelId": null,
-          "kind": "BeltOrPipe",
-          "pieceId": "esteira 2x1",
-          "pieceOrigin": {
-            "x": 23,
-            "y": 0,
-            "z": 17
-          },
-          "pieceObjectCount": 0,
-          "pieceHeading": "South",
-          "outputIndex": 0,
-          "pieceEntryCell": {
-            "x": 22,
-            "y": 0,
-            "z": 18
-          },
-          "pieceEntryDirection": "Down",
+          "pieceEntryDirection": "South",
           "machineEntryPortId": null,
           "machineExitPortId": null,
-          "unitsPerVolume": null
+          "unitsPerVolume": null,
+          "isSidePickup": true
         }
       ]
     },
@@ -163117,17 +162637,17 @@
       },
       "targetPort": {
         "worldCell": {
-          "x": 25,
+          "x": 24,
           "y": 0,
           "z": 19
         },
         "worldFace": "Up",
         "port": {
-          "id": "in-8",
+          "id": "in-10",
           "localOffset": {
             "x": 0,
             "y": 0,
-            "z": 4
+            "z": 5
           },
           "face": "Up",
           "direction": "Input",
@@ -163164,7 +162684,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 24,
             "y": 2,
@@ -163195,7 +162715,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 24,
             "y": 2,
@@ -163226,7 +162746,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 24,
             "y": 2,
@@ -163257,7 +162777,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 24,
             "y": 2,
@@ -163288,7 +162808,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 24,
             "y": 2,
@@ -163319,38 +162839,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 1,
-          "pieceEntryCell": {
-            "x": 24,
-            "y": 2,
-            "z": 16
-          },
-          "pieceEntryDirection": "South",
-          "machineEntryPortId": null,
-          "machineExitPortId": null,
-          "unitsPerVolume": null,
-          "isSidePickup": true
-        },
-        {
-          "cell": {
-            "x": 24,
-            "y": 3,
-            "z": 17
-          },
-          "incomingDirection": "South",
-          "outgoingDirection": "South",
-          "channel": "Solid",
-          "customChannelId": null,
-          "kind": "BeltOrPipe",
-          "pieceId": "limit container",
-          "pieceOrigin": {
-            "x": 25,
-            "y": 2,
-            "z": 15
-          },
-          "pieceObjectCount": 0,
-          "pieceHeading": "South",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 24,
             "y": 2,
@@ -163381,7 +162870,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 24,
             "y": 2,
@@ -163397,9 +162886,40 @@
           "cell": {
             "x": 24,
             "y": 3,
+            "z": 17
+          },
+          "incomingDirection": "South",
+          "outgoingDirection": "South",
+          "channel": "Solid",
+          "customChannelId": null,
+          "kind": "BeltOrPipe",
+          "pieceId": "limit container",
+          "pieceOrigin": {
+            "x": 25,
+            "y": 2,
+            "z": 15
+          },
+          "pieceObjectCount": 0,
+          "pieceHeading": "South",
+          "outputIndex": 0,
+          "pieceEntryCell": {
+            "x": 24,
+            "y": 2,
+            "z": 16
+          },
+          "pieceEntryDirection": "South",
+          "machineEntryPortId": null,
+          "machineExitPortId": null,
+          "unitsPerVolume": null,
+          "isSidePickup": true
+        },
+        {
+          "cell": {
+            "x": 25,
+            "y": 2,
             "z": 18
           },
-          "incomingDirection": "South",
+          "incomingDirection": "Down",
           "outgoingDirection": "South",
           "channel": "Solid",
           "customChannelId": null,
@@ -163407,29 +162927,29 @@
           "pieceId": "esteira 2x1",
           "pieceOrigin": {
             "x": 25,
-            "y": 3,
+            "y": 2,
             "z": 17
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
-            "x": 25,
-            "y": 3,
+            "x": 24,
+            "y": 2,
             "z": 18
           },
-          "pieceEntryDirection": "South",
+          "pieceEntryDirection": "Down",
           "machineEntryPortId": null,
           "machineExitPortId": null,
           "unitsPerVolume": null
         },
         {
           "cell": {
-            "x": 25,
-            "y": 3,
+            "x": 24,
+            "y": 2,
             "z": 18
           },
-          "incomingDirection": "South",
+          "incomingDirection": "Down",
           "outgoingDirection": "South",
           "channel": "Solid",
           "customChannelId": null,
@@ -163437,18 +162957,18 @@
           "pieceId": "esteira 2x1",
           "pieceOrigin": {
             "x": 25,
-            "y": 3,
+            "y": 2,
             "z": 17
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
-            "x": 25,
-            "y": 3,
+            "x": 24,
+            "y": 2,
             "z": 18
           },
-          "pieceEntryDirection": "South",
+          "pieceEntryDirection": "Down",
           "machineEntryPortId": null,
           "machineExitPortId": null,
           "unitsPerVolume": null
@@ -163462,7 +162982,7 @@
       "customChannelId": null,
       "requiredRatePerSecond": 0.5333333333333333,
       "package": null,
-      "totalCost": 2,
+      "totalCost": 1,
       "isDirectCoupling": false,
       "placedObjectCount": 0,
       "sourcePort": {
@@ -163500,15 +163020,15 @@
           "y": 0,
           "z": 19
         },
-        "worldFace": "North",
+        "worldFace": "Up",
         "port": {
-          "id": "in-52",
+          "id": "in-12",
           "localOffset": {
             "x": 0,
             "y": 0,
             "z": 0
           },
-          "face": "West",
+          "face": "Up",
           "direction": "Input",
           "channel": "Solid",
           "customChannelId": null,
@@ -163543,7 +163063,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 29,
             "y": 0,
@@ -163574,7 +163094,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 29,
             "y": 0,
@@ -163605,7 +163125,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 29,
             "y": 0,
@@ -163636,7 +163156,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 29,
             "y": 0,
@@ -163667,7 +163187,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 29,
             "y": 0,
@@ -163698,38 +163218,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 0,
-          "pieceEntryCell": {
-            "x": 29,
-            "y": 0,
-            "z": 16
-          },
-          "pieceEntryDirection": "South",
-          "machineEntryPortId": null,
-          "machineExitPortId": null,
-          "unitsPerVolume": null,
-          "isSidePickup": true
-        },
-        {
-          "cell": {
-            "x": 29,
-            "y": 1,
-            "z": 17
-          },
-          "incomingDirection": "South",
-          "outgoingDirection": "South",
-          "channel": "Solid",
-          "customChannelId": null,
-          "kind": "BeltOrPipe",
-          "pieceId": "limit container",
-          "pieceOrigin": {
-            "x": 29,
-            "y": 0,
-            "z": 15
-          },
-          "pieceObjectCount": 0,
-          "pieceHeading": "South",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 29,
             "y": 0,
@@ -163760,7 +163249,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 29,
             "y": 0,
@@ -163774,63 +163263,34 @@
         },
         {
           "cell": {
-            "x": 28,
-            "y": 0,
-            "z": 18
+            "x": 29,
+            "y": 1,
+            "z": 17
           },
-          "incomingDirection": "Down",
+          "incomingDirection": "South",
           "outgoingDirection": "South",
           "channel": "Solid",
           "customChannelId": null,
           "kind": "BeltOrPipe",
-          "pieceId": "esteira 2x1",
+          "pieceId": "limit container",
           "pieceOrigin": {
             "x": 29,
             "y": 0,
-            "z": 17
+            "z": 15
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
-            "x": 28,
-            "y": 0,
-            "z": 18
-          },
-          "pieceEntryDirection": "Down",
-          "machineEntryPortId": null,
-          "machineExitPortId": null,
-          "unitsPerVolume": null
-        },
-        {
-          "cell": {
             "x": 29,
             "y": 0,
-            "z": 18
+            "z": 16
           },
-          "incomingDirection": "Down",
-          "outgoingDirection": "South",
-          "channel": "Solid",
-          "customChannelId": null,
-          "kind": "BeltOrPipe",
-          "pieceId": "esteira 2x1",
-          "pieceOrigin": {
-            "x": 29,
-            "y": 0,
-            "z": 17
-          },
-          "pieceObjectCount": 0,
-          "pieceHeading": "South",
-          "outputIndex": 0,
-          "pieceEntryCell": {
-            "x": 28,
-            "y": 0,
-            "z": 18
-          },
-          "pieceEntryDirection": "Down",
+          "pieceEntryDirection": "South",
           "machineEntryPortId": null,
           "machineExitPortId": null,
-          "unitsPerVolume": null
+          "unitsPerVolume": null,
+          "isSidePickup": true
         }
       ]
     },
@@ -163841,7 +163301,7 @@
       "customChannelId": null,
       "requiredRatePerSecond": 0.5333333333333333,
       "package": null,
-      "totalCost": 2,
+      "totalCost": 1,
       "isDirectCoupling": false,
       "placedObjectCount": 0,
       "sourcePort": {
@@ -163879,15 +163339,15 @@
           "y": 4,
           "z": 19
         },
-        "worldFace": "North",
+        "worldFace": "Up",
         "port": {
-          "id": "in-23",
+          "id": "in-8",
           "localOffset": {
             "x": 0,
             "y": 0,
             "z": 4
           },
-          "face": "West",
+          "face": "Up",
           "direction": "Input",
           "channel": "Solid",
           "customChannelId": null,
@@ -163922,7 +163382,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 25,
             "y": 4,
@@ -163953,7 +163413,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 25,
             "y": 4,
@@ -163984,7 +163444,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 25,
             "y": 4,
@@ -164015,7 +163475,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 25,
             "y": 4,
@@ -164046,7 +163506,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 25,
             "y": 4,
@@ -164077,38 +163537,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 0,
-          "pieceEntryCell": {
-            "x": 25,
-            "y": 4,
-            "z": 16
-          },
-          "pieceEntryDirection": "South",
-          "machineEntryPortId": null,
-          "machineExitPortId": null,
-          "unitsPerVolume": null,
-          "isSidePickup": true
-        },
-        {
-          "cell": {
-            "x": 25,
-            "y": 5,
-            "z": 17
-          },
-          "incomingDirection": "South",
-          "outgoingDirection": "South",
-          "channel": "Solid",
-          "customChannelId": null,
-          "kind": "BeltOrPipe",
-          "pieceId": "limit container",
-          "pieceOrigin": {
-            "x": 25,
-            "y": 4,
-            "z": 15
-          },
-          "pieceObjectCount": 0,
-          "pieceHeading": "South",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 25,
             "y": 4,
@@ -164139,7 +163568,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
             "x": 25,
             "y": 4,
@@ -164153,63 +163582,34 @@
         },
         {
           "cell": {
-            "x": 24,
-            "y": 4,
-            "z": 18
+            "x": 25,
+            "y": 5,
+            "z": 17
           },
-          "incomingDirection": "Down",
+          "incomingDirection": "South",
           "outgoingDirection": "South",
           "channel": "Solid",
           "customChannelId": null,
           "kind": "BeltOrPipe",
-          "pieceId": "esteira 2x1",
+          "pieceId": "limit container",
           "pieceOrigin": {
             "x": 25,
             "y": 4,
-            "z": 17
+            "z": 15
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
-            "x": 24,
-            "y": 4,
-            "z": 18
-          },
-          "pieceEntryDirection": "Down",
-          "machineEntryPortId": null,
-          "machineExitPortId": null,
-          "unitsPerVolume": null
-        },
-        {
-          "cell": {
             "x": 25,
             "y": 4,
-            "z": 18
+            "z": 16
           },
-          "incomingDirection": "Down",
-          "outgoingDirection": "South",
-          "channel": "Solid",
-          "customChannelId": null,
-          "kind": "BeltOrPipe",
-          "pieceId": "esteira 2x1",
-          "pieceOrigin": {
-            "x": 25,
-            "y": 4,
-            "z": 17
-          },
-          "pieceObjectCount": 0,
-          "pieceHeading": "South",
-          "outputIndex": 0,
-          "pieceEntryCell": {
-            "x": 24,
-            "y": 4,
-            "z": 18
-          },
-          "pieceEntryDirection": "Down",
+          "pieceEntryDirection": "South",
           "machineEntryPortId": null,
           "machineExitPortId": null,
-          "unitsPerVolume": null
+          "unitsPerVolume": null,
+          "isSidePickup": true
         }
       ]
     },
@@ -164254,17 +163654,17 @@
       },
       "targetPort": {
         "worldCell": {
-          "x": 29,
+          "x": 28,
           "y": 4,
           "z": 19
         },
         "worldFace": "Up",
         "port": {
-          "id": "in-12",
+          "id": "in-13",
           "localOffset": {
             "x": 0,
             "y": 0,
-            "z": 0
+            "z": 1
           },
           "face": "Up",
           "direction": "Input",
@@ -164301,7 +163701,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 28,
             "y": 6,
@@ -164332,7 +163732,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 28,
             "y": 6,
@@ -164363,7 +163763,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 28,
             "y": 6,
@@ -164394,7 +163794,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 28,
             "y": 6,
@@ -164425,7 +163825,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 28,
             "y": 6,
@@ -164456,38 +163856,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 1,
-          "pieceEntryCell": {
-            "x": 28,
-            "y": 6,
-            "z": 16
-          },
-          "pieceEntryDirection": "South",
-          "machineEntryPortId": null,
-          "machineExitPortId": null,
-          "unitsPerVolume": null,
-          "isSidePickup": true
-        },
-        {
-          "cell": {
-            "x": 28,
-            "y": 7,
-            "z": 17
-          },
-          "incomingDirection": "South",
-          "outgoingDirection": "South",
-          "channel": "Solid",
-          "customChannelId": null,
-          "kind": "BeltOrPipe",
-          "pieceId": "limit container",
-          "pieceOrigin": {
-            "x": 29,
-            "y": 6,
-            "z": 15
-          },
-          "pieceObjectCount": 0,
-          "pieceHeading": "South",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 28,
             "y": 6,
@@ -164518,7 +163887,7 @@
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 1,
+          "outputIndex": 0,
           "pieceEntryCell": {
             "x": 28,
             "y": 6,
@@ -164534,9 +163903,40 @@
           "cell": {
             "x": 28,
             "y": 7,
+            "z": 17
+          },
+          "incomingDirection": "South",
+          "outgoingDirection": "South",
+          "channel": "Solid",
+          "customChannelId": null,
+          "kind": "BeltOrPipe",
+          "pieceId": "limit container",
+          "pieceOrigin": {
+            "x": 29,
+            "y": 6,
+            "z": 15
+          },
+          "pieceObjectCount": 0,
+          "pieceHeading": "South",
+          "outputIndex": 0,
+          "pieceEntryCell": {
+            "x": 28,
+            "y": 6,
+            "z": 16
+          },
+          "pieceEntryDirection": "South",
+          "machineEntryPortId": null,
+          "machineExitPortId": null,
+          "unitsPerVolume": null,
+          "isSidePickup": true
+        },
+        {
+          "cell": {
+            "x": 29,
+            "y": 6,
             "z": 18
           },
-          "incomingDirection": "South",
+          "incomingDirection": "Down",
           "outgoingDirection": "South",
           "channel": "Solid",
           "customChannelId": null,
@@ -164544,29 +163944,29 @@
           "pieceId": "esteira 2x1",
           "pieceOrigin": {
             "x": 29,
-            "y": 7,
+            "y": 6,
             "z": 17
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
-            "x": 29,
-            "y": 7,
+            "x": 28,
+            "y": 6,
             "z": 18
           },
-          "pieceEntryDirection": "South",
+          "pieceEntryDirection": "Down",
           "machineEntryPortId": null,
           "machineExitPortId": null,
           "unitsPerVolume": null
         },
         {
           "cell": {
-            "x": 29,
-            "y": 7,
+            "x": 28,
+            "y": 6,
             "z": 18
           },
-          "incomingDirection": "South",
+          "incomingDirection": "Down",
           "outgoingDirection": "South",
           "channel": "Solid",
           "customChannelId": null,
@@ -164574,18 +163974,18 @@
           "pieceId": "esteira 2x1",
           "pieceOrigin": {
             "x": 29,
-            "y": 7,
+            "y": 6,
             "z": 17
           },
           "pieceObjectCount": 0,
           "pieceHeading": "South",
-          "outputIndex": 0,
+          "outputIndex": 1,
           "pieceEntryCell": {
-            "x": 29,
-            "y": 7,
+            "x": 28,
+            "y": 6,
             "z": 18
           },
-          "pieceEntryDirection": "South",
+          "pieceEntryDirection": "Down",
           "machineEntryPortId": null,
           "machineExitPortId": null,
           "unitsPerVolume": null

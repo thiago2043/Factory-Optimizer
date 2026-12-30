@@ -71,9 +71,27 @@ public sealed partial class PlotProfitOptimizer : IPlotProfitOptimizer
                 return true;
             if (NetProfitPerSecond < other.NetProfitPerSecond - 1e-6)
                 return false;
+            if (Report.Layout is { } layout && other.Report.Layout is { } otherLayout &&
+                layout.Routes.Values.Any(r => r.IsSidePickup) && otherLayout.Routes.Values.Any(r => r.IsSidePickup))
+            {
+                // A projeção no terreno conta cada coluna ocupada uma vez, inclusive nos andares.
+                var footprint = MeasureFootprint(layout);
+                var otherFootprint = MeasureFootprint(otherLayout);
+                int spaceComparison = footprint.CompareTo(otherFootprint);
+                if (spaceComparison != 0) return spaceComparison < 0;
+            }
             if (System.Math.Abs(TotalCost - other.TotalCost) > 1e-6)
                 return TotalCost < other.TotalCost;
             return Report.Layout!.Placeables.Count < other.Report.Layout!.Placeables.Count;
+        }
+
+        private static (int Area, int Cells) MeasureFootprint(FactoryLayout layout)
+        {
+            var cells = layout.EnumeratePlaceableOccupancy().Select(entry => entry.Key)
+                .Concat(layout.EnumerateRouteOccupancy().Select(entry => entry.Key))
+                .Concat(layout.Space.FixedAnchors.SelectMany(anchor => ((IPlaceable)anchor).GetOccupiedWorldVoxels()))
+                .ToHashSet();
+            return (cells.Select(cell => (cell.X, cell.Z)).Distinct().Count(), cells.Count);
         }
     }
 
@@ -245,6 +263,17 @@ OptimizationRunContext.ThrowIfCancellationRequested();
                 ruleset, buildableArea, buildableVolume, minimums);
             var openPlacement = WithOpenCorridors(pOpt);
             var minimumRouting = rOpt with { AllowIntermediateRoutingLayers = true };
+            if (canUseSidePickups && meetingMinimum is null && !InResidualPass.Value)
+            {
+                var minBusReq = request.FocusItemId is not null
+                    ? request
+                    : (upperBoundResult.SoldItems.Length == 1 ? request.WithFocus(upperBoundResult.SoldItems[0]) : request);
+                var busMin = TryEvaluateSidePickupBus(
+                    catalog, minBusReq, pairs, upperBoundResult.ContinuousCounts, upperBoundResult.SoldItems,
+                    buildSpace, ruleset, pOpt, rOpt, effectivePhysics, 0.0, ref evaluatedCount);
+                if (busMin is not null && busMin.IsBetterThan(meetingMinimum))
+                    meetingMinimum = busMin;
+            }
             if (canUseSidePickups && meetingMinimum is null && batch.Count > 0)
             {
                 int smallest = batch.Min(trial => trial.Counts.Values.Sum());
@@ -334,7 +363,7 @@ OptimizationRunContext.ThrowIfCancellationRequested();
             foreach (var chain in busCandidates.OrderByDescending(x => x.Bound.ProfitPerSecond))
             {
                 OptimizationRunContext.ThrowIfCancellationRequested();
-                if (chain.Bound.ProfitPerSecond <= (busWinner?.NetProfitPerSecond ?? 0.0) + 1e-6)
+                if (chain.Bound.ProfitPerSecond < (busWinner?.NetProfitPerSecond ?? 0.0) - 1e-6)
                     break;
                 var candidate = TryEvaluateSidePickupBus(
                     catalog, chain.Request, pairs, chain.Bound.ContinuousCounts, chain.Bound.SoldItems,
@@ -345,20 +374,51 @@ OptimizationRunContext.ThrowIfCancellationRequested();
             }
         }
 
+        // Sonda também o empacotamento genérico em camadas para cadeias lineares 3D (com ou sem empilhamento pré-processador).
+        if (!hasMinimum && !InResidualPass.Value && ruleset.Is3D && ruleset.SupportsFreefall)
+        {
+            var primaryLinReq = request.FocusItemId is not null
+                ? request
+                : (upperBoundResult.SoldItems.Length == 1 ? request.WithFocus(upperBoundResult.SoldItems[0]) : request);
+            var linCandidates = new List<(PlotProfitRequest Request, (bool Success, double ProfitPerSecond, Dictionary<int, double> ContinuousCounts, string[] SoldItems) Bound)>
+            {
+                (primaryLinReq, upperBoundResult)
+            };
+            if (request.FocusItemId is null)
+                linCandidates.AddRange(alternatives);
+
+            foreach (var chain in linCandidates.OrderByDescending(x => x.Bound.ProfitPerSecond))
+            {
+                OptimizationRunContext.ThrowIfCancellationRequested();
+                if (chain.Bound.ProfitPerSecond <= (busWinner?.NetProfitPerSecond ?? 0.0) + 1e-6)
+                    break;
+                var layered = TryEvaluateLayeredLinearChain(
+                    catalog, chain.Request, pairs, chain.Bound.ContinuousCounts, chain.Bound.SoldItems,
+                    buildSpace, ruleset, pOpt, rOpt, effectivePhysics,
+                    busWinner?.NetProfitPerSecond ?? 0.0, ref evaluatedCount);
+                if (layered is not null && layered.IsBetterThan(busWinner))
+                    busWinner = layered;
+            }
+        }
+
         static bool IsSidePickupLayout(EvaluatedCandidate? candidate) =>
             candidate?.Report.Layout?.Routes.Values.Any(r => r.IsSidePickup) == true;
 
         PhysicalSearchResult winner = new(busWinner ?? meetingMinimum, 0, Array.Empty<UpgradeRecommendation>());
 
-        // Em terrenos multi-região onde um barramento duplo denso já atingiu >= 60% do teto LP
-        // com mais de 120 máquinas verificadas, evita desperdício tentando encaixar o layout monolítico gigante.
-        bool skipHugeMultiRegionSearch =
-            buildSpace.AllowedRegions.Count > 1 &&
+        // Quando um layout estruturado (barramento duplo ou cadeia linear em camadas) já validou resultado forte
+        // na timeline estacionária, evita gastar tempo no fallback monolítico para a mesma cadeia.
+        bool skipHeavyFallbackAfterStrongBus =
             busWinner is not null &&
-            busWinner.Report.Layout?.Placeables.Count > 120 &&
-            busWinner.NetProfitPerSecond >= upperBoundResult.ProfitPerSecond * 0.60;
+            ((buildSpace.AllowedRegions.Count > 1 &&
+              busWinner.Report.Layout?.Placeables.Count > 120 &&
+              busWinner.NetProfitPerSecond >= upperBoundResult.ProfitPerSecond * 0.60) ||
+             (busWinner.Report.Layout?.Placeables.Count >= 48 &&
+              busWinner.NetProfitPerSecond >= upperBoundResult.ProfitPerSecond * 0.70) ||
+             (!IsSidePickupLayout(busWinner) &&
+              busWinner.NetProfitPerSecond >= upperBoundResult.ProfitPerSecond * 0.95));
 
-        if (!verifiedSidePickupMinimum && !skipHugeMultiRegionSearch && canRunModularFirst)
+        if (!verifiedSidePickupMinimum && !skipHeavyFallbackAfterStrongBus && canRunModularFirst)
         {
             var primaryCompactRequest = request.FocusItemId is not null
                 ? request
@@ -373,7 +433,7 @@ OptimizationRunContext.ThrowIfCancellationRequested();
                 winner = primaryCompact;
         }
 
-        if (!verifiedSidePickupMinimum && !skipHugeMultiRegionSearch &&
+        if (!verifiedSidePickupMinimum && !skipHeavyFallbackAfterStrongBus &&
             (winner.BestCandidate is null || winner.BestCandidate.NetProfitPerSecond < upperBoundResult.ProfitPerSecond * 0.96))
         {
             var mono = Search(upperBoundResult.ContinuousCounts, upperBoundResult.ProfitPerSecond, request, winner.BestCandidate);
@@ -386,7 +446,7 @@ OptimizationRunContext.ThrowIfCancellationRequested();
         // aciona tiling compacto somente se nenhum layout válido foi encontrado ou no modo livre/multi-módulo
         // quando o resultado monolítico ficou abaixo de 55% do teto LP (evita desperdiçar tempo em cenários
         // focados com teto de máquinas ou já bem atendidos pela busca monolítica).
-        if (!verifiedSidePickupMinimum && !skipHugeMultiRegionSearch && !canRunModularFirst && !InResidualPass.Value && pOpt.UseRepeatableModules &&
+        if (!verifiedSidePickupMinimum && !skipHeavyFallbackAfterStrongBus && !canRunModularFirst && !InResidualPass.Value && pOpt.UseRepeatableModules &&
             (winner.BestCandidate is null ||
              (request.FocusItemId is null && upperBoundResult.SoldItems.Length == 1 &&
               winner.BestCandidate.NetProfitPerSecond < upperBoundResult.ProfitPerSecond * 0.55)))
@@ -405,7 +465,9 @@ OptimizationRunContext.ThrowIfCancellationRequested();
         }
 
         EvaluatedCandidate? expandedBeforeAlternatives = null;
-        if (request.FocusItemId is null && alternatives.Count > 0 &&
+        // Quando um layout estruturado já superou com folga o piso mínimo, evita o fallback monolítico
+        // nas alternativas: busCandidates e linCandidates já avaliaram essas cadeias por ordem de LP.
+        if (request.FocusItemId is null && !skipHeavyFallbackAfterStrongBus && alternatives.Count > 0 &&
             upperBoundResult.ProfitPerSecond > (winner.BestCandidate?.NetProfitPerSecond ?? 0.0) + 1e-6)
         {
             foreach (var alternative in alternatives)
@@ -940,16 +1002,23 @@ OptimizationRunContext.ThrowIfCancellationRequested();
                 BuildScaledCounts(anchorCount).All(kv => counts.GetValueOrDefault(kv.Key) == kv.Value);
 
             var probePOpt = pOpt with { AnnealingSteps = 0 };
+            var failedPlacementKeys = new System.Collections.Concurrent.ConcurrentDictionary<string, byte>(
+                phase3UnplacedCounts.Select(c => new KeyValuePair<string, byte>(BuildCountsKey(c), 0)),
+                StringComparer.Ordinal);
             bool CanPlaceAnchorCount(int anchorCount, PlotProfitOptimizer? targetOpt = null)
             {
                 var counts = BuildScaledCounts(anchorCount);
                 if (!IsWithinInventoryAndBudget(catalog, request, counts)) return false;
+                string countKey = BuildCountsKey(counts);
+                if (failedPlacementKeys.ContainsKey(countKey)) return false;
                 var runner = targetOpt ?? this;
                 runner._probePlacementOnly = true;
                 runner._lastProbeAllPlaced = false;
                 try
                 {
                     runner.EvaluatePhysicalIntegerCandidate(catalog, request, counts, buildSpace, ruleset, probePOpt, rOpt, effectivePhysics, moduleCopies: 1);
+                    if (!runner._lastProbeAllPlaced)
+                        failedPlacementKeys.TryAdd(countKey, 0);
                     return runner._lastProbeAllPlaced;
                 }
                 finally
@@ -2233,19 +2302,20 @@ private sealed record ParallelProbeOutcome(
         {
             var busPairs = CollectEligiblePairs(catalog, request, request.RecipeFilter, routingOptions.MaxChannelRatePerCell);
             var busAllowedRecipes = busPairs.Select(p => p.RecipeId).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            var busPlan = SidePickupBusPlacer.TryBuild(catalog, plan, buildSpace, ruleset,
-                placementOptions with { Physics = effectivePhysics }, routingOptions, busAllowedRecipes);
-            if (busPlan is not null && busPlan.Placement.AllPlaced)
+            EvaluatedCandidate? bestBus = null;
+            foreach (bool compact in new[] { true, false })
             {
+                var busPlan = SidePickupBusPlacer.TryBuild(catalog, plan, buildSpace, ruleset,
+                    placementOptions with { Physics = effectivePhysics }, routingOptions, busAllowedRecipes, compactCorridor: compact);
+                if (busPlan is null || !busPlan.Placement.AllPlaced) continue;
                 var busConnected = FlowPortMatcher.TryRouteThroughSidePickups(
                     catalog, busPlan.EffectivePlan, busPlan.Placement, routingOptions, _routingSolver, busPlan);
-                if (busConnected is not null)
-                {
-                    var busVerified = EvaluateMachineMinimum(catalog, request, busPairs,
-                        busConnected, routingOptions, request.MinimumActiveMachines, moduleCopies);
-                    if (busVerified is not null) return busVerified;
-                }
+                if (busConnected is null) continue;
+                var busVerified = EvaluateMachineMinimum(catalog, request, busPairs,
+                    busConnected, routingOptions, request.MinimumActiveMachines, moduleCopies);
+                if (busVerified?.IsBetterThan(bestBus) == true) bestBus = busVerified;
             }
+            if (bestBus is not null) return bestBus;
         }
 
         var placementSpace = buildSpace.HasAutoPlacedAnchors ? buildSpace.WithoutAutoPlacedAnchors() : buildSpace;

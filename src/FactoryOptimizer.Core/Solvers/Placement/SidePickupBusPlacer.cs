@@ -37,7 +37,20 @@ internal sealed record SidePickupTrunkSpec(
     Direction3D? HighStageProducerDropHeading,
     Direction3D ProducerExitHeading = Direction3D.South,
     int ZoneIndex = 0,
-    bool PreferStackPacer = true);
+    bool PreferStackPacer = true,
+    CompactSidePickupCorridor? CompactCorridor = null);
+
+/// <summary>Troncos em níveis distintos dentro do mesmo corredor de retiradas.</summary>
+internal sealed record CompactSidePickupCorridor(int WestX, int NorthZ, int Columns, int Pitch, int Depth)
+{
+    public int UpperStartZ => Columns % 2 == 0 ? NorthZ + Depth - 2 : NorthZ;
+    public int LowerStartZ(int x)
+    {
+        int lastPairStart = WestX + (Columns - 1) / 2 * (2 * Pitch);
+        int offset = x - lastPairStart;
+        return NorthZ + (offset >= 4 && offset <= Pitch + 3 ? 2 : 1);
+    }
+}
 
 /// <summary>
 /// Agrupamento de extratores e processadores pertencentes a um mesmo barramento em plots multi-região.
@@ -51,13 +64,12 @@ internal sealed record SidePickupSupplyZone(
     IReadOnlySet<string> AssignedExtractorIds);
 
 /// <summary>
-/// Descreve uma réplica transladada de um tile idêntico já roteado (fallback multi-tile genérico).
+/// Guarda o plano local de um setor e os identificadores que ele usa no layout completo.
 /// </summary>
-internal sealed record SidePickupClonedZone(
-    GridCoord3D Offset,
+internal sealed record SidePickupSector(
     int ZoneIndex,
-    IReadOnlyDictionary<string, string> MachineIdMap,
-    IReadOnlyDictionary<string, string> AnchorIdMap);
+    SidePickupBusPlan Plan,
+    IReadOnlyDictionary<string, string> MachineIdMap);
 
 /// <summary>
 /// Capacidade geométrica e mapeamento de receitas de um barramento duplo com retirada lateral
@@ -79,7 +91,32 @@ internal sealed record SidePickupBusGeometry(
     IReadOnlyList<string> Chain1ExtractorRecipeIds,
     int ZoneCount = 1,
     string Strategy = "single",
-    int RequiredFixedPerChain = 1);
+    int RequiredFixedPerChain = 1,
+    string? Chain0PreRecipeId = null,
+    string? PostConsumerRecipeId = null,
+    string? PostConsumerMachineId = null,
+    int MinPostConsumers = 0,
+    int MaxPostConsumers = 0,
+    IReadOnlyList<BoundingBox3D>? SectorBounds = null);
+
+/// <summary>
+/// Resumo público interno da topologia detectada quando há pós-processador de 1 entrada com buffer
+/// após o consumidor duplo (usado para inspeção e testes unitários sem expor <c>BusTopology</c>).
+/// </summary>
+internal sealed record PostBusTopologyProbe(
+    string ConsumerPrimaryRecipeId,
+    string ConsumerMirrorRecipeId,
+    string ConsumerMachineId,
+    string PostConsumerRecipeId,
+    string PostConsumerMachineId,
+    string PostInputItemId,
+    string PostOutputItemId,
+    string Chain0FinalRecipeId,
+    string? Chain0PreRecipeId,
+    string Chain1FinalRecipeId,
+    string? Chain1PreRecipeId,
+    IReadOnlyList<string> Chain0ExtractorRecipeIds,
+    IReadOnlyList<string> Chain1ExtractorRecipeIds);
 
 /// <summary>
 /// Resultado completo do posicionamento de barramento duplo com retirada lateral.
@@ -90,8 +127,10 @@ internal sealed record SidePickupBusPlan(
     IReadOnlyList<SidePickupTrunkSpec> Trunks,
     IReadOnlyList<BoundingBox3D> ReservedBusZones,
     IReadOnlyList<SidePickupSupplyZone>? SupplyZones = null,
-    IReadOnlyList<SidePickupClonedZone>? IdenticalTileClones = null,
-    UnifiedLBusSpec? UnifiedLSpec = null);
+    IReadOnlyList<SidePickupSector>? Sectors = null,
+    UnifiedLBusSpec? UnifiedLSpec = null,
+    CentralLBusSpec? CentralLSpec = null,
+    CentralLPostBusSpec? CentralLPostSpec = null);
 
 /// <summary>
 /// Posicionador genérico de barramento duplo 3D para fábricas densas com retiradas laterais
@@ -119,10 +158,17 @@ internal static partial class SidePickupBusPlacer
         string SlotForItem0,
         string SlotForItem1);
 
+    private sealed record PostConsumerProfile(
+        RecipeAllocation Alloc,
+        RecipeDef Recipe,
+        MachineDef MachineDef,
+        string InputItemId,
+        string InputBufferId,
+        string OutputItemId);
+
     private sealed record BusTopology(
         TransportPieceDef Tap,
         TransportPieceDef FlatBelt,
-        TransportPieceDef DescRelay,
         TransportPieceDef? StackPacer,
         int StackLen,
         int StackW,
@@ -156,7 +202,8 @@ internal static partial class SidePickupBusPlacer
         int RowsPerBay,
         int ExtPerDeckBay,
         int ExtPerEastCol,
-        double MaxTrunkItemRatePerSecond);
+        double MaxTrunkItemRatePerSecond,
+        PostConsumerProfile? PostConsumer = null);
 
     /// <summary>
     /// Analisa se o plano de referência é compatível com a topologia de barramento duplo 3D
@@ -168,15 +215,17 @@ internal static partial class SidePickupBusPlacer
         BuildSpace buildSpace,
         GameRuleset ruleset,
         RoutingOptions routingOptions,
-        IReadOnlySet<string>? allowedRecipeIds = null)
+        IReadOnlySet<string>? allowedRecipeIds = null,
+        bool compactCorridor = false)
     {
         var topo = TryAnalyzeTopology(catalog, probePlan, buildSpace, ruleset, routingOptions,
-            allowedRecipeIds, enforcePlanCounts: false, plotOverride: null, allowMultiRegion: false);
+            allowedRecipeIds, enforcePlanCounts: false, plotOverride: null, allowMultiRegion: false,
+            compactCorridor: compactCorridor);
         if (topo is null) return null;
 
         return new SidePickupBusGeometry(
             MinConsumers: topo.GroundCap,
-            MaxConsumers: topo.GroundCap + 1,
+            MaxConsumers: topo.GroundCap + (compactCorridor ? 0 : 1),
             MaxExtPerChain: topo.ExtPerDeckBay + topo.ExtPerEastCol,
             MaxTotalExt: 2 * topo.ExtPerDeckBay + topo.ExtPerEastCol,
             MaxTrunkItemRatePerSecond: topo.MaxTrunkItemRatePerSecond,
@@ -184,6 +233,48 @@ internal static partial class SidePickupBusPlacer
             ConsumerMirrorRecipeId: topo.Consumer.MirrorRecipe.Id,
             ConsumerMachineId: topo.Consumer.MachineDef.Id,
             Chain0FinalRecipeId: topo.Chain0.FinalAlloc.RecipeId,
+            Chain1FinalRecipeId: topo.Chain1.FinalAlloc.RecipeId,
+            Chain1PreRecipeId: topo.Chain1.PreAlloc?.RecipeId,
+            Chain0ExtractorRecipeIds: topo.Chain0.Extractors.Select(e => e.Alloc.RecipeId).ToArray(),
+            Chain1ExtractorRecipeIds: topo.Chain1.Extractors.Select(e => e.Alloc.RecipeId).ToArray(),
+            Strategy: compactCorridor ? "compact_corridor" : "single",
+            Chain0PreRecipeId: topo.Chain0.PreAlloc?.RecipeId);
+    }
+
+    /// <summary>
+    /// Sonda genericamente se o plano contínuo forma um barramento duplo seguido por um estágio
+    /// terminal de pós-processamento com 1 entrada em buffer.
+    /// </summary>
+    internal static PostBusTopologyProbe? TryProbePostConsumerTopology(
+        FactoryCatalog catalog,
+        ProductionPlan probePlan,
+        BuildSpace buildSpace,
+        GameRuleset ruleset,
+        RoutingOptions routingOptions,
+        IReadOnlySet<string>? allowedRecipeIds = null)
+    {
+        bool multiRegion = buildSpace.AllowedRegions.Count > 1;
+        BoundingBox3D? plotOverride = null;
+        if (multiRegion && TryDetectDenseLShape(buildSpace) is { } shape)
+            plotOverride = new BoundingBox3D(shape.Bar.Min, shape.Wing.Size);
+        else if (multiRegion)
+            plotOverride = buildSpace.AllowedRegions[0];
+
+        var topo = TryAnalyzeTopology(catalog, probePlan, buildSpace, ruleset, routingOptions,
+            allowedRecipeIds, enforcePlanCounts: false, plotOverride: plotOverride,
+            allowMultiRegion: multiRegion, compactCorridor: false, allowPostConsumer: true);
+        if (topo?.PostConsumer is not { } post) return null;
+
+        return new PostBusTopologyProbe(
+            ConsumerPrimaryRecipeId: topo.Consumer.PrimaryRecipe.Id,
+            ConsumerMirrorRecipeId: topo.Consumer.MirrorRecipe.Id,
+            ConsumerMachineId: topo.Consumer.MachineDef.Id,
+            PostConsumerRecipeId: post.Alloc.RecipeId,
+            PostConsumerMachineId: post.MachineDef.Id,
+            PostInputItemId: post.InputItemId,
+            PostOutputItemId: post.OutputItemId,
+            Chain0FinalRecipeId: topo.Chain0.FinalAlloc.RecipeId,
+            Chain0PreRecipeId: topo.Chain0.PreAlloc?.RecipeId,
             Chain1FinalRecipeId: topo.Chain1.FinalAlloc.RecipeId,
             Chain1PreRecipeId: topo.Chain1.PreAlloc?.RecipeId,
             Chain0ExtractorRecipeIds: topo.Chain0.Extractors.Select(e => e.Alloc.RecipeId).ToArray(),
@@ -199,7 +290,9 @@ internal static partial class SidePickupBusPlacer
         IReadOnlySet<string>? allowedRecipeIds,
         bool enforcePlanCounts,
         BoundingBox3D? plotOverride = null,
-        bool allowMultiRegion = false)
+        bool allowMultiRegion = false,
+        bool compactCorridor = false,
+        bool allowPostConsumer = false)
     {
         if (!ruleset.Is3D || !ruleset.SupportsFreefall ||
             ruleset is Voxel3DRuleset { RequireGroundOrSupport: true })
@@ -219,20 +312,22 @@ internal static partial class SidePickupBusPlacer
             return null;
 
         var pieces = routingOptions.TransportPieces ?? catalog.TransportPieces.Values.ToArray();
-        var tap = pieces.FirstOrDefault(p => p.TakeUnitsPerVolume > 0 && p.Connections is { Outputs.Count: > 0 });
+        var tap = pieces.FirstOrDefault(p => p.TakeUnitsPerVolume > 0 && p.Connections is { Outputs.Count: > 0 } &&
+            (!compactCorridor || (SpanAlong(p.SweptLocalCells, axisX: true) == 2 && p.SweptLocalCells.Max(c => c.Y) == 1)));
         var flatBelt = pieces
             .Where(p => p.IsFlatHorizontal && !p.IsTeleporter && p.TakeUnitsPerVolume == 0 && p.StackSize == 1 &&
-                        p.Connections is { Outputs.Count: > 0 } && p.BeltInputs.Count > 0)
+                        p.Connections is { Outputs.Count: > 0 } && p.BeltInputs.Count > 0 &&
+                        (!compactCorridor || SpanAlong(p.SweptLocalCells, axisX: false) == 2))
             .OrderBy(p => p.SweptLocalCells.Count)
             .FirstOrDefault();
         var descRelay = pieces
             .Where(p => !p.IsFlatHorizontal && !p.IsTeleporter && !p.IsJunctionOnly &&
                         p.TakeUnitsPerVolume == 0 && p.StackSize == 1 &&
-                        p.Connections is { Outputs.Count: > 0 } && p.BeltInputs.Count > 0 &&
+                        p.Connections is { Outputs.Count: > 0 } && (p.BeltInputs.Count > 0 || p.Connections.InputPorts?.Count > 0) &&
                         p.Connections.Outputs.All(o => !o.Face.IsVertical() && o.Cell.Y == 0))
             .OrderBy(p => p.SweptLocalCells.Count)
             .FirstOrDefault();
-        if (tap is null || flatBelt is null || descRelay is null)
+        if (tap is null || flatBelt is null || (descRelay is null && !compactCorridor))
             return null;
 
         var stackPacer = pieces
@@ -247,7 +342,7 @@ internal static partial class SidePickupBusPlacer
         int stackH = stackPacer is null ? 0
             : stackPacer.SweptLocalCells.Max(c => c.Y) - stackPacer.SweptLocalCells.Min(c => c.Y) + 1;
 
-        var consumer = FindConsumerProfile(catalog, plan, allowedRecipeIds, enforcePlanCounts);
+        var consumer = FindConsumerProfile(catalog, plan, allowedRecipeIds, enforcePlanCounts, allowPostConsumer, out var postConsumer);
         if (consumer is null) return null;
 
         var chains = BuildInputChains(catalog, plan, consumer, enforcePlanCounts);
@@ -263,14 +358,15 @@ internal static partial class SidePickupBusPlacer
             (chain0, chain1) = (chain1, chain0);
         }
 
-        // Apenas a cadeia superior (chain1) possui ponte aérea para pré-processador (pre1);
-        // cadeias com dois pré-processadores (ex.: 2 estágios + 2 estágios) são recusadas.
-        if (chain0.PreAlloc is not null) return null;
-
+        // Permite tanto cadeias 1+2 estágios quanto 2+2 estágios (pre0 na ponte Norte e pre1 na ponte Sul).
         // Garante que as receitas intermediárias das duas cadeias sejam distintas.
         if (string.Equals(chain0.FinalAlloc.RecipeId, chain1.FinalAlloc.RecipeId, StringComparison.OrdinalIgnoreCase) ||
             (chain1.PreAlloc is not null &&
-             string.Equals(chain0.FinalAlloc.RecipeId, chain1.PreAlloc.RecipeId, StringComparison.OrdinalIgnoreCase)))
+             string.Equals(chain0.FinalAlloc.RecipeId, chain1.PreAlloc.RecipeId, StringComparison.OrdinalIgnoreCase)) ||
+            (chain0.PreAlloc is not null &&
+             (string.Equals(chain0.PreAlloc.RecipeId, chain1.FinalAlloc.RecipeId, StringComparison.OrdinalIgnoreCase) ||
+              (chain1.PreAlloc is not null &&
+               string.Equals(chain0.PreAlloc.RecipeId, chain1.PreAlloc.RecipeId, StringComparison.OrdinalIgnoreCase)))))
             return null;
 
         // Exige que 100% das alocações ativas do plano estejam cobertas pela topologia do barramento
@@ -282,7 +378,9 @@ internal static partial class SidePickupBusPlacer
             chain0.FinalAlloc.RecipeId,
             chain1.FinalAlloc.RecipeId
         };
+        if (chain0.PreAlloc is not null) accountedRecipes.Add(chain0.PreAlloc.RecipeId);
         if (chain1.PreAlloc is not null) accountedRecipes.Add(chain1.PreAlloc.RecipeId);
+        if (postConsumer is not null) accountedRecipes.Add(postConsumer.Alloc.RecipeId);
         foreach (var (extAlloc, _) in chain0.Extractors) accountedRecipes.Add(extAlloc.RecipeId);
         foreach (var (extAlloc, _) in chain1.Extractors) accountedRecipes.Add(extAlloc.RecipeId);
         if (plan.Allocations.Any(a => a.RoundedMachines > 0 && !accountedRecipes.Contains(a.RecipeId)))
@@ -302,25 +400,31 @@ internal static partial class SidePickupBusPlacer
         int sellDepth = System.Math.Min(sellTemplate.UnrotatedSize.X, sellTemplate.UnrotatedSize.Z);
         int sellHeight = sellTemplate.UnrotatedSize.Y;
 
-        int dC = consumer.MachineDef.Size.X;
-        int wC = consumer.MachineDef.Size.Z;
-        int hC = consumer.MachineDef.Size.Y;
-        if (dC != wC) return null; // Layout simétrico com rotações 1 e 3 requer base quadrada.
+        var rotCons = GridTransform.RotateSizeY(consumer.MachineDef.Size, 1);
+        int dC = rotCons.X;
+        int wC = rotCons.Z;
+        int hC = rotCons.Y;
+        if (dC < sellTemplate.UnrotatedSize.X) return null;
 
         // Usa o menor relé plano possível (tap + esteira curta) para minimizar a latência de retirada lateral,
         // mantendo folga suficiente para a rampa descendente na cauda do tronco elevado.
         int tapLen = SpanAlong(tap.SweptLocalCells, axisX: true);
         int shortRelayLen = SpanAlong(flatBelt.SweptLocalCells, axisX: true);
-        int descRelayLen = SpanAlong(descRelay.SweptLocalCells, axisX: true);
+        int descRelayLen = descRelay is null ? 0 : SpanAlong(descRelay.SweptLocalCells, axisX: true);
         int corrDepth = System.Math.Max(tapLen + shortRelayLen, descRelayLen);
         int beltWidth = SpanAlong(flatBelt.SweptLocalCells, axisX: false);
-        int totalZ = 2 * sellDepth + 2 * wC + 2 * corrDepth + beltWidth;
+        // O encaixe alternado exige dois buffers nos cantos e espaço para curvas de uma esteira de largura dupla.
+        if (compactCorridor && (shortRelayLen != 1 || dC < 3 * beltWidth))
+            return null;
+        int gap = compactCorridor ? 2 * tapLen + 1 : 2 * corrDepth + beltWidth;
+        int totalZ = 2 * sellDepth + 2 * wC + gap;
         if (totalZ > plot.Size.Z) return null;
 
         int cols = plot.Size.X / dC;
         if (cols < 2) return null;
         int groundCap = cols * 2;
-        if (enforcePlanCounts && (consumer.TotalCount < groundCap || consumer.TotalCount > groundCap + 1))
+        if (enforcePlanCounts && (consumer.TotalCount < groundCap ||
+            consumer.TotalCount > groundCap + (compactCorridor ? 0 : 1)))
             return null;
 
         var extSampleDef = chain0.Extractors.Concat(chain1.Extractors).Select(e => e.Def).FirstOrDefault();
@@ -334,7 +438,8 @@ internal static partial class SidePickupBusPlacer
         if (deckCount < 2) return null;
 
         int bayWidth = 2 * extW + beltWidth;
-        int bays = plot.Size.X / bayWidth;
+        // Reserve a faixa de serviço antes de contar as baías, inclusive em larguras divisíveis pela baía.
+        int bays = (plot.Size.X - dC) / bayWidth;
         int eastBayX = plot.Min.X + bays * bayWidth;
         int eastBayW = plot.MaxExclusive.X - eastBayX;
         if (bays < 1 || eastBayW < dC) return null;
@@ -364,7 +469,6 @@ internal static partial class SidePickupBusPlacer
         return new BusTopology(
             Tap: tap,
             FlatBelt: flatBelt,
-            DescRelay: descRelay,
             StackPacer: stackPacer,
             StackLen: stackLen,
             StackW: stackW,
@@ -398,7 +502,8 @@ internal static partial class SidePickupBusPlacer
             RowsPerBay: rowsPerBay,
             ExtPerDeckBay: extPerDeckBay,
             ExtPerEastCol: extPerEastCol,
-            MaxTrunkItemRatePerSecond: maxTrunkRate);
+            MaxTrunkItemRatePerSecond: maxTrunkRate,
+            PostConsumer: postConsumer);
     }
 
     /// <summary>
@@ -413,10 +518,12 @@ internal static partial class SidePickupBusPlacer
         GameRuleset ruleset,
         PlacementOptions placementOptions,
         RoutingOptions routingOptions,
-        IReadOnlySet<string>? allowedRecipeIds = null)
+        IReadOnlySet<string>? allowedRecipeIds = null,
+        bool compactCorridor = false)
     {
         var topo = TryAnalyzeTopology(catalog, plan, buildSpace, ruleset, routingOptions,
-            allowedRecipeIds, enforcePlanCounts: true, plotOverride: null, allowMultiRegion: false);
+            allowedRecipeIds, enforcePlanCounts: true, plotOverride: null, allowMultiRegion: false,
+            compactCorridor: compactCorridor);
         if (topo is null) return null;
 
         var tap = topo.Tap;
@@ -497,17 +604,50 @@ internal static partial class SidePickupBusPlacer
             return true;
         }
 
+        int groundY = plot.Min.Y;
+        int deck1Y = groundY + hC;
+        int deck2Y = deck1Y + extH;
+        var final0Size = GridTransform.RotateSizeY(chain0.FinalDef.Size, 1);
+        var final1Size = GridTransform.RotateSizeY(chain1.FinalDef.Size, 1);
+        bool stackFinalsVertically = deck1Y + final0Size.Y + final1Size.Y <= deck2Y;
+
         int northPad = (plot.Size.Z - totalZ) / 2;
+        if (compactCorridor && !stackFinalsVertically)
+        {
+            // No corredor compacto com processadores finais altos lado a lado no mesmo deck,
+            // desloca as fileiras para Sul o suficiente para acomodar final0 + final1 (e folga de curva).
+            int final1YPreview = deck2Y - final1Size.Y;
+            int wantedPacerGap = stackPacer is not null && stackW == beltWidth && final1YPreview + stackH <= deck2Y
+                ? stackLen + 1
+                : 0;
+            int compactDepth = 2 * tapLen + 1;
+            int upperSpineOffset = cols % 2 == 0 ? compactDepth - 2 : 0;
+            int minNorthPad = final0Size.Z + final1Size.Z + wantedPacerGap - (sellDepth + wC + upperSpineOffset);
+            int maxNorthPad = plot.Size.Z - totalZ;
+            if (chain1.PreDef is not null && chain1.PreDef.Size.Z > sellDepth)
+                maxNorthPad = System.Math.Min(maxNorthPad, plot.Size.Z - totalZ + sellDepth - chain1.PreDef.Size.Z);
+            if (minNorthPad > northPad && minNorthPad <= maxNorthPad)
+                northPad = System.Math.Min(maxNorthPad, minNorthPad + beltWidth);
+        }
+
         int rowNZ = plot.Min.Z + northPad + sellDepth;
         int spineZMin = rowNZ + wC + corrDepth;
         int spineZMax = spineZMin + beltWidth - 1;
         int rowSZ = spineZMax + 1 + corrDepth;
-        int groundY = plot.Min.Y;
-        int deck1Y = groundY + hC;
-        int deck2Y = deck1Y + extH;
+        CompactSidePickupCorridor? compact = null;
+        if (compactCorridor)
+        {
+            int corridorNorth = rowNZ + wC;
+            compact = new CompactSidePickupCorridor(plot.Min.X, corridorNorth, cols, dC, 2 * tapLen + 1);
+            rowSZ = corridorNorth + compact.Depth;
+            spineZMin = compact.LowerStartZ(plot.MaxExclusive.X - 1);
+            spineZMax = spineZMin + beltWidth - 1;
+        }
+        int upperSpineZMin = compact?.UpperStartZ ?? spineZMin;
+        int upperDropX = compact is null ? eastBayX : plot.MaxExclusive.X - 1;
         int sellOffsetX = (dC - sellTemplate.UnrotatedSize.X) / 2;
 
-        MachineInstance? s0 = null, overflowConsumer = null;
+        MachineInstance? s0 = null, n0 = null, overflowConsumer = null;
         var consumerCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
 
         int NextConsumerIndex(string recipeId)
@@ -521,11 +661,12 @@ internal static partial class SidePickupBusPlacer
         for (int c = 0; c < cols; c++)
         {
             int x = plot.Min.X + c * dC;
-            var rec = recA;
+            var rec = compact is not null && c % 2 != 0 ? recB : recA;
             var inst = new MachineInstance($"{rec.Id}#{NextConsumerIndex(rec.Id)}", consumer.MachineDef,
                 new GridCoord3D(x, groundY, rowNZ), 3, rec.Id);
             if (!TryAddMachine(inst, rec.Id)) return null;
             if (!TryAddDirectSellZone(inst, new GridCoord3D(x + sellOffsetX, groundY, rowNZ - sellDepth))) return null;
+            if (c == 0) n0 = inst;
         }
 
         // Fileira Sul (rot=1, aponta para Sul -> SellZone em Z=plotMaxZ-sellDepth..plotMaxZ-1).
@@ -533,7 +674,7 @@ internal static partial class SidePickupBusPlacer
         for (int c = 0; c < cols; c++)
         {
             int x = plot.Min.X + c * dC;
-            var rec = c == 0 ? recA : recB;
+            var rec = (compact is null ? c == 0 : c % 2 == 0) ? recA : recB;
             var inst = new MachineInstance($"{rec.Id}#{NextConsumerIndex(rec.Id)}", consumer.MachineDef,
                 new GridCoord3D(x, groundY, rowSZ), 1, rec.Id);
             if (!TryAddMachine(inst, rec.Id)) return null;
@@ -557,26 +698,48 @@ internal static partial class SidePickupBusPlacer
             if (!TryAddMachine(pre1, chain1.PreAlloc.RecipeId)) return null;
         }
 
-        // Processador final do Item0 (Tronco Y=0) em East Bay Deck 1, apontando para Sul.
-        var final0Size = GridTransform.RotateSizeY(chain0.FinalDef.Size, 1);
-        int final0Z = deck1Y >= groundY + hC ? plot.Min.Z + 2 : plot.Min.Z;
-        if (final0Size.X > eastBayW || final0Z + final0Size.Z > spineZMin) return null;
-        var final0 = new MachineInstance($"{chain0.FinalAlloc.RecipeId}#1", chain0.FinalDef,
-            new GridCoord3D(eastBayX, deck1Y, final0Z), 1, chain0.FinalAlloc.RecipeId);
-        if (!TryAddMachine(final0, chain0.FinalAlloc.RecipeId)) return null;
+        // Quando a cadeia inferior também tem pré-processador (2+2 estágios), posiciona pre0 na ponte aérea Norte.
+        MachineInstance? pre0 = null;
+        if (chain0.PreAlloc is not null && chain0.PreDef is not null)
+        {
+            int pre0Y = System.Math.Max(groundY + sellHeight, deck1Y - chain0.PreDef.Size.Y);
+            int pre0Z = plot.Min.Z;
+            int pre0X = eastBayX - beltWidth - chain0.PreDef.Size.X;
+            if (pre0Y + chain0.PreDef.Size.Y > deck1Y || chain0.PreDef.Size.Z > sellDepth)
+                pre0X = eastBayX;
+            pre0 = new MachineInstance($"{chain0.PreAlloc.RecipeId}#1", chain0.PreDef,
+                new GridCoord3D(pre0X, pre0Y, pre0Z), 0, chain0.PreAlloc.RecipeId);
+            if (!TryAddMachine(pre0, chain0.PreAlloc.RecipeId)) return null;
+        }
 
-        // Processador final do Item1 (Tronco Y=2) empilhado em East Bay Deck 1 (deixando X=eastBayX..eastBayX+1 livre em Y=8).
-        var final1Size = GridTransform.RotateSizeY(chain1.FinalDef.Size, 1);
+        // Processadores finais em East Bay Deck 1, apontando para Sul.
+        // Quando a soma das alturas cabe no pé-direito do Deck 1, mantém empilhamento vertical idêntico.
+        // Quando excede (ex.: cadeia 2+2 com processadores altos), escalona final0 em Z=plot.Min.Z e encosta final1 no teto do Deck 1.
+        int final0X = stackFinalsVertically
+            ? eastBayX
+            : (final0Size.X < eastBayW ? plot.MaxExclusive.X - final0Size.X : eastBayX);
+        int final0Z = stackFinalsVertically
+            ? (deck1Y >= groundY + hC ? plot.Min.Z + 2 : plot.Min.Z)
+            : plot.Min.Z;
+        if (final0X + final0Size.X > plot.MaxExclusive.X || final0Z + final0Size.Z > spineZMin) return null;
+
         int final1X = plot.MaxExclusive.X - final1Size.X;
-        int final1Y = deck1Y + final0Size.Y;
+        int final1Y = stackFinalsVertically ? deck1Y + final0Size.Y : deck2Y - final1Size.Y;
         int final1PacerGap = stackPacer is not null && stackW == beltWidth &&
                              final1Y + stackH <= deck2Y &&
-                             spineZMin - final1Size.Z - (stackLen + 1) >= plot.Min.Z
+                             upperSpineZMin - final1Size.Z - (stackLen + 1) >= plot.Min.Z
             ? stackLen + 1
             : 0;
-        int final1Z = spineZMin - final1Size.Z - final1PacerGap;
-        if (final1X < eastBayX + beltWidth || final1Y + final1Size.Y > deck2Y || final1Z < plot.Min.Z)
+        int final1Z = upperSpineZMin - final1Size.Z - final1PacerGap;
+        if (final1X < eastBayX + beltWidth || final1Y < deck1Y || final1Y + final1Size.Y > deck2Y || final1Z < plot.Min.Z)
             return null;
+        if (!stackFinalsVertically && final0Z + final0Size.Z > final1Z)
+            return null;
+
+        var final0 = new MachineInstance($"{chain0.FinalAlloc.RecipeId}#1", chain0.FinalDef,
+            new GridCoord3D(final0X, deck1Y, final0Z), 1, chain0.FinalAlloc.RecipeId);
+        if (!TryAddMachine(final0, chain0.FinalAlloc.RecipeId)) return null;
+
         var final1 = new MachineInstance($"{chain1.FinalAlloc.RecipeId}#1", chain1.FinalDef,
             new GridCoord3D(final1X, final1Y, final1Z), 1, chain1.FinalAlloc.RecipeId);
         if (!TryAddMachine(final1, chain1.FinalAlloc.RecipeId)) return null;
@@ -645,91 +808,8 @@ internal static partial class SidePickupBusPlacer
         if (!PlaceInBays(deck1Y, extQueue0, ref placedExt0)) return null;
         if (!PlaceInBays(deck2Y, extQueue1, ref placedExt1)) return null;
 
-        // Coluna Leste em Deck 2 (Y=9..13, rot=2 aponta para Oeste caindo dy=1 na faixa livre X=eastBayX..eastBayX+1, Y=8).
-        // Posiciona primeiro os extratores da cadeia 0 (acima do processador Norte) e depois os da cadeia 1 (acima da ponte Sul)
-        // para evitar cruzamento entre as descidas na faixa livre X=eastBayX..eastBayX+1.
-        int eastColX = plot.MaxExclusive.X - extW;
-        for (int r = 0; r < rowsPerBay && (extQueue0.Count > 0 || extQueue1.Count > 0); r++)
-        {
-            int rz = plot.Min.Z + r * extD;
-            if (extQueue0.Count > 0)
-            {
-                var item = extQueue0.Dequeue();
-                placedExt0++;
-                if (!TryAddMachine(new MachineInstance($"{item.RecipeId}#{placedExt0}", item.Def,
-                        new GridCoord3D(eastColX, deck2Y, rz), 2, item.RecipeId), item.RecipeId))
-                    return null;
-            }
-            else
-            {
-                var item = extQueue1.Dequeue();
-                placedExt1++;
-                if (!TryAddMachine(new MachineInstance($"{item.RecipeId}#{placedExt1}", item.Def,
-                        new GridCoord3D(eastColX, deck2Y, rz), 2, item.RecipeId), item.RecipeId))
-                    return null;
-            }
-        }
-        if (extQueue0.Count > 0 || extQueue1.Count > 0) return null;
-
-        if (s0 is null) return null;
-
-        // Localiza exatamente as portas de buffer da máquina-cauda compartilhada (S0).
-        var tail0Ports = GetBufferPorts(s0, item0, recA);
-        var tail1Ports = GetBufferPorts(s0, item1, recA);
-        if (tail0Ports.Length == 0 || tail1Ports.Length == 0) return null;
-
-        string tail0Buf = s0.Definition.InputPaths[tail0Ports[0].Definition.Id].BufferId!;
-        string tail1Buf = s0.Definition.InputPaths[tail1Ports[0].Definition.Id].BufferId!;
-
-        var trunk0 = new SidePickupTrunkSpec(
-            ItemId: item0,
-            SourceRecipeId: chain0.FinalAlloc.RecipeId,
-            Producer: final0,
-            SpineY: groundY,
-            SpineZMin: spineZMin,
-            SpineZMax: spineZMax,
-            DropColumnX: plot.MaxExclusive.X - 1,
-            SpineStartX: plot.MaxExclusive.X - 1,
-            SpineEndX: plot.Min.X + beltWidth,
-            SpineHeading: Direction3D.West,
-            TailMachine: s0,
-            TailBufferId: tail0Buf,
-            TailPorts: tail0Ports,
-            TailOnNorthRow: false,
-            OverflowConsumer: overflowConsumer,
-            OverflowBeltX: useElevatedStraightOverflow ? eastBayX + 1 : plot.MaxExclusive.X - 2,
-            OverflowBeltHeading: Direction3D.East,
-            UpperDropY: deck1Y,
-            UpperDropX: plot.MaxExclusive.X - 1,
-            UpperDropOnEast: true,
-            HighStageProducerDropStart: null,
-            HighStageProducerDropHeading: null);
-
-        var trunk1 = new SidePickupTrunkSpec(
-            ItemId: item1,
-            SourceRecipeId: chain1.FinalAlloc.RecipeId,
-            Producer: final1,
-            SpineY: groundY + 2,
-            SpineZMin: spineZMin,
-            SpineZMax: spineZMax,
-            DropColumnX: eastBayX,
-            SpineStartX: eastBayX,
-            SpineEndX: plot.Min.X + 1,
-            SpineHeading: Direction3D.West,
-            TailMachine: s0,
-            TailBufferId: tail1Buf,
-            TailPorts: tail1Ports,
-            TailOnNorthRow: false,
-            OverflowConsumer: overflowConsumer,
-            OverflowBeltX: useElevatedStraightOverflow ? plot.MaxExclusive.X - 2 : eastBayX + 1,
-            OverflowBeltHeading: Direction3D.West,
-            UpperDropY: deck1Y,
-            UpperDropX: eastBayX,
-            UpperDropOnEast: false,
-            HighStageProducerDropStart: new GridCoord3D(eastBayX + 2, final1Y, spineZMin),
-            HighStageProducerDropHeading: Direction3D.West);
-
-        // Zonas reservadas mínimas durante a coleta de minérios para manter livres apenas as faixas reais dos troncos e retiradas laterais.
+        // Zonas reservadas mínimas durante a coleta de minérios e para impedir que minas extras
+        // invadam as faixas reais dos troncos, retiradas laterais ou portas dos processadores.
         int tapH = tap.SweptLocalCells.Max(c => c.Y) - tap.SweptLocalCells.Min(c => c.Y) + 1;
         int final0ExitLen = spineZMin - (final0Z + final0Size.Z);
         int final0ExitH = stackPacer is not null && stackW == beltWidth &&
@@ -745,7 +825,7 @@ internal static partial class SidePickupBusPlacer
             new(new GridCoord3D(eastBayX, deck1Y, spineZMin),
                 new GridCoord3D(eastBayW, 1, beltWidth)),
             // Saída do estágio elevado final1 em Y=final1Y (altura 1 apenas).
-            new(new GridCoord3D(eastBayX + 1, final1Y, spineZMin),
+            new(new GridCoord3D(eastBayX + 1, final1Y, upperSpineZMin),
                 new GridCoord3D(eastBayW - 1, 1, beltWidth))
         };
         int final0ExitStartZ = final0Z + final0Size.Z;
@@ -776,19 +856,19 @@ internal static partial class SidePickupBusPlacer
         }
         if (!useElevatedStraightOverflow && final1Y > deck1Y + 1)
         {
-            // Poço vertical único de queda do tronco superior entre final1Y e deck1Y.
+            // Poço vertical único de queda do tronco superior entre final1Y (inclusivo) e deck1Y + 1.
             reserved.Add(new BoundingBox3D(
-                new GridCoord3D(eastBayX + 1, deck1Y + 1, spineZMax),
-                new GridCoord3D(1, final1Y - deck1Y - 1, 1)));
+                new GridCoord3D(upperDropX, deck1Y + 1, upperSpineZMin),
+                new GridCoord3D(1, final1Y - deck1Y, beltWidth)));
         }
         if (hasOverflow)
         {
             if (useElevatedStraightOverflow)
             {
-                // Desvio de 1 célula para Oeste em Z=12..13 (X=eastBayX+1..final0OutMinX) mantendo X=eastBayX livre para a queda de trunk1.
+                // Desvio para Oeste em Z=spineZMin-2..spineZMin-1 cobrindo ambas as faixas de saída de final0.
                 reserved.Add(new BoundingBox3D(
                     new GridCoord3D(eastBayX + 1, deck1Y, spineZMin - 2),
-                    new GridCoord3D(final0OutMinX - eastBayX, 1, 2)));
+                    new GridCoord3D(final0OutMinX + beltWidth - 1 - eastBayX, 1, 2)));
                 // Saída elevada do empilhador (Y=final1Y+1) seguindo para Leste até a queda sobre Y=final1Y.
                 reserved.Add(new BoundingBox3D(
                     new GridCoord3D(final1OutMinX, final1Y + 1, spineZMin),
@@ -816,6 +896,194 @@ internal static partial class SidePickupBusPlacer
                     new GridCoord3D(beltWidth, tapH, ovCorrDepth)));
             }
         }
+
+        // Protege as células imediatamente adjacentes às portas de entrada e saída dos processadores
+        // para que minas extras na faixa Leste não bloqueiem o acoplamento do barramento.
+        var processorPortGuards = new HashSet<GridCoord3D>();
+        foreach (var proc in new[] { pre0, pre1, final0, final1 })
+        {
+            if (proc is null) continue;
+            foreach (var port in proc.GetExternalPorts())
+            {
+                var cell = port.ExternalNeighborCell;
+                if (plot.Contains(cell))
+                    processorPortGuards.Add(cell);
+            }
+        }
+
+        var eastExitClearances = new HashSet<GridCoord3D>();
+        var eastRowUsed = new bool[rowsPerBay];
+        int exitClearanceLength = SpanAlong(flatBelt.SweptLocalCells, axisX: true) + beltWidth - 1;
+        if (!PlaceEastExtras(extQueue0, pre0 ?? final0, ref placedExt0, preferSouthRows: false) ||
+            !PlaceEastExtras(extQueue1, pre1 ?? final1, ref placedExt1, preferSouthRows: true))
+            return null;
+
+        bool IsExitCellFree(GridCoord3D cell) =>
+            plot.Contains(cell) && layout.Space.Contains(cell) &&
+            !layout.IsCellOccupied(cell) && !eastExitClearances.Contains(cell) &&
+            !reserved.Any(b => b.Contains(cell)) && !processorPortGuards.Contains(cell);
+
+        bool PlaceEastExtras(Queue<(string RecipeId, MachineDef Def)> queue, MachineInstance processor, ref int count, bool preferSouthRows)
+        {
+            var inputCells = processor.GetExternalPorts().Where(port => port.Definition.Direction != PortDirection.Output)
+                .Select(port => port.ExternalNeighborCell).Distinct().ToArray();
+            var rowOrder = preferSouthRows
+                ? Enumerable.Range(0, rowsPerBay).Reverse().ToArray()
+                : Enumerable.Range(0, rowsPerBay).ToArray();
+            while (queue.TryDequeue(out var item))
+            {
+                count++;
+                bool placed = false;
+
+                // Passo A: empacota a coluna Leste exclusivamente no deck superior (deck2Y),
+                // mantendo o corredor de serviço do Deck 1 totalmente livre e preservando a queda para Oeste.
+                foreach (int r in rowOrder)
+                {
+                    if (eastRowUsed[r]) continue;
+                    int rz = plot.Min.Z + r * extD;
+                    for (int rotation = 0; rotation < 4 && !placed; rotation++)
+                    {
+                        var size = GridTransform.RotateSizeY(item.Def.Size, rotation);
+                        var origin = new GridCoord3D(plot.MaxExclusive.X - size.X, deck2Y, rz);
+                        if (origin.X < eastBayX) continue;
+                        var mine = new MachineInstance($"{item.RecipeId}#{count}", item.Def, origin, rotation, item.RecipeId);
+                        if (!plot.Contains(mine.Bounds) ||
+                            eastExitClearances.Any(mine.Bounds.Contains) ||
+                            reserved.Any(mine.Bounds.Intersects) ||
+                            processorPortGuards.Any(mine.Bounds.Contains) ||
+                            !IsValidPlaceable(mine, layout))
+                            continue;
+
+                        foreach (var output in mine.GetExternalPorts().Where(port =>
+                                     port.Definition.Direction != PortDirection.Input && port.WorldFace == Direction3D.West))
+                        {
+                            var exitCell = output.ExternalNeighborCell;
+                            if (!IsExitCellFree(exitCell)) continue;
+                            var below = exitCell.Step(Direction3D.Down);
+                            bool hasHorizontalRoom = IsExitCellFree(exitCell.Step(Direction3D.West));
+                            bool hasCanyonDrop = plot.Contains(below) && layout.Space.Contains(below) &&
+                                !layout.IsCellOccupied(below) && !reserved.Any(b => b.Contains(below));
+                            if (!hasHorizontalRoom && !hasCanyonDrop) continue;
+
+                            if (!TryAddMachine(mine, item.RecipeId)) return false;
+                            eastRowUsed[r] = true;
+                            eastExitClearances.Add(exitCell);
+                            OptimizationRunContext.Log($"BUS_EXTRA {item.RecipeId} {mine.Origin} saída={exitCell}");
+                            placed = true;
+                            break;
+                        }
+                    }
+                    if (placed) break;
+                }
+                if (placed) continue;
+
+                // Passo B: alternativa genérica restrita ao deck superior (nunca ocupa deck1Y).
+                var candidates = new List<(MachineInstance Machine, GridCoord3D[] Exit, int Distance)>();
+                for (int rotation = 0; rotation < 4; rotation++)
+                {
+                    var size = GridTransform.RotateSizeY(item.Def.Size, rotation);
+                    for (int z = plot.Min.Z; z + size.Z <= plot.MaxExclusive.Z; z++)
+                    {
+                        var origin = new GridCoord3D(plot.MaxExclusive.X - size.X, deck2Y, z);
+                        if (origin.X < eastBayX) continue;
+                        var mine = new MachineInstance($"{item.RecipeId}#{count}", item.Def, origin, rotation, item.RecipeId);
+                        if (eastExitClearances.Any(mine.Bounds.Contains) ||
+                            reserved.Any(mine.Bounds.Intersects) ||
+                            processorPortGuards.Any(mine.Bounds.Contains) ||
+                            !IsValidPlaceable(mine, layout))
+                            continue;
+
+                        foreach (var output in mine.GetExternalPorts().Where(port => port.Definition.Direction != PortDirection.Input))
+                        {
+                            // Deixe espaço para o primeiro trecho antes de encaixar outra mina.
+                            var clearance = Enumerable.Range(1, exitClearanceLength)
+                                .Select(step => output.WorldCell.Step(output.WorldFace, step))
+                                .TakeWhile(IsExitCellFree)
+                                .ToArray();
+                            if (clearance.Length == 0) continue;
+                            int distance = inputCells.Select(cell => cell.ManhattanDistanceTo(clearance[^1]))
+                                .DefaultIfEmpty(int.MaxValue).Min();
+                            candidates.Add((mine, clearance, distance));
+                        }
+                    }
+                }
+
+                var chosen = candidates.OrderByDescending(candidate => candidate.Exit.Length)
+                    .ThenBy(candidate => candidate.Distance).FirstOrDefault();
+                if (chosen.Machine is null || !TryAddMachine(chosen.Machine, item.RecipeId)) return false;
+                for (int r = 0; r < rowsPerBay; r++)
+                {
+                    int rowStart = plot.Min.Z + r * extD;
+                    int rowEnd = rowStart + extD;
+                    if (rowStart < chosen.Machine.Bounds.MaxExclusive.Z && rowEnd > chosen.Machine.Bounds.Min.Z)
+                        eastRowUsed[r] = true;
+                }
+                eastExitClearances.UnionWith(chosen.Exit);
+                OptimizationRunContext.Log($"BUS_EXTRA {item.RecipeId} {chosen.Machine.Origin} saída={chosen.Exit[0]}");
+            }
+            return true;
+        }
+
+        if (s0 is null || n0 is null) return null;
+
+        // Localiza exatamente as portas de buffer da máquina-cauda compartilhada (S0).
+        var tail0Ports = GetBufferPorts(s0, item0, recA);
+        var upperTail = compact is null ? s0 : n0;
+        var tail1Ports = GetBufferPorts(upperTail, item1, recA);
+        if (tail0Ports.Length == 0 || tail1Ports.Length == 0) return null;
+
+        string tail0Buf = s0.Definition.InputPaths[tail0Ports[0].Definition.Id].BufferId!;
+        string tail1Buf = upperTail.Definition.InputPaths[tail1Ports[0].Definition.Id].BufferId!;
+
+        var trunk0 = new SidePickupTrunkSpec(
+            ItemId: item0,
+            SourceRecipeId: chain0.FinalAlloc.RecipeId,
+            Producer: final0,
+            SpineY: groundY,
+            SpineZMin: spineZMin,
+            SpineZMax: spineZMax,
+            DropColumnX: plot.MaxExclusive.X - 1,
+            SpineStartX: plot.MaxExclusive.X - 1,
+            SpineEndX: plot.Min.X + beltWidth,
+            SpineHeading: Direction3D.West,
+            TailMachine: s0,
+            TailBufferId: tail0Buf,
+            TailPorts: tail0Ports,
+            TailOnNorthRow: false,
+            OverflowConsumer: overflowConsumer,
+            OverflowBeltX: useElevatedStraightOverflow ? eastBayX + 1 : plot.MaxExclusive.X - 2,
+            OverflowBeltHeading: Direction3D.East,
+            UpperDropY: deck1Y,
+            UpperDropX: plot.MaxExclusive.X - 1,
+            UpperDropOnEast: true,
+            HighStageProducerDropStart: null,
+            HighStageProducerDropHeading: null,
+            CompactCorridor: compact);
+
+        var trunk1 = new SidePickupTrunkSpec(
+            ItemId: item1,
+            SourceRecipeId: chain1.FinalAlloc.RecipeId,
+            Producer: final1,
+            SpineY: groundY + 2,
+            SpineZMin: upperSpineZMin,
+            SpineZMax: upperSpineZMin + beltWidth - 1,
+            DropColumnX: upperDropX,
+            SpineStartX: upperDropX,
+            SpineEndX: plot.Min.X + 1,
+            SpineHeading: Direction3D.West,
+            TailMachine: upperTail,
+            TailBufferId: tail1Buf,
+            TailPorts: tail1Ports,
+            TailOnNorthRow: compact is not null,
+            OverflowConsumer: overflowConsumer,
+            OverflowBeltX: useElevatedStraightOverflow ? plot.MaxExclusive.X - 2 : eastBayX + 1,
+            OverflowBeltHeading: Direction3D.West,
+            UpperDropY: deck1Y,
+            UpperDropX: upperDropX,
+            UpperDropOnEast: false,
+            HighStageProducerDropStart: new GridCoord3D(eastBayX + 2, final1Y, upperSpineZMin),
+            HighStageProducerDropHeading: Direction3D.West,
+            CompactCorridor: compact);
 
         var effectivePlan = RebuildEffectivePlan(catalog, plan, instancesByRecipe, consumer, recA, recB);
         var readOnlyMap = instancesByRecipe.ToDictionary(
@@ -866,8 +1134,11 @@ internal static partial class SidePickupBusPlacer
         FactoryCatalog catalog,
         ProductionPlan plan,
         IReadOnlySet<string>? allowedRecipeIds,
-        bool enforcePlanCounts)
+        bool enforcePlanCounts,
+        bool allowPostConsumer,
+        out PostConsumerProfile? postConsumer)
     {
+        postConsumer = null;
         var consumerAllocs = plan.Allocations
             .Where(a => a.RoundedMachines > 0 &&
                         catalog.Machines.TryGetValue(a.MachineId, out var md) && md.Buffers.Count == 2 &&
@@ -908,17 +1179,43 @@ internal static partial class SidePickupBusPlacer
             r.InputPositions.Any(p => p.BufferId == pos1.BufferId && string.Equals(p.ItemId, pos0.ItemId, StringComparison.OrdinalIgnoreCase)));
         if (mirror is null) return null;
 
-        // A consumidora do barramento duplo precisa ser o estágio terminal vendido diretamente nas SellZones.
+        // Verifica se a saída do consumidor duplo é terminal ou alimenta um único pós-processador de 1 entrada com buffer.
         string outItem = primaryRecipe.Outputs.Keys.Single();
-        if (plan.TargetRates is { Count: > 0 } && !plan.TargetRates.ContainsKey(outItem))
-            return null;
-        if (plan.Allocations.Any(a =>
-                a.RoundedMachines > 0 &&
-                !string.Equals(a.RecipeId, primaryRecipe.Id, StringComparison.OrdinalIgnoreCase) &&
-                !string.Equals(a.RecipeId, mirror.Id, StringComparison.OrdinalIgnoreCase) &&
-                catalog.Recipes.TryGetValue(a.RecipeId, out var otherRec) &&
-                otherRec.Inputs.ContainsKey(outItem)))
-            return null;
+        var downstream = plan.Allocations
+            .Where(a => a.RoundedMachines > 0 &&
+                        !string.Equals(a.RecipeId, primaryRecipe.Id, StringComparison.OrdinalIgnoreCase) &&
+                        !string.Equals(a.RecipeId, mirror.Id, StringComparison.OrdinalIgnoreCase) &&
+                        catalog.Recipes.TryGetValue(a.RecipeId, out var otherRec) &&
+                        otherRec.Inputs.ContainsKey(outItem))
+            .ToArray();
+        if (downstream.Length == 0)
+        {
+            if (plan.TargetRates is { Count: > 0 } && !plan.TargetRates.ContainsKey(outItem))
+                return null;
+        }
+        else
+        {
+            if (!allowPostConsumer || downstream.Length != 1)
+                return null;
+            var postAlloc = downstream[0];
+            if (!catalog.Recipes.TryGetValue(postAlloc.RecipeId, out var postRec) ||
+                !catalog.Machines.TryGetValue(postAlloc.MachineId, out var postDef))
+                return null;
+            if (postDef.Buffers.Count != 1 || postRec.Inputs.Count != 1 || postRec.Outputs.Count != 1 ||
+                postRec.InputPositions.Count != 1 || !postRec.Inputs.ContainsKey(outItem))
+                return null;
+            string postOutItem = postRec.Outputs.Keys.Single();
+            if (plan.TargetRates is { Count: > 0 } && !plan.TargetRates.ContainsKey(postOutItem))
+                return null;
+            if (plan.Allocations.Any(a =>
+                    a.RoundedMachines > 0 &&
+                    !string.Equals(a.RecipeId, postAlloc.RecipeId, StringComparison.OrdinalIgnoreCase) &&
+                    catalog.Recipes.TryGetValue(a.RecipeId, out var otherRec) &&
+                    otherRec.Inputs.ContainsKey(postOutItem)))
+                return null;
+            postConsumer = new PostConsumerProfile(
+                postAlloc, postRec, postDef, outItem, postRec.InputPositions[0].BufferId, postOutItem);
+        }
 
         return new ConsumerProfile(primaryAlloc, primaryRecipe, mirror, machineDef, total,
             pos0.ItemId, pos1.ItemId, pos0.BufferId, pos1.BufferId);
