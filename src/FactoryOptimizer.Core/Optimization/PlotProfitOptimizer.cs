@@ -365,6 +365,13 @@ OptimizationRunContext.ThrowIfCancellationRequested();
                 OptimizationRunContext.ThrowIfCancellationRequested();
                 if (chain.Bound.ProfitPerSecond < (busWinner?.NetProfitPerSecond ?? 0.0) - 1e-6)
                     break;
+                var cascaded = TryEvaluateCascadedDualBus(
+                    catalog, chain.Request, pairs, chain.Bound.ContinuousCounts, chain.Bound.SoldItems,
+                    buildSpace, ruleset, pOpt, rOpt, effectivePhysics,
+                    busWinner?.NetProfitPerSecond ?? 0.0, ref evaluatedCount);
+                if (cascaded is not null && cascaded.IsBetterThan(busWinner))
+                    busWinner = cascaded;
+
                 var candidate = TryEvaluateSidePickupBus(
                     catalog, chain.Request, pairs, chain.Bound.ContinuousCounts, chain.Bound.SoldItems,
                     buildSpace, ruleset, pOpt, rOpt, effectivePhysics,
@@ -412,11 +419,23 @@ OptimizationRunContext.ThrowIfCancellationRequested();
             busWinner is not null &&
             ((buildSpace.AllowedRegions.Count > 1 &&
               busWinner.Report.Layout?.Placeables.Count > 120 &&
-              busWinner.NetProfitPerSecond >= upperBoundResult.ProfitPerSecond * 0.60) ||
-             (busWinner.Report.Layout?.Placeables.Count >= 48 &&
-              busWinner.NetProfitPerSecond >= upperBoundResult.ProfitPerSecond * 0.70) ||
+              busWinner.NetProfitPerSecond >= upperBoundResult.ProfitPerSecond * 0.50) ||
+             (busWinner.Report.Layout?.Placeables.Count >= 36 &&
+              busWinner.NetProfitPerSecond >= upperBoundResult.ProfitPerSecond * 0.52) ||
+             // Em busca focada, um layout estruturado com retiradas laterais já validado pode ficar abaixo
+             // de 52% do LP puramente volumétrico (que ignora corredores) mesmo saturando a plot real.
+             (request.FocusItemId is not null &&
+              IsSidePickupLayout(busWinner) &&
+              busWinner.Report.Layout?.Placeables.Count >= 36 &&
+              busWinner.Report.Layout.Routes.Values.Count(r => r.IsSidePickup) >= 12 &&
+              busWinner.NetProfitPerSecond >= upperBoundResult.ProfitPerSecond * 0.30) ||
+             (!IsSidePickupLayout(busWinner) &&
+              busWinner.Report.Layout?.Placeables.Count >= 24 &&
+              busWinner.NetProfitPerSecond >= upperBoundResult.ProfitPerSecond * 0.78) ||
              (!IsSidePickupLayout(busWinner) &&
               busWinner.NetProfitPerSecond >= upperBoundResult.ProfitPerSecond * 0.95));
+
+        var failedFullPlotKeys = new System.Collections.Concurrent.ConcurrentDictionary<string, byte>(StringComparer.Ordinal);
 
         if (!verifiedSidePickupMinimum && !skipHeavyFallbackAfterStrongBus && canRunModularFirst)
         {
@@ -427,7 +446,8 @@ OptimizationRunContext.ThrowIfCancellationRequested();
                 catalog, primaryCompactRequest, buildSpace, ruleset, pOpt, rOpt, effectivePhysics,
                 buildableArea, buildableVolume, pairs, upperBoundResult.ContinuousCounts,
                 upperBoundResult.ProfitPerSecond, trace, compactAlternative: true,
-                initialIncumbent: winner.BestCandidate, observeCandidate: observeMinimum);
+                initialIncumbent: winner.BestCandidate, observeCandidate: observeMinimum,
+                failedFullPlotKeys: failedFullPlotKeys);
             evaluatedCount += primaryCompact.Trials;
             if (primaryCompact.BestCandidate is { } pc && pc.IsBetterThan(winner.BestCandidate))
                 winner = primaryCompact;
@@ -458,7 +478,7 @@ OptimizationRunContext.ThrowIfCancellationRequested();
                 catalog, primaryCompactRequest, buildSpace, ruleset, pOpt, rOpt, effectivePhysics,
                 buildableArea, buildableVolume, pairs, upperBoundResult.ContinuousCounts,
                 upperBoundResult.ProfitPerSecond, trace, compactAlternative: true, initialIncumbent: winner.BestCandidate,
-                observeCandidate: observeMinimum);
+                observeCandidate: observeMinimum, failedFullPlotKeys: failedFullPlotKeys);
             evaluatedCount += primaryCompact.Trials;
             if (primaryCompact.BestCandidate is { } pc && pc.IsBetterThan(winner.BestCandidate))
                 winner = primaryCompact;
@@ -499,7 +519,8 @@ OptimizationRunContext.ThrowIfCancellationRequested();
             SearchPhysicalLayouts(catalog, objective, buildSpace, ruleset, pOpt, rOpt, effectivePhysics,
                 buildableArea, buildableVolume, pairs, counts, bound, trace,
                 compactAlternative: InResidualPass.Value || (request.FocusItemId is null && objective.FocusItemId is not null),
-                initialIncumbent: incumbent, observeCandidate: observeMinimum);
+                initialIncumbent: incumbent, observeCandidate: observeMinimum,
+                failedFullPlotKeys: failedFullPlotKeys);
 
         if (winner.BestCandidate is not { } bestCandidate)
         {
@@ -512,7 +533,7 @@ OptimizationRunContext.ThrowIfCancellationRequested();
                 upgradeRecommendations: winner.Upgrades);
         }
 
-        if (!verifiedSidePickupMinimum && !InResidualPass.Value && pOpt.UseRepeatableModules &&
+        if (!verifiedSidePickupMinimum && !skipHeavyFallbackAfterStrongBus && !InResidualPass.Value && pOpt.UseRepeatableModules &&
             !IsSidePickupLayout(bestCandidate) &&
             !ReferenceEquals(bestCandidate, expandedBeforeAlternatives) &&
             bestCandidate.NetProfitPerSecond < upperBoundResult.ProfitPerSecond - 1e-6)
@@ -574,8 +595,34 @@ OptimizationRunContext.ThrowIfCancellationRequested();
         PlacementOptions pOpt, RoutingOptions rOpt, PhysicsConfig effectivePhysics,
         double buildableArea, double buildableVolume, List<RecipeMachinePair> pairs,
         Dictionary<int, double> continuousCounts, double profitBoundPerSecond, List<string> trace, bool compactAlternative,
-        EvaluatedCandidate? initialIncumbent = null, Action<EvaluatedCandidate>? observeCandidate = null)
+        EvaluatedCandidate? initialIncumbent = null, Action<EvaluatedCandidate>? observeCandidate = null,
+        System.Collections.Concurrent.ConcurrentDictionary<string, byte>? failedFullPlotKeys = null)
     {
+        string FullPlotKey(Dictionary<RecipeMachinePair, int> counts, PlacementOptions options) =>
+            $"{BuildCanonicalCountsKey(counts)}|corr={options.CorridorSpacing}";
+
+        string HeavyUnplacedKey(Dictionary<RecipeMachinePair, int> counts) =>
+            $"{BuildCanonicalCountsKey(counts)}|unp_heavy";
+
+        bool IsKnownFailedFullPlot(Dictionary<RecipeMachinePair, int> counts, PlacementOptions options) =>
+            failedFullPlotKeys is not null && !options.UseShallowSourceDeck &&
+            (failedFullPlotKeys.ContainsKey(HeavyUnplacedKey(counts)) ||
+             failedFullPlotKeys.ContainsKey(FullPlotKey(counts, options)));
+
+        void RecordFullPlotOutcome(Dictionary<RecipeMachinePair, int> counts, PlacementOptions options, EvaluatedCandidate? cand)
+        {
+            if (failedFullPlotKeys is not null && !options.UseShallowSourceDeck &&
+                (cand is null || !cand.Report.IsFullyValid))
+            {
+                failedFullPlotKeys.TryAdd(FullPlotKey(counts, options), 0);
+                // Quando faltou espaço físico de forma severa, bloqueia re-testes idênticos mesmo trocando o corredor.
+                if (cand?.Report.Placement is { UnplacedMachines.Count: var unp } &&
+                    unp >= System.Math.Max(8, counts.Values.Sum() / 10))
+                {
+                    failedFullPlotKeys.TryAdd(HeavyUnplacedKey(counts), 0);
+                }
+            }
+        }
         var activePairs = continuousCounts
             .Select(kv => (Pair: pairs[kv.Key], ContinuousCount: kv.Value))
             .OrderByDescending(x => x.ContinuousCount)
@@ -709,12 +756,15 @@ OptimizationRunContext.ThrowIfCancellationRequested();
                         break;
                     // Na segunda passada (sem corredores abertos), avalia apenas o módulo unitário (scale=1)
                     // para tentar um tiling mais compacto sem repetir roteamentos pesados de scale=2.
-                    var passBatch = oi == 0 ? batch : batch.Where(b => b.ProbeValue == 1).ToList();
+                    var passBatch = (oi == 0 ? batch : batch.Where(b => b.ProbeValue == 1))
+                        .Where(b => !IsKnownFailedFullPlot(b.Counts, options))
+                        .ToList();
                     if (passBatch.Count == 0) continue;
                     evaluatedCount += passBatch.Count;
                     foreach (var trial in EvaluateCountsBatchParallel(passBatch, catalog, request, buildSpace, ruleset,
                         options, rOpt, effectivePhysics, activeRunCtrl))
                     {
+                        RecordFullPlotOutcome(trial.Counts, options, trial.Candidate);
                         Consider(trial.Candidate, trial.RoutingDiag);
                         if (options.UseRepeatableModules && trial.Candidate is { Report.IsFullyValid: true } candidate)
                         {
@@ -866,7 +916,7 @@ OptimizationRunContext.ThrowIfCancellationRequested();
                             a => System.Math.Max(1, (int)System.Math.Ceiling(a.ExactMachines - 1e-6)));
                         ApplyBalancedRoundRobinCounts(consolidated, catalog, rOpt.TransportPieces ?? Array.Empty<TransportPieceDef>(), maxGroupSize: 4);
                         if (IsIntegerCandidateEconomicallyFeasible(catalog, request, consolidated, ruleset, buildableArea, buildableVolume, request.CashBudget) &&
-                            evaluatedKeys.Add(BuildCountsKey(consolidated)))
+                            evaluatedKeys.Add(BuildCanonicalCountsKey(consolidated)))
                         {
                             evaluatedCount++;
                             Consider(EvaluatePhysicalIntegerCandidate(
@@ -917,7 +967,7 @@ OptimizationRunContext.ThrowIfCancellationRequested();
                 foreach (int probeK in probes)
                 {
                     var scaledCounts = unitCounts.ToDictionary(kv => kv.Key, kv => kv.Value * probeK);
-                    if (!evaluatedKeys.Add(BuildCountsKey(scaledCounts))) continue;
+                    if (!evaluatedKeys.Add(BuildCanonicalCountsKey(scaledCounts)) || IsKnownFailedFullPlot(scaledCounts, pOpt)) continue;
                     batch.Add((scaledCounts, probeK, probeK));
                 }
 
@@ -930,6 +980,7 @@ OptimizationRunContext.ThrowIfCancellationRequested();
                 int lowestInvalidAbove = int.MaxValue;
                 foreach (var res in results)
                 {
+                    RecordFullPlotOutcome(res.Counts, pOpt, res.Candidate);
                     Consider(res.Candidate, res.RoutingDiag);
                     if (res.Candidate is not null && res.Candidate.Report.IsFullyValid)
                     {
@@ -1003,13 +1054,13 @@ OptimizationRunContext.ThrowIfCancellationRequested();
 
             var probePOpt = pOpt with { AnnealingSteps = 0 };
             var failedPlacementKeys = new System.Collections.Concurrent.ConcurrentDictionary<string, byte>(
-                phase3UnplacedCounts.Select(c => new KeyValuePair<string, byte>(BuildCountsKey(c), 0)),
+                phase3UnplacedCounts.Select(c => new KeyValuePair<string, byte>(BuildCanonicalCountsKey(c), 0)),
                 StringComparer.Ordinal);
             bool CanPlaceAnchorCount(int anchorCount, PlotProfitOptimizer? targetOpt = null)
             {
                 var counts = BuildScaledCounts(anchorCount);
                 if (!IsWithinInventoryAndBudget(catalog, request, counts)) return false;
-                string countKey = BuildCountsKey(counts);
+                string countKey = BuildCanonicalCountsKey(counts);
                 if (failedPlacementKeys.ContainsKey(countKey)) return false;
                 var runner = targetOpt ?? this;
                 runner._probePlacementOnly = true;
@@ -1165,7 +1216,7 @@ OptimizationRunContext.ThrowIfCancellationRequested();
                     foreach (int aVal in probes)
                     {
                         var fracCounts = BuildScaledCounts(aVal);
-                        if (!evaluatedKeys.Add(BuildCountsKey(fracCounts)))
+                        if (!evaluatedKeys.Add(BuildCanonicalCountsKey(fracCounts)) || IsKnownFailedFullPlot(fracCounts, pOpt))
                         {
                             skippedSet.Add(aVal);
                             continue;
@@ -1186,6 +1237,7 @@ OptimizationRunContext.ThrowIfCancellationRequested();
                     int lowestInvalidAbove = int.MaxValue;
                     foreach (var res in results)
                     {
+                        RecordFullPlotOutcome(res.Counts, pOpt, res.Candidate);
                         Consider(res.Candidate, res.RoutingDiag);
                         if (res.Candidate is not null && res.Candidate.Report.IsFullyValid)
                         {
@@ -1240,7 +1292,7 @@ OptimizationRunContext.ThrowIfCancellationRequested();
                         if (key != BuildCountsKey(BuildScaledCounts(probe)) &&
                             IsIntegerCandidateEconomicallyFeasible(catalog, request, counts, ruleset,
                                 buildableArea, buildableVolume, request.CashBudget) &&
-                            evaluatedKeys.Add(key))
+                            evaluatedKeys.Add(BuildCanonicalCountsKey(counts)))
                         {
                             var throughputBound = SolveFixedMachineThroughputLp(catalog, request, counts, buildSpace);
                             if (throughputBound.Success &&
@@ -1269,7 +1321,7 @@ OptimizationRunContext.ThrowIfCancellationRequested();
                 && flooredCounts.Count == unitCounts.Count
                 && flooredCounts.All(kv => unitCounts.TryGetValue(kv.Key, out int u) && u * bestModularK == kv.Value);
 
-            if (!sameAsModular && evaluatedKeys.Add(BuildCountsKey(flooredCounts)))
+            if (!sameAsModular && evaluatedKeys.Add(BuildCanonicalCountsKey(flooredCounts)) && !IsKnownFailedFullPlot(flooredCounts, pOpt))
             {
                 bool beatsIncumbent = bestCandidate is null;
                 if (!beatsIncumbent)
@@ -1282,6 +1334,7 @@ OptimizationRunContext.ThrowIfCancellationRequested();
                     evaluatedCount++;
                     var floorCand = EvaluatePhysicalIntegerCandidate(
                         catalog, request, flooredCounts, buildSpace, ruleset, pOpt, rOpt, effectivePhysics, moduleCopies: 1);
+                    RecordFullPlotOutcome(flooredCounts, pOpt, floorCand);
                     Consider(floorCand);
                 }
             }
@@ -1316,7 +1369,7 @@ OptimizationRunContext.ThrowIfCancellationRequested();
                 foreach (var item in found)
                 {
                     if (!IsWithinInventoryAndBudget(catalog, request, item.Counts)) continue;
-                    string key = BuildCountsKey(item.Counts);
+                    string key = BuildCanonicalCountsKey(item.Counts);
                     if (triedKeys.Add(key))
                         pending.Add(item);
                 }
@@ -1331,7 +1384,7 @@ OptimizationRunContext.ThrowIfCancellationRequested();
                 void TryEnqueueReduced(Dictionary<RecipeMachinePair, int> reduced)
                 {
                     if (!IsWithinInventoryAndBudget(catalog, request, reduced)) return;
-                    string key = BuildCountsKey(reduced);
+                    string key = BuildCanonicalCountsKey(reduced);
                     if (!triedKeys.Add(key)) return;
                     if (!IsIntegerCandidateEconomicallyFeasible(catalog, request, reduced, ruleset, buildableArea, buildableVolume, request.CashBudget))
                         return;
@@ -1375,8 +1428,9 @@ OptimizationRunContext.ThrowIfCancellationRequested();
 
             int milpPhysicalTried = 0;
             int milpRoutedTried = 0;
-            const int maxMilpPhysicalTrials = 24;
-            const int maxMilpRoutedTrials = 10;
+            int anchorTotal = activePairs.Sum(x => (int)System.Math.Ceiling(x.ContinuousCount));
+            int maxMilpPhysicalTrials = anchorTotal >= 150 ? 8 : 24;
+            int maxMilpRoutedTrials = anchorTotal >= 150 ? 4 : 10;
             var runCtrl = OptimizationRunContext.Current;
             var milpWorkQueueLock = new object();
             int workerCount = runCtrl is not null ? System.Math.Max(1, runCtrl.GetEffectiveWorkerTarget()) : 1;
@@ -1541,7 +1595,7 @@ OptimizationRunContext.ThrowIfCancellationRequested();
         if (bestCandidate is null)
         {
             var singleCounts = activePairs.ToDictionary(x => x.Pair, _ => 1);
-            if (IsWithinInventoryAndBudget(catalog, request, singleCounts) && evaluatedKeys.Add(BuildCountsKey(singleCounts)))
+            if (IsWithinInventoryAndBudget(catalog, request, singleCounts) && evaluatedKeys.Add(BuildCanonicalCountsKey(singleCounts)))
             {
                 evaluatedCount++;
                 Consider(EvaluatePhysicalIntegerCandidate(
@@ -1576,8 +1630,8 @@ OptimizationRunContext.ThrowIfCancellationRequested();
                         counts.TryGetValue(anchorEntry.Key, out int scaledAnchor) && scaledAnchor >= minRoutedFailAnchor)
                         continue;
                     if (IsIntegerCandidateEconomicallyFeasible(catalog, request, counts, ruleset, buildableArea, buildableVolume, request.CashBudget) &&
-                        evaluatedKeys.Add(BuildCountsKey(counts)) &&
-                        compactKeys.Add(BuildCountsKey(counts)))
+                        evaluatedKeys.Add(BuildCanonicalCountsKey(counts)) &&
+                        compactKeys.Add(BuildCanonicalCountsKey(counts)))
                         batch.Add((counts, 1, scale));
                 }
 
@@ -1640,6 +1694,64 @@ OptimizationRunContext.ThrowIfCancellationRequested();
             .OrderBy(kv => kv.Key.RecipeId, StringComparer.OrdinalIgnoreCase)
             .ThenBy(kv => kv.Key.MachineId, StringComparer.OrdinalIgnoreCase)
             .Select(kv => $"{kv.Key.RecipeId}@{kv.Key.MachineId}={kv.Value}"));
+
+    /// <summary>
+    /// Gera assinatura física canônica de uma receita em uma máquina, ignorando diferenças apenas de nome
+    /// entre receitas espelhadas (ex.: inversão de slots equivalentes) para deduplicar buscas MILP e físicas.
+    /// </summary>
+    internal static string ComputeCanonicalRecipeSignature(RecipeDef recipe, string machineId)
+    {
+        string ins = string.Join(",", recipe.Inputs
+            .OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase)
+            .Select(kv => $"{kv.Key.ToLowerInvariant()}:{kv.Value:G9}"));
+        string outs = string.Join(",", recipe.Outputs
+            .OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase)
+            .Select(kv => $"{kv.Key.ToLowerInvariant()}:{kv.Value:G9}"));
+        return $"{machineId.ToLowerInvariant()}|{recipe.DurationSeconds:G9}|{recipe.ExtraPower:G9}|{(recipe.PreserveStacks ? 1 : 0)}|{recipe.InputPositions.Count}|{ins}=>{outs}";
+    }
+
+    internal static string BuildCanonicalCountsKey(Dictionary<RecipeDef, int> counts, Func<RecipeDef, string> machineIdOf)
+    {
+        var merged = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var (rec, qty) in counts)
+        {
+            if (qty <= 0) continue;
+            string sig = ComputeCanonicalRecipeSignature(rec, machineIdOf(rec));
+            merged[sig] = merged.GetValueOrDefault(sig) + qty;
+        }
+        return string.Join("|", merged.OrderBy(kv => kv.Key, StringComparer.Ordinal).Select(kv => $"{kv.Key}={kv.Value}"));
+    }
+
+    private static string BuildCanonicalCountsKey(Dictionary<RecipeMachinePair, int> counts)
+    {
+        var merged = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var (pair, qty) in counts)
+        {
+            if (qty <= 0) continue;
+            string sig = ComputeCanonicalRecipeSignature(pair.Recipe, pair.MachineId);
+            merged[sig] = merged.GetValueOrDefault(sig) + qty;
+        }
+        return string.Join("|", merged.OrderBy(kv => kv.Key, StringComparer.Ordinal).Select(kv => $"{kv.Key}={kv.Value}"));
+    }
+
+    private static Dictionary<RecipeMachinePair, int> CollapseEquivalentMirrorPairs(Dictionary<RecipeMachinePair, int> counts)
+    {
+        var bySig = new Dictionary<string, (RecipeMachinePair Rep, int Qty)>(StringComparer.Ordinal);
+        foreach (var (pair, qty) in counts)
+        {
+            if (qty <= 0) continue;
+            string sig = ComputeCanonicalRecipeSignature(pair.Recipe, pair.MachineId);
+            if (!bySig.TryGetValue(sig, out var existing))
+                bySig[sig] = (pair, qty);
+            else
+            {
+                var rep = string.Compare(pair.RecipeId, existing.Rep.RecipeId, StringComparison.OrdinalIgnoreCase) < 0
+                    ? pair : existing.Rep;
+                bySig[sig] = (rep, existing.Qty + qty);
+            }
+        }
+        return bySig.Values.ToDictionary(v => v.Rep, v => v.Qty);
+    }
 
     private bool IsIntegerCandidateEconomicallyFeasible(
         FactoryCatalog catalog,
@@ -1714,24 +1826,25 @@ OptimizationRunContext.ThrowIfCancellationRequested();
 
         void TryRecordCounts(Dictionary<RecipeMachinePair, int> rawCounts)
         {
-            if (!IsIntegerCandidateEconomicallyFeasible(catalog, request, rawCounts, ruleset, buildableArea, buildableVolume, budgetCap))
+            var collapsedRaw = CollapseEquivalentMirrorPairs(rawCounts);
+            if (!IsIntegerCandidateEconomicallyFeasible(catalog, request, collapsedRaw, ruleset, buildableArea, buildableVolume, budgetCap))
                 return;
 
-            string key = BuildCountsKey(rawCounts);
+            string key = BuildCanonicalCountsKey(collapsedRaw);
             if (!seenKeys.Add(key)) return;
 
-            var tp = SolveFixedMachineThroughputLp(catalog, request, rawCounts);
+            var tp = SolveFixedMachineThroughputLp(catalog, request, collapsedRaw);
             if (!tp.Success || tp.NetProfitPerSecond <= Eps) return;
 
             // Remove pares com uso zero para nao desperdicarmos orcamento/espaco
             var trimmed = new Dictionary<RecipeMachinePair, int>();
-            foreach (var (pair, qty) in rawCounts)
+            foreach (var (pair, qty) in collapsedRaw)
             {
                 if (tp.ActiveMachines.TryGetValue(pair, out double used) && used > 1e-7)
                     trimmed[pair] = qty;
             }
-            var finalCounts = trimmed.Count > 0 ? trimmed : rawCounts;
-            string trimmedKey = BuildCountsKey(finalCounts);
+            var finalCounts = trimmed.Count > 0 ? CollapseEquivalentMirrorPairs(trimmed) : collapsedRaw;
+            string trimmedKey = BuildCanonicalCountsKey(finalCounts);
             if (trimmedKey != key)
             {
                 if (!seenKeys.Add(trimmedKey)) return;
@@ -1739,7 +1852,7 @@ OptimizationRunContext.ThrowIfCancellationRequested();
                     return;
             }
 
-                        results.Add((tp.NetProfitPerSecond, finalCounts));
+            results.Add((tp.NetProfitPerSecond, finalCounts));
         }
 
         void TryPrimalHeuristics(Dictionary<int, double> sol)
@@ -2100,8 +2213,9 @@ OptimizationRunContext.ThrowIfCancellationRequested();
             }
             if (footprints.Count > 0)
             {
-                // A soma é um teto mesmo quando as projeções das regiões permitidas se sobrepõem.
-                double projectedArea = buildSpace.AllowedRegions.Sum(box => (double)box.FootprintArea);
+                // Decompõe em caixas disjuntas para não contar duas vezes a sobreposição em plots em L.
+                double projectedArea = SidePickupBusPlacer.DecomposeIntoDisjointBoxes(buildSpace)
+                    .Sum(box => (double)box.FootprintArea);
                 lp.AddConstraint("single_layer_footprint", footprints, ConstraintSense.LessOrEqual, projectedArea);
             }
         }
@@ -2440,9 +2554,10 @@ private sealed record ParallelProbeOutcome(
         }
 
         // Loop fechado de reparo posicionamento <-> roteamento para quase-acertos e portas encurraladas
-        // (pula quando o roteamento inicial sem notas já demorou > 8s para não estourar o orçamento de tempo).
+        // (respeita o limite de tempo mesmo com notas e pula plantas enormes com falhas sistêmicas).
         if ((notes.Count > 0 || !routing.CongestionResolved || routing.FailedNetIds.Count > 0) &&
-            (notes.Count > 0 || swRouteEval.ElapsedMilliseconds < 8000) &&
+            swRouteEval.ElapsedMilliseconds < 8000 &&
+            !(placement.Layout.Placeables.Count > 80 && (notes.Count > 0 || routing.FailedNetIds.Count > 2)) &&
             !(InResidualPass.Value && IsResidualTimedOut()))
         {
             var repaired = PlacementConflictRepairer.TryRepair(

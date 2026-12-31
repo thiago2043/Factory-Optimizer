@@ -15,6 +15,10 @@ public sealed partial class PlotAndPhysicsTab
 {
     private readonly FactorySession _session;
     private readonly Action<string> _reportError;
+    private readonly Func<IReadOnlyList<SavedTerrain>>? _getSavedTerrains;
+    private readonly Action<string, bool>? _onSaveTerrain;
+    private readonly Action<string>? _onApplyTerrain;
+    private readonly Action<string>? _onDeleteTerrain;
 
     private SpinBox _gravitySpin = null!;
     private SpinBox _launchSpeedSpin = null!;
@@ -45,6 +49,9 @@ public sealed partial class PlotAndPhysicsTab
     private SpinBox _regSizeY = null!;
     private SpinBox _regSizeZ = null!;
     private ItemList _blockedList = null!;
+    private ItemList _savedTerrainsList = null!;
+    private LineEdit _terrainNameEdit = null!;
+    private CheckBox _terrainIncludeAnchorsCheck = null!;
     private int _selectedRegionIndex = -1;
     private int _selectedBlockedIndex = -1;
 
@@ -89,10 +96,20 @@ public sealed partial class PlotAndPhysicsTab
     private SpinBox _platSX = null!;
     private SpinBox _platSZ = null!;
 
-    public PlotAndPhysicsTab(FactorySession session, Action<string> reportError)
+    public PlotAndPhysicsTab(
+        FactorySession session,
+        Action<string> reportError,
+        Func<IReadOnlyList<SavedTerrain>>? getSavedTerrains = null,
+        Action<string, bool>? onSaveTerrain = null,
+        Action<string>? onApplyTerrain = null,
+        Action<string>? onDeleteTerrain = null)
     {
         _session = session ?? throw new ArgumentNullException(nameof(session));
         _reportError = reportError ?? throw new ArgumentNullException(nameof(reportError));
+        _getSavedTerrains = getSavedTerrains;
+        _onSaveTerrain = onSaveTerrain;
+        _onApplyTerrain = onApplyTerrain;
+        _onDeleteTerrain = onDeleteTerrain;
     }
 
     public Control BuildTab()
@@ -250,6 +267,31 @@ public sealed partial class PlotAndPhysicsTab
             OnBlockedRegionSelected(index);
         });
         box.AddChild(_blockedList);
+
+        // 3B. Terrenos Salvos (Reutilizáveis)
+        box.AddChild(new HSeparator());
+        box.AddChild(MakeTitle("3B. TERRENOS SALVOS (REUTILIZÁVEIS)"));
+        _savedTerrainsList = MakeItemList(72, "Terrenos salvos neste projeto e na biblioteca local. Selecione para aplicar ou excluir.");
+        _savedTerrainsList.ItemSelected += OnSavedTerrainSelected;
+        box.AddChild(_savedTerrainsList);
+
+        _terrainNameEdit = MakeLineEdit("Nome do terreno (ex.: Plot L 3 blocos)", "Nome usado para salvar e reutilizar esta configuração de terreno.");
+        box.AddChild(_terrainNameEdit);
+
+        _terrainIncludeAnchorsCheck = new CheckBox
+        {
+            Text = "Incluir âncoras/SellZones no terreno",
+            TooltipText = "Quando marcado, salva e restaura âncoras manuais e modelos automáticos junto com o terreno.",
+            FocusMode = Control.FocusModeEnum.None
+        };
+        box.AddChild(_terrainIncludeAnchorsCheck);
+
+        var terrainBtns = new GridContainer { Columns = 3, SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+        terrainBtns.AddThemeConstantOverride("h_separation", 4);
+        terrainBtns.AddChild(MakeBtn("Salvar atual", SaveCurrentTerrainFromForm, "Salva as regiões, bloqueios e plataformas atuais para reutilizar em outros layouts."));
+        terrainBtns.AddChild(MakeBtn("Aplicar", ApplySelectedTerrainFromForm, "Aplica o terreno selecionado à plot atual."));
+        terrainBtns.AddChild(MakeBtn("Excluir", DeleteSelectedTerrainFromForm, "Remove o terreno selecionado da biblioteca e do projeto."));
+        box.AddChild(terrainBtns);
 
         // 4. Múltiplas SellZones / Âncoras (Fixa, Auto-Posição Fixo ou Auto-Posição Variável)
         box.AddChild(new HSeparator());
@@ -562,6 +604,129 @@ public sealed partial class PlotAndPhysicsTab
             if (platforms.Contains(p.Id)) _platformsList.Select(idx, false);
         }
         if (spaceChanged) LoadPlatformSelection(_platformsList.GetSelectedItems().FirstOrDefault(-1));
+
+        RefreshSavedTerrainsList();
+    }
+
+    public void RefreshSavedTerrainsList()
+    {
+        if (_savedTerrainsList is null) return;
+
+        string? prevName = null;
+        var prevSel = _savedTerrainsList.GetSelectedItems();
+        if (prevSel.Length > 0 && prevSel[0] < _savedTerrainsList.ItemCount)
+            prevName = _savedTerrainsList.GetItemMetadata(prevSel[0]).AsString();
+
+        var terrains = _getSavedTerrains?.Invoke() ?? _session.SavedTerrains;
+        _savedTerrainsList.Clear();
+
+        if (terrains.Count == 0)
+        {
+            int empty = _savedTerrainsList.AddItem("(Nenhum terreno salvo)");
+            _savedTerrainsList.SetItemMetadata(empty, "");
+            _savedTerrainsList.SetItemSelectable(empty, false);
+            return;
+        }
+
+        bool hasExplicitActive = !string.IsNullOrWhiteSpace(_session.ActiveTerrainName) &&
+            terrains.Any(t => string.Equals(t.Name, _session.ActiveTerrainName, StringComparison.OrdinalIgnoreCase));
+        bool matchedGeometry = false;
+        int reselect = -1;
+
+        for (int i = 0; i < terrains.Count; i++)
+        {
+            var t = terrains[i];
+            bool isActive = hasExplicitActive
+                ? string.Equals(t.Name, _session.ActiveTerrainName, StringComparison.OrdinalIgnoreCase)
+                : (!matchedGeometry && t.MatchesGeometry(_session.BuildSpace));
+            if (isActive) matchedGeometry = true;
+
+            string marker = isActive ? "● " : "";
+            int idx = _savedTerrainsList.AddItem($"{marker}{t.Name} · {t.DescribeSummary()}");
+            _savedTerrainsList.SetItemMetadata(idx, t.Name);
+            if (!string.IsNullOrEmpty(prevName) && string.Equals(t.Name, prevName, StringComparison.OrdinalIgnoreCase))
+                reselect = idx;
+        }
+
+        if (reselect >= 0)
+            _savedTerrainsList.Select(reselect);
+    }
+
+    private void OnSavedTerrainSelected(long index)
+    {
+        int idx = (int)index;
+        if (idx < 0 || idx >= _savedTerrainsList.ItemCount) return;
+        string name = _savedTerrainsList.GetItemMetadata(idx).AsString();
+        if (string.IsNullOrWhiteSpace(name)) return;
+
+        var terrain = (_getSavedTerrains?.Invoke() ?? _session.SavedTerrains)
+            .FirstOrDefault(t => string.Equals(t.Name, name, StringComparison.OrdinalIgnoreCase));
+        if (terrain is null) return;
+
+        _terrainNameEdit.Text = terrain.Name;
+        _terrainIncludeAnchorsCheck.SetPressedNoSignal(terrain.IncludeAnchors);
+    }
+
+    private string? ResolveSelectedTerrainName()
+    {
+        var sel = _savedTerrainsList.GetSelectedItems();
+        if (sel.Length > 0)
+        {
+            string meta = _savedTerrainsList.GetItemMetadata(sel[0]).AsString();
+            if (!string.IsNullOrWhiteSpace(meta)) return meta;
+        }
+        string typed = _terrainNameEdit.Text.Trim();
+        return string.IsNullOrWhiteSpace(typed) ? null : typed;
+    }
+
+    private void SaveCurrentTerrainFromForm()
+    {
+        string name = _terrainNameEdit.Text.Trim();
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            _reportError("Informe um nome para salvar o terreno atual.");
+            return;
+        }
+
+        bool includeAnchors = _terrainIncludeAnchorsCheck.ButtonPressed;
+        if (_onSaveTerrain is not null)
+            _onSaveTerrain(name, includeAnchors);
+        else
+            _session.SaveCurrentTerrain(name, includeAnchors);
+
+        RefreshSavedTerrainsList();
+    }
+
+    private void ApplySelectedTerrainFromForm()
+    {
+        string? name = ResolveSelectedTerrainName();
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            _reportError("Selecione um terreno salvo na lista para aplicar.");
+            return;
+        }
+
+        if (_onApplyTerrain is not null)
+            _onApplyTerrain(name);
+        else if (!_session.ApplySavedTerrainByName(name))
+            _reportError($"Terreno '{name}' não encontrado.");
+    }
+
+    private void DeleteSelectedTerrainFromForm()
+    {
+        string? name = ResolveSelectedTerrainName();
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            _reportError("Selecione um terreno salvo na lista para excluir.");
+            return;
+        }
+
+        if (_onDeleteTerrain is not null)
+            _onDeleteTerrain(name);
+        else
+            _session.DeleteSavedTerrain(name);
+
+        RefreshSavedTerrainsList();
     }
 
     private void OnRegionSelected(long index)

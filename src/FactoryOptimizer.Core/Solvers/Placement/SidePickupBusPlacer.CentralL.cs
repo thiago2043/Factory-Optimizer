@@ -131,15 +131,156 @@ internal static partial class SidePickupBusPlacer
             piece.Connections!.Outputs.All(port => port.Cell.Y - MinOf(piece).Y == 1 && (port.MaxHorizontalSight ?? 1) >= 2);
     }
 
+    private readonly record struct CentralLProcessorPoses(
+        GridCoord3D? Pre0Origin,
+        GridCoord3D Final0Origin,
+        int Final0Rot,
+        GridCoord3D Pre1Origin,
+        GridCoord3D Final1Origin);
+
+    /// <summary>
+    /// Resolve dinamicamente as posições e orientações dos processadores centrais (1+2 ou 2+2)
+    /// verificando apenas as portas de entrada/saída e os envelopes livres do núcleo do barramento em L.
+    /// </summary>
+    private static bool TryResolveCentralLProcessors(
+        BusTopology topo, int ox, int oy, int oz, out CentralLProcessorPoses poses)
+    {
+        poses = default;
+        bool hasPre0 = topo.Chain0.PreAlloc is not null;
+        if (topo.Chain0.PreStages.Count > 1 || topo.Chain1.PreStages.Count > 1) return false;
+        if (hasPre0 && topo.Chain0.PreDef is null) return false;
+        if (topo.Chain1.PreAlloc is null || topo.Chain1.PreDef is null) return false;
+
+        // Pre1 (rot=2, Y=oy+2): face Leste em ox+44, saída Oeste para (ox+39, oy+2, oz+28..29).
+        var pre1Def = topo.Chain1.PreDef;
+        if (pre1Def.Size.X > 5 || pre1Def.Size.Y > 2 || pre1Def.Size.Z > 4) return false;
+        GridCoord3D? pre1Origin = null;
+        int pre1Dx = 45 - pre1Def.Size.X;
+        for (int dz = 26; dz <= 30 - pre1Def.Size.Z; dz++)
+        {
+            var origin = new GridCoord3D(ox + pre1Dx, oy + 2, oz + dz);
+            var probe = new MachineInstance("__probe_p1", pre1Def, origin, rotationQuarterTurns: 2, topo.Chain1.PreAlloc.RecipeId);
+            var ports = probe.GetExternalPorts();
+            bool hasUp = ports.Any(p => p.Definition.Direction != PortDirection.Output &&
+                                        p.WorldCell == new GridCoord3D(ox + 44, oy + 2, oz + 27) &&
+                                        p.WorldFace == Direction3D.Up);
+            bool hasEast = ports.Any(p => p.Definition.Direction != PortDirection.Output &&
+                                          p.WorldCell == new GridCoord3D(ox + 44, oy + 2, oz + 27) &&
+                                          p.WorldFace == Direction3D.East);
+            bool out28 = ports.Any(p => p.Definition.Direction != PortDirection.Input &&
+                                        p.WorldFace == Direction3D.West &&
+                                        p.ExternalNeighborCell == new GridCoord3D(ox + 39, oy + 2, oz + 28));
+            bool out29 = ports.Any(p => p.Definition.Direction != PortDirection.Input &&
+                                        p.WorldFace == Direction3D.West &&
+                                        p.ExternalNeighborCell == new GridCoord3D(ox + 39, oy + 2, oz + 29));
+            if (!hasUp || !hasEast || (!out28 && !out29)) continue;
+            if (out28)
+            {
+                pre1Origin = origin;
+                break;
+            }
+            if (pre1Origin is null) pre1Origin = origin;
+        }
+        if (pre1Origin is null) return false;
+
+        // Final1 (rot=0, Y=oy): face Leste em ox+33, entrada Up em oz+28..29 e saída Leste para oz+26..27.
+        var f1Def = topo.Chain1.FinalDef;
+        if (f1Def.Size.X > 5 || f1Def.Size.Y > 3 || f1Def.Size.Z > 4) return false;
+        GridCoord3D? final1Origin = null;
+        int f1Dx = 34 - f1Def.Size.X;
+        for (int dz = 26; dz <= 30 - f1Def.Size.Z; dz++)
+        {
+            var origin = new GridCoord3D(ox + f1Dx, oy, oz + dz);
+            var probe = new MachineInstance("__probe_f1", f1Def, origin, rotationQuarterTurns: 0, topo.Chain1.FinalAlloc.RecipeId);
+            var ports = probe.GetExternalPorts();
+            bool hasUp = ports.Any(p => p.Definition.Direction != PortDirection.Output &&
+                                        p.WorldFace == Direction3D.Up &&
+                                        (p.WorldCell == new GridCoord3D(ox + 33, oy, oz + 29) ||
+                                         p.WorldCell == new GridCoord3D(ox + 33, oy, oz + 28)));
+            bool hasEastOut = ports.Any(p => p.Definition.Direction != PortDirection.Input &&
+                                             p.WorldFace == Direction3D.East &&
+                                             (p.ExternalNeighborCell == new GridCoord3D(ox + 34, oy, oz + 27) ||
+                                              p.ExternalNeighborCell == new GridCoord3D(ox + 34, oy, oz + 26)));
+            if (!hasUp || !hasEastOut) continue;
+            final1Origin = origin;
+            break;
+        }
+        if (final1Origin is null) return false;
+
+        // Cadeia 0: mantém geometria 1+2 original ou resolve dinamicamente o par Pre0+Final0 (2+2).
+        GridCoord3D? pre0Origin = null;
+        GridCoord3D final0Origin;
+        int final0Rot;
+        if (!hasPre0)
+        {
+            if (topo.Chain0.FinalDef.Size != new GridCoord3D(7, 2, 6)) return false;
+            final0Origin = new GridCoord3D(ox + 24, oy + 2, oz + 30);
+            final0Rot = 3;
+        }
+        else
+        {
+            var pre0Def = topo.Chain0.PreDef!;
+            if (pre0Def.Size.X > 5 || pre0Def.Size.Y > 2 || pre0Def.Size.Z > 6) return false;
+            BoundingBox3D pre0Bounds = default;
+            for (int dz = 35; dz <= 41 - pre0Def.Size.Z; dz++)
+            {
+                var origin = new GridCoord3D(ox + 25, oy + 2, oz + dz);
+                var probe = new MachineInstance("__probe_p0", pre0Def, origin, rotationQuarterTurns: 2, topo.Chain0.PreAlloc!.RecipeId);
+                var ports = probe.GetExternalPorts();
+                bool hasUp = ports.Any(p => p.Definition.Direction != PortDirection.Output &&
+                                            p.WorldCell == new GridCoord3D(ox + 25, oy + 2, oz + 37) &&
+                                            p.WorldFace == Direction3D.Up);
+                bool hasWestOut = ports.Any(p => p.Definition.Direction != PortDirection.Input &&
+                                                 p.WorldFace == Direction3D.West &&
+                                                 p.ExternalNeighborCell == new GridCoord3D(ox + 24, oy + 2, oz + 36));
+                if (!hasUp || !hasWestOut) continue;
+                pre0Origin = origin;
+                pre0Bounds = probe.Bounds;
+                break;
+            }
+            if (pre0Origin is null) return false;
+
+            var f0Def = topo.Chain0.FinalDef;
+            if (f0Def.Size.X > 5 || f0Def.Size.Y > 3 || f0Def.Size.Z > 11) return false;
+            GridCoord3D? foundF0 = null;
+            for (int dz = 30; dz <= 41 - f0Def.Size.Z; dz++)
+            {
+                var origin = new GridCoord3D(ox + 25, oy, oz + dz);
+                var probe = new MachineInstance("__probe_f0", f0Def, origin, rotationQuarterTurns: 2, topo.Chain0.FinalAlloc.RecipeId);
+                if (probe.Bounds.Intersects(pre0Bounds)) continue;
+                var ports = probe.GetExternalPorts();
+                bool hasUp = ports.Any(p => p.Definition.Direction != PortDirection.Output &&
+                                            p.WorldFace == Direction3D.Up &&
+                                            (p.WorldCell == new GridCoord3D(ox + 25, oy, oz + 34) ||
+                                             p.WorldCell == new GridCoord3D(ox + 25, oy, oz + 33)));
+                bool hasWestOut = ports.Any(p => p.Definition.Direction != PortDirection.Input &&
+                                                 p.WorldFace == Direction3D.West &&
+                                                 p.ExternalNeighborCell == new GridCoord3D(ox + 24, oy, oz + 32));
+                if (!hasUp || !hasWestOut) continue;
+                foundF0 = origin;
+                break;
+            }
+            if (foundF0 is null) return false;
+            final0Origin = foundF0.Value;
+            final0Rot = 2;
+        }
+
+        poses = new CentralLProcessorPoses(pre0Origin, final0Origin, final0Rot, pre1Origin.Value, final1Origin.Value);
+        return true;
+    }
+
     private static bool HasRequiredCentralLDimensions(
         FactoryCatalog catalog,
         BusTopology topo,
         LShapeGeometry shape,
         RoutingOptions routingOptions,
-        out CentralLTransport selectedTransport)
+        out CentralLTransport selectedTransport,
+        out CentralLProcessorPoses processorPoses)
     {
         selectedTransport = default;
+        processorPoses = default;
         bool hasPre0 = topo.Chain0.PreAlloc is not null;
+        if (topo.Chain0.PreStages.Count > 1 || topo.Chain1.PreStages.Count > 1) return false;
         if (hasPre0 && topo.Chain0.PreDef is null) return false;
         if (topo.Chain1.PreAlloc is null || topo.Chain1.PreDef is null) return false;
         if (topo.DC != 6 || topo.WC != 6 || topo.HC != 4 ||
@@ -155,18 +296,9 @@ internal static partial class SidePickupBusPlacer
         if (topo.Chain0.Extractors.Count != 1 || topo.Chain1.Extractors.Count != 1)
             return false;
 
-        // Dimensões dos processadores centrais (1+2 ou 2+2).
-        if (hasPre0)
-        {
-            if (topo.Chain0.PreDef!.Size != new GridCoord3D(5, 2, 3)) return false;
-            if (topo.Chain0.FinalDef.Size != new GridCoord3D(5, 3, 4)) return false;
-        }
-        else if (topo.Chain0.FinalDef.Size != new GridCoord3D(7, 2, 6))
-        {
+        // Resolve genericamentes as poses dos processadores centrais (1+2 ou 2+2) pelas portas reais.
+        if (!TryResolveCentralLProcessors(topo, shape.Bar.Min.X, shape.Bar.Min.Y, shape.Bar.Min.Z, out processorPoses))
             return false;
-        }
-        if (topo.Chain1.PreDef.Size != new GridCoord3D(5, 2, 3)) return false;
-        if (topo.Chain1.FinalDef.Size != new GridCoord3D(5, 3, 4)) return false;
 
         // Exige preservação de pilhas nos processadores para operar com 1 tronco empilhado por cadeia.
         RecipeDef? p0Rec = null;
@@ -179,16 +311,6 @@ internal static partial class SidePickupBusPlacer
         if ((hasPre0 && !p0Rec!.PreserveStacks) ||
             !f0Rec.PreserveStacks || !p1Rec.PreserveStacks || !f1Rec.PreserveStacks)
             return false;
-
-        if (hasPre0)
-        {
-            // Confere genericamente as portas usadas por Pre0/Final0 em rot=2 na variante 2+2.
-            if (!HasRotatedUpInAndWestOut(topo.Chain0.PreDef!, topo.Chain0.PreAlloc!.RecipeId,
-                    new GridCoord3D(0, 0, 2), new GridCoord3D(0, 0, 1)) ||
-                !HasRotatedUpInAndWestOut(topo.Chain0.FinalDef, topo.Chain0.FinalAlloc.RecipeId,
-                    new GridCoord3D(0, 0, 2), new GridCoord3D(0, 0, 1)))
-                return false;
-        }
 
         if (FindCentralLTransport(routingOptions.TransportPieces ?? [], topo.FlatBelt.ChannelId, postProcessing: false)
             is not { } transport)
@@ -232,16 +354,6 @@ internal static partial class SidePickupBusPlacer
         return f0Cap >= 90 * ext0Rate - 1e-6 &&
                p1Cap >= 90 * ext1Rate - 1e-6 &&
                f1Cap >= 90 * ext1Rate - 1e-6;
-
-        static bool HasRotatedUpInAndWestOut(MachineDef def, string recipeId, GridCoord3D inCell, GridCoord3D outCell)
-        {
-            var probe = new MachineInstance("__probe_c0", def, GridCoord3D.Zero, rotationQuarterTurns: 2, recipeId);
-            var ports = probe.GetExternalPorts();
-            return ports.Any(p => p.Definition.Direction != PortDirection.Output &&
-                                  p.WorldCell == inCell && p.WorldFace == Direction3D.Up) &&
-                   ports.Any(p => p.Definition.Direction != PortDirection.Input &&
-                                  p.WorldCell == outCell && p.WorldFace == Direction3D.West);
-        }
     }
 
     private static SidePickupBusGeometry? TryBuildCentralLGeometry(
@@ -259,7 +371,7 @@ internal static partial class SidePickupBusPlacer
         var topo = TryAnalyzeTopology(catalog, probePlan, buildSpace, ruleset, routingOptions,
             allowedRecipeIds, enforcePlanCounts: false, plotOverride: probeBox, allowMultiRegion: true);
         if (topo is null || !CanShareSellZoneAllFaces(topo.SellTemplate) ||
-            !HasRequiredCentralLDimensions(catalog, topo, shape.Value, routingOptions, out _))
+            !HasRequiredCentralLDimensions(catalog, topo, shape.Value, routingOptions, out _, out _))
             return null;
 
         // Vários empilhadores operam em paralelo antes de convergir na rodovia empilhada;
@@ -305,7 +417,7 @@ internal static partial class SidePickupBusPlacer
         var topo = TryAnalyzeTopology(catalog, plan, buildSpace, ruleset, routingOptions,
             allowedRecipeIds, enforcePlanCounts: false, plotOverride: probeBox, allowMultiRegion: true);
         if (topo is null || !CanShareSellZoneAllFaces(topo.SellTemplate) ||
-            !HasRequiredCentralLDimensions(catalog, topo, shape.Value, routingOptions, out var transport))
+            !HasRequiredCentralLDimensions(catalog, topo, shape.Value, routingOptions, out var transport, out var poses))
             return null;
 
         var ext0Info = topo.Chain0.Extractors[0];
@@ -437,19 +549,17 @@ internal static partial class SidePickupBusPlacer
         var f1Rec = catalog.Recipes[topo.Chain1.FinalAlloc.RecipeId];
 
         MachineInstance? pre0 = null;
-        MachineInstance? final0;
-        if (topo.Chain0.PreAlloc is not null)
+        if (poses.Pre0Origin is { } p0Origin)
         {
-            var p0Rec = catalog.Recipes[topo.Chain0.PreAlloc.RecipeId];
-            pre0 = AddMachine(topo.Chain0.PreDef!, p0Rec, 25, oy + 2, 35, 2);
-            final0 = AddMachine(topo.Chain0.FinalDef, f0Rec, 25, oy, 31, 2);
+            var p0Rec = catalog.Recipes[topo.Chain0.PreAlloc!.RecipeId];
+            pre0 = AddMachine(topo.Chain0.PreDef!, p0Rec, p0Origin.X - ox, p0Origin.Y, p0Origin.Z - oz, 2);
         }
-        else
-        {
-            final0 = AddMachine(topo.Chain0.FinalDef, f0Rec, 24, oy + 2, 30, 3);
-        }
-        var final1 = AddMachine(topo.Chain1.FinalDef, f1Rec, 29, oy, 26, 0);
-        var pre1 = AddMachine(topo.Chain1.PreDef!, p1Rec, 40, oy + 2, 26, 2);
+        var final0 = AddMachine(topo.Chain0.FinalDef, f0Rec,
+            poses.Final0Origin.X - ox, poses.Final0Origin.Y, poses.Final0Origin.Z - oz, poses.Final0Rot);
+        var final1 = AddMachine(topo.Chain1.FinalDef, f1Rec,
+            poses.Final1Origin.X - ox, poses.Final1Origin.Y, poses.Final1Origin.Z - oz, 0);
+        var pre1 = AddMachine(topo.Chain1.PreDef!, p1Rec,
+            poses.Pre1Origin.X - ox, poses.Pre1Origin.Y, poses.Pre1Origin.Z - oz, 2);
         if ((topo.Chain0.PreAlloc is not null && pre0 is null) ||
             final0 is null || final1 is null || pre1 is null)
             return null;

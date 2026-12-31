@@ -80,6 +80,10 @@ public static partial class FlowPortMatcher
         var current = placement.Layout;
         var grouped = catalog.Recipes.Values.Where(recipe => recipe.PreserveStacks && recipe.Inputs.Count == 1 &&
             placement.InstancesByRecipe.ContainsKey(recipe.Id)).ToArray();
+        if (busPlan?.UnifiedCascadedDualAlignedSpec is { } unifiedCascadedAlignedSpec)
+            return TryRouteUnifiedCascadedDualAlignedBus(catalog, plan, placement, options, unifiedCascadedAlignedSpec);
+        if (busPlan?.UnifiedCascadedDualSpec is { } unifiedCascadedSpec)
+            return TryRouteUnifiedCascadedDualBus(catalog, plan, placement, options, unifiedCascadedSpec);
         if (busPlan?.CentralLPostSpec is { } centralPostSpec)
             return TryRouteCentralLPostBus(catalog, placement, options, router, centralPostSpec);
         if (busPlan?.CentralLSpec is { } centralSpec)
@@ -211,13 +215,46 @@ public static partial class FlowPortMatcher
                             var cell = new GridCoord3D(x, y, z);
                             if (lockedCells.Add(cell)) reservedBusCells.Add(cell);
                         }
-            // Prioriza cadeias completas de 2+ estágios (extrator -> intermediário) antes de minérios diretos.
+            // Ordena cadeias de múltiplos estágios de jusante para montante (intermediários finais antes dos anteriores)
+            // e só depois os minérios brutos, evitando que rotas a montante bloqueiem as saídas mais curtas.
             var supplySet = new HashSet<string>(supplyItems, StringComparer.OrdinalIgnoreCase);
+            var interProducersByItem = nets
+                .Where(n => !sharedIds.Contains(n.NetId) && supplySet.Contains(n.ItemId) && !rawItems.Contains(n.ItemId))
+                .GroupBy(n => n.ItemId, StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(g => g.Key, g => g.Select(n => ownerByPortKey.GetValueOrDefault(n.SourcePort.Key))
+                    .Where(id => !string.IsNullOrEmpty(id)).ToHashSet(StringComparer.OrdinalIgnoreCase)!,
+                    StringComparer.OrdinalIgnoreCase);
             var supplySourceOwners = nets
                 .Where(n => !sharedIds.Contains(n.NetId) && supplySet.Contains(n.ItemId))
                 .Select(n => ownerByPortKey.GetValueOrDefault(n.SourcePort.Key))
                 .Where(id => !string.IsNullOrEmpty(id))
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var interConsumerOwnersByItem = nets
+                .Where(n => !sharedIds.Contains(n.NetId) && supplySet.Contains(n.ItemId) && !rawItems.Contains(n.ItemId))
+                .GroupBy(n => n.ItemId, StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(g => g.Key, g => g.Select(n => ownerByPortKey.GetValueOrDefault(n.TargetPort.Key))
+                    .Where(id => !string.IsNullOrEmpty(id)).ToHashSet(StringComparer.OrdinalIgnoreCase)!,
+                    StringComparer.OrdinalIgnoreCase);
+            var itemDepthMemo = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            var itemDepthVisiting = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            int IntermediateDepthFromDownstream(string item)
+            {
+                if (itemDepthMemo.TryGetValue(item, out int cached)) return cached;
+                if (!itemDepthVisiting.Add(item)) return 0;
+                int depth = 0;
+                if (interConsumerOwnersByItem.TryGetValue(item, out var consumers))
+                {
+                    foreach (var (otherItem, producers) in interProducersByItem)
+                    {
+                        if (string.Equals(otherItem, item, StringComparison.OrdinalIgnoreCase)) continue;
+                        if (consumers.Any(producers.Contains))
+                            depth = System.Math.Max(depth, 1 + IntermediateDepthFromDownstream(otherItem));
+                    }
+                }
+                itemDepthVisiting.Remove(item);
+                itemDepthMemo[item] = depth;
+                return depth;
+            }
             var feedsIntermediate = nets
                 .Where(n => !sharedIds.Contains(n.NetId) && supplySet.Contains(n.ItemId) &&
                             ownerByPortKey.TryGetValue(n.TargetPort.Key, out var dst) &&
@@ -230,6 +267,7 @@ public static partial class FlowPortMatcher
                 : 2;
             var orderedSupplies = supplyItems
                 .OrderBy(SupplyOrder)
+                .ThenBy(item => !rawItems.Contains(item) ? IntermediateDepthFromDownstream(item) : 0)
                 .ThenBy(item =>
                 {
                     int minTargetY = nets.Where(n => n.ItemId == item && !sharedIds.Contains(n.NetId))
@@ -2245,44 +2283,38 @@ public static partial class FlowPortMatcher
             int rampLen = descRamp.SweptLocalCells.Max(c => c.X) - descRamp.SweptLocalCells.Min(c => c.X) + 1;
             int rampH = descRamp.SweptLocalCells.Max(c => c.Y) - descRamp.SweptLocalCells.Min(c => c.Y) + 1;
             int rampMinZ = tailZ + 1;
+            int rampMaxZ = rampMinZ + rampLen - 1;
             int rampEntryZ = rampMinZ + rampLen;
             var entryToRamp = spineEntryExit;
-            if (turnStartZ != rampEntryZ)
+            if (tailXMin > spec.SpineEndX && !spineEast)
             {
-                // Caso a cauda fique deslocada em X (ex.: Bus 3 X=4..5), alinha na espinha antes de descer.
-                if (tailXMin > spec.SpineEndX && !spineEast)
-                {
-                    if (!AppendFlatRun(spec.SpineEndX - 1, tailXMin, alongX: true, fixedOther: spec.SpineZMin, y: spec.SpineY,
-                            heading: Direction3D.East, firstEntryCell: spineEntryExit.ExternalNeighborCell,
-                            firstEntryDir: spineEntryExit.WorldFace, out entryToRamp, forceFirstLen1: true))
-                        return null;
-                }
-                if (entryToRamp.ExternalNeighborCell.Z != rampMinZ + rampLen - 1)
-                {
-                    var rampOutFaceProbe = descRamp.Connections!.Outputs[0].Face;
-                    var rampHeadingProbe = Direction3D.East.RotateClockwiseY((int)Direction3D.North - (int)rampOutFaceProbe);
-                    var rampBoxProbe = new BoundingBox3D(new GridCoord3D(tailXMin, spec.SpineY - (rampH - 1), rampMinZ),
-                        new GridCoord3D(2, rampH, rampLen));
-                    if (!AppendPiece(descRamp, rampHeadingProbe, rampBoxProbe,
-                            entryToRamp.ExternalNeighborCell, entryToRamp.WorldFace, out var rampExitDirect))
-                        return null;
-                    var tpDirect = tailCandidates.FirstOrDefault(p => p.WorldCell == rampExitDirect.ExternalNeighborCell && p.WorldFace == rampExitDirect.WorldFace.Opposite());
-                    if (tpDirect.Definition is null) tpDirect = tailCandidates[0];
-                    return new TransportRoute(trunkNetId, sampleNet.ItemId, sampleNet.Channel, volumeRate,
-                        sourcePort, tpDirect, cells, totalCost, customChannelId: sampleNet.CustomChannelId, package: package);
-                }
+                // Caso a cauda fique deslocada em X (ex.: Bus 3 X=4..5), alinha na espinha antes de dobrar para Norte.
+                if (!AppendFlatRun(spec.SpineEndX - 1, tailXMin - 1, alongX: true, fixedOther: spec.SpineZMin, y: spec.SpineY,
+                        heading: Direction3D.East, firstEntryCell: spineEntryExit.ExternalNeighborCell,
+                        firstEntryDir: spineEntryExit.WorldFace, out entryToRamp, forceFirstLen1: true))
+                    return null;
             }
-            if (!AppendFlatRun(turnStartZ, rampEntryZ, alongX: false, fixedOther: tailXMin, y: spec.SpineY,
-                    heading: Direction3D.North, firstEntryCell: spineEntryExit.ExternalNeighborCell,
-                    firstEntryDir: spineEntryExit.WorldFace, out var northExit, forceFirstLen1: true))
-                return null;
 
             var rampOutFace = descRamp.Connections!.Outputs[0].Face;
             var rampHeading = Direction3D.East.RotateClockwiseY((int)Direction3D.North - (int)rampOutFace);
             var rampBox = new BoundingBox3D(new GridCoord3D(tailXMin, spec.SpineY - (rampH - 1), rampMinZ),
                 new GridCoord3D(2, rampH, rampLen));
+
+            WorldPort rampInputPort = entryToRamp;
+            if (entryToRamp.ExternalNeighborCell.Z >= rampEntryZ)
+            {
+                if (!AppendFlatRun(entryToRamp.ExternalNeighborCell.Z, rampEntryZ, alongX: false, fixedOther: tailXMin, y: spec.SpineY,
+                        heading: Direction3D.North, firstEntryCell: entryToRamp.ExternalNeighborCell,
+                        firstEntryDir: entryToRamp.WorldFace, out rampInputPort, forceFirstLen1: true))
+                    return null;
+            }
+            else if (entryToRamp.ExternalNeighborCell.Z != rampMaxZ)
+            {
+                return null;
+            }
+
             if (!AppendPiece(descRamp, rampHeading, rampBox,
-                    northExit.ExternalNeighborCell, northExit.WorldFace, out var rampExit))
+                    rampInputPort.ExternalNeighborCell, rampInputPort.WorldFace, out var rampExit))
                 return null;
 
             var tailPort = tailCandidates.FirstOrDefault(p => p.WorldCell == rampExit.ExternalNeighborCell && p.WorldFace == rampExit.WorldFace.Opposite());

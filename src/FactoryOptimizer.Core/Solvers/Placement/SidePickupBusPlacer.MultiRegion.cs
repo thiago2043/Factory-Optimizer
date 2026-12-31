@@ -101,6 +101,12 @@ internal static partial class SidePickupBusPlacer
                 partitions.Add(disjoint.Select(box => new BoundingBox3D(box.Min, commonSize)).ToArray());
             partitions.Add(disjoint);
         }
+        if (disjoint.Count == 1 && disjoint[0].Size.X >= 48 && disjoint[0].Size.Z >= 48)
+        {
+            var grid2x2 = SplitRegion2D(disjoint[0], 2, 2);
+            if (grid2x2.Length > 0 && partitions.All(existing => !existing.SequenceEqual(grid2x2)))
+                partitions.Add(grid2x2);
+        }
         foreach (bool alongX in new[] { true, false })
         {
             IReadOnlyList<BoundingBox3D> alternative = disjoint.Count > 1
@@ -149,7 +155,9 @@ internal static partial class SidePickupBusPlacer
                     Strategy: strategy,
                     RequiredFixedPerChain: usable.Length,
                     Chain0PreRecipeId: sample.Chain0.PreAlloc?.RecipeId,
-                    SectorBounds: bounds));
+                    SectorBounds: bounds,
+                    Chain0PreRecipeIds: sample.Chain0.PreStages.Select(s => s.Alloc.RecipeId).ToArray(),
+                    Chain1PreRecipeIds: sample.Chain1.PreStages.Select(s => s.Alloc.RecipeId).ToArray()));
             }
         }
 
@@ -222,7 +230,7 @@ internal static partial class SidePickupBusPlacer
 
     private static bool HasRequiredLShapeDimensions(BusTopology topo, LShapeGeometry shape)
     {
-        if (topo.Chain1.PreAlloc is null || topo.Chain1.PreDef is null) return false;
+        if (topo.Chain0.PreStages.Count > 1 || topo.Chain1.PreStages.Count != 1 || topo.Chain1.PreDef is null) return false;
         int wingW = shape.Wing.Size.X;
         int tileZ = shape.Bar.Size.Z;
         if (wingW < 2 * topo.BayWidth + topo.DC) return false;
@@ -751,10 +759,10 @@ internal static partial class SidePickupBusPlacer
                 sample.Chain0.FinalAlloc with { RoundedMachines = 1 },
                 sample.Chain1.FinalAlloc with { RoundedMachines = 1 }
             };
-            if (sample.Chain0.PreAlloc is not null)
-                tileAllocs.Add(sample.Chain0.PreAlloc with { RoundedMachines = 1 });
-            if (sample.Chain1.PreAlloc is not null)
-                tileAllocs.Add(sample.Chain1.PreAlloc with { RoundedMachines = 1 });
+            foreach (var (preAlloc, _) in sample.Chain0.PreStages)
+                tileAllocs.Add(preAlloc with { RoundedMachines = 1 });
+            foreach (var (preAlloc, _) in sample.Chain1.PreStages)
+                tileAllocs.Add(preAlloc with { RoundedMachines = 1 });
             foreach (var (a, _) in ext0PerTile[i]) if (a.RoundedMachines > 0) tileAllocs.Add(a);
             foreach (var (a, _) in ext1PerTile[i]) if (a.RoundedMachines > 0) tileAllocs.Add(a);
 
@@ -829,6 +837,32 @@ internal static partial class SidePickupBusPlacer
             : new GridCoord3D(region.Size.X, region.Size.Y, firstLength);
         var offset = alongX ? new GridCoord3D(firstLength, 0, 0) : new GridCoord3D(0, 0, firstLength);
         return [new(region.Min, firstSize), new(region.Min + offset, region.Size - offset)];
+    }
+
+    /// <summary>
+    /// Divide uma região contínua em uma grade 2D disjunta de setores <paramref name="nx"/>×<paramref name="nz"/>,
+    /// distribuindo eventual resto de forma uniforme para permitir reutilização de setores idênticos.
+    /// </summary>
+    internal static BoundingBox3D[] SplitRegion2D(BoundingBox3D region, int nx, int nz)
+    {
+        if (nx < 1 || nz < 1 || region.Size.X < nx || region.Size.Z < nz) return [];
+        var result = new List<BoundingBox3D>(nx * nz);
+        int zOffset = 0;
+        for (int iz = 0; iz < nz; iz++)
+        {
+            int zSize = (region.Size.Z - zOffset) / (nz - iz);
+            int xOffset = 0;
+            for (int ix = 0; ix < nx; ix++)
+            {
+                int xSize = (region.Size.X - xOffset) / (nx - ix);
+                result.Add(new BoundingBox3D(
+                    new GridCoord3D(region.Min.X + xOffset, region.Min.Y, region.Min.Z + zOffset),
+                    new GridCoord3D(xSize, region.Size.Y, zSize)));
+                xOffset += xSize;
+            }
+            zOffset += zSize;
+        }
+        return result.ToArray();
     }
 
     private static List<List<(RecipeAllocation Alloc, MachineDef Def)>>? SplitAllocations(

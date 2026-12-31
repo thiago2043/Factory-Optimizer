@@ -26,6 +26,99 @@ public static class AnchorAutoPlacer
         List<PortDef> Ports);
 
     /// <summary>
+    /// Índice espacial das portas externas das máquinas para avaliar apenas células próximas
+    /// à área ocupada por cada candidata de âncora, evitando varrer todas as portas da fábrica.
+    /// </summary>
+    private sealed class MachinePortSpatialIndex
+    {
+        public WorldPort[] Ports { get; }
+        public string?[] OwnerIds { get; }
+        public bool[] IsBypassInput { get; }
+        private readonly Dictionary<GridCoord3D, List<int>> _nearByCell = new();
+        private readonly Dictionary<GridCoord3D, List<int>> _tightByCell = new();
+
+        public MachinePortSpatialIndex(FactoryLayout layout, IReadOnlyList<WorldPort> allMachinePorts, int minTransportSpan)
+        {
+            Ports = allMachinePorts.ToArray();
+            OwnerIds = new string?[Ports.Length];
+            IsBypassInput = new bool[Ports.Length];
+
+            static void AddCell(Dictionary<GridCoord3D, List<int>> map, GridCoord3D cell, int index)
+            {
+                if (!map.TryGetValue(cell, out var list))
+                {
+                    list = new List<int>(2);
+                    map[cell] = list;
+                }
+                list.Add(index);
+            }
+
+            for (int i = 0; i < Ports.Length; i++)
+            {
+                var mp = Ports[i];
+                string? ownerId = layout.GetPlaceableIdsAt(mp.WorldCell).FirstOrDefault();
+                OwnerIds[i] = ownerId;
+
+                bool bypass = ownerId is not null &&
+                    layout.Placeables.TryGetValue(ownerId, out var ownerPl) &&
+                    ownerPl is MachineInstance mi &&
+                    mi.Definition.IsBypassInput(mp.Definition.Id);
+                IsBypassInput[i] = bypass;
+
+                var nearCell = mp.ExternalNeighborCell;
+                AddCell(_nearByCell, nearCell, i);
+
+                if (minTransportSpan < 2)
+                    continue;
+
+                if (mp.Definition.Direction != PortDirection.Input)
+                {
+                    bool alreadyDirect = layout.Physics.AllowDirectCoupling && layout.IsCellOccupiedByPlaceable(nearCell);
+                    if (!alreadyDirect)
+                    {
+                        for (int step = 2; step <= minTransportSpan; step++)
+                            AddCell(_tightByCell, mp.WorldCell.Step(mp.WorldFace, step), i);
+                    }
+                }
+                else if (!mp.WorldFace.IsVertical() && ownerId is not null && !bypass)
+                {
+                    for (int step = 2; step <= minTransportSpan; step++)
+                        AddCell(_tightByCell, mp.WorldCell.Step(mp.WorldFace, step), i);
+                }
+            }
+        }
+
+        public void CollectHits(BoundingBox3D bounds, HashSet<int> nearHits, HashSet<int> tightHits)
+        {
+            nearHits.Clear();
+            tightHits.Clear();
+            var max = bounds.MaxExclusive;
+            for (int y = bounds.Min.Y; y < max.Y; y++)
+            {
+                for (int z = bounds.Min.Z; z < max.Z; z++)
+                {
+                    for (int x = bounds.Min.X; x < max.X; x++)
+                    {
+                        var cell = new GridCoord3D(x, y, z);
+                        if (_nearByCell.TryGetValue(cell, out var nList))
+                        {
+                            foreach (int idx in nList)
+                                nearHits.Add(idx);
+                        }
+                        if (_tightByCell.TryGetValue(cell, out var tList))
+                        {
+                            foreach (int idx in tList)
+                                tightHits.Add(idx);
+                        }
+                    }
+                }
+            }
+            if (nearHits.Count > 0 && tightHits.Count > 0)
+                tightHits.ExceptWith(nearHits);
+        }
+    }
+
+    /// <summary>
     /// Identifica se o ID da âncora corresponde a uma cópia gerada automaticamente por
     /// execuções anteriores do otimizador (<c>#auto</c>, <c>-modulo-</c> ou <c>-res-</c>).
     /// </summary>
@@ -129,6 +222,8 @@ public static class AnchorAutoPlacer
         var allMachinePorts = layout.Placeables.Values
             .SelectMany(p => p.GetExternalPorts())
             .ToList();
+        int minTransportSpan = ComputeMinSolidTransportSpan(routingOptions);
+        var portIndex = new MachinePortSpatialIndex(layout, allMachinePorts, minTransportSpan);
 
         var baseUsedBox = layout.ComputeUsedBoundingBox() ?? new BoundingBox3D(workingSpace.OverallBounds.Min, GridCoord3D.One);
 
@@ -166,6 +261,7 @@ public static class AnchorAutoPlacer
 
             List<FixedAnchor>? bestSellSet = null;
             double bestCombinedCost = double.PositiveInfinity;
+            int noImproveStreak = 0;
 
             for (int targetCount = minDesired; targetCount <= maxDesired; targetCount++)
             {
@@ -180,7 +276,7 @@ public static class AnchorAutoPlacer
                 {
                     var placed = FindBestPlacementForAnchor(
                         templatesForK[i], clusters[i], layout, trialSpace,
-                        allMachinePorts, baseUsedBox, routingOptions, intermediateProducerIds);
+                        portIndex, baseUsedBox, routingOptions, minTransportSpan, intermediateProducerIds);
                     trialSpace = trialSpace.WithAnchor(placed);
                     trialPlaced.Add(placed);
 
@@ -208,6 +304,13 @@ public static class AnchorAutoPlacer
                 {
                     bestCombinedCost = combinedCost;
                     bestSellSet = trialPlaced;
+                    noImproveStreak = 0;
+                }
+                else
+                {
+                    noImproveStreak++;
+                    if (targetCount >= minDesired + 2 && noImproveStreak >= 3)
+                        break;
                 }
             }
 
@@ -235,7 +338,7 @@ public static class AnchorAutoPlacer
             {
                 var placed = FindBestPlacementForAnchor(
                     autoSources[i], clusters[i], layout, workingSpace,
-                    allMachinePorts, baseUsedBox, routingOptions);
+                    portIndex, baseUsedBox, routingOptions, minTransportSpan);
 
                 workingSpace = workingSpace.WithAnchor(placed);
                 placedAnchorsById[placed.InstanceId] = placed;
@@ -330,9 +433,10 @@ public static class AnchorAutoPlacer
         List<DemandEndpoint> demands,
         FactoryLayout layout,
         BuildSpace workingSpace,
-        List<WorldPort> allMachinePorts,
+        MachinePortSpatialIndex portIndex,
         BoundingBox3D baseUsedBox,
         RoutingOptions? routingOptions,
+        int minTransportSpan,
         HashSet<string>? intermediateProducerIds = null)
     {
         double beltCap = template.AutoPortChannel == FlowChannel.Solid && template.AutoPortCustomChannelId is null
@@ -346,7 +450,9 @@ public static class AnchorAutoPlacer
         int neededPorts = ComputeRequiredPorts(demands, effectiveCap, allowMixed);
 
         var variants = GenerateSizeVariants(template, neededPorts, demands.Count, layout.Ruleset);
-        int minTransportSpan = ComputeMinSolidTransportSpan(routingOptions);
+        var demandPortKeys = demands.Select(d => d.Port.Key).ToHashSet();
+        var nearHits = new HashSet<int>();
+        var tightHits = new HashSet<int>();
 
         FixedAnchor? bestAnchor = null;
         double bestScore = double.PositiveInfinity;
@@ -366,7 +472,8 @@ public static class AnchorAutoPlacer
                         continue;
 
                     double score = ScoreCandidate(
-                        candidate, demands, neededPorts, layout, workingSpace, allMachinePorts, baseUsedBox, minTransportSpan, intermediateProducerIds);
+                        candidate, demands, demandPortKeys, neededPorts, layout, workingSpace, portIndex,
+                        nearHits, tightHits, baseUsedBox, minTransportSpan, intermediateProducerIds);
 
                     if (score < bestScore - 1e-9)
                     {
@@ -397,7 +504,8 @@ public static class AnchorAutoPlacer
                                 var candidate = template.WithPlacement(new GridCoord3D(x, y, z), variant.Size, rot, variant.Ports);
                                 if (!IsValidAnchorPlacement(candidate, layout, workingSpace)) continue;
                                 double score = ScoreCandidate(
-                                    candidate, demands, neededPorts, layout, workingSpace, allMachinePorts, baseUsedBox, minTransportSpan, intermediateProducerIds);
+                                    candidate, demands, demandPortKeys, neededPorts, layout, workingSpace, portIndex,
+                                    nearHits, tightHits, baseUsedBox, minTransportSpan, intermediateProducerIds);
                                 if (score < bestScore - 1e-9)
                                 {
                                     bestScore = score;
@@ -702,10 +810,13 @@ public static class AnchorAutoPlacer
     private static double ScoreCandidate(
         FixedAnchor candidate,
         List<DemandEndpoint> demands,
+        HashSet<(GridCoord3D, Direction3D, string)> demandPortKeys,
         int neededPorts,
         FactoryLayout layout,
         BuildSpace space,
-        List<WorldPort> allMachinePorts,
+        MachinePortSpatialIndex portIndex,
+        HashSet<int> nearHits,
+        HashSet<int> tightHits,
         BoundingBox3D baseUsedBox,
         int minTransportSpan = 1,
         HashSet<string>? intermediateProducerIds = null)
@@ -751,7 +862,6 @@ public static class AnchorAutoPlacer
         score += bounds.Min.Y * 4.5;
 
         // 2. Evita selar portas de máquinas que NÃO se conectam diretamente com esta âncora
-        var demandPortKeys = demands.Select(d => d.Port.Key).ToHashSet();
         var directlyCoupledOwners = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var directlyCoupledDemands = new HashSet<(GridCoord3D, Direction3D, string)>();
         if (layout.Physics.AllowDirectCoupling)
@@ -798,50 +908,32 @@ public static class AnchorAutoPlacer
             return false;
         }
 
-        foreach (var mp in allMachinePorts)
-        {
-            string? ownerId = layout.GetPlaceableIdsAt(mp.WorldCell).FirstOrDefault();
-            bool touchesNear = bounds.Contains(mp.ExternalNeighborCell);
-            if (!touchesNear)
-            {
-                // Evita estacionar a SellZone em vão estreito (< minTransportSpan) na frente de uma saída não-acoplada
-                // OU na frente da única entrada horizontal livre de um buffer de máquina (evita fechar corredor de esteira larga).
-                if (minTransportSpan >= 2 && mp.Definition.Direction != PortDirection.Input
-                    && (ownerId is null || !directlyCoupledOwners.Contains(ownerId)))
-                {
-                    bool alreadyDirect = layout.Physics.AllowDirectCoupling && layout.IsCellOccupiedByPlaceable(mp.ExternalNeighborCell);
-                    if (!alreadyDirect)
-                    {
-                        for (int step = 2; step <= minTransportSpan; step++)
-                        {
-                            if (bounds.Contains(mp.WorldCell.Step(mp.WorldFace, step)))
-                            {
-                                bool isIntermTight = ownerId is not null && intermediateProducerIds is { Count: > 0 } && intermediateProducerIds.Contains(ownerId);
-                                score += isIntermTight ? 900.0 : (demandPortKeys.Contains(mp.Key) ? 320.0 : 220.0);
-                                break;
-                            }
-                        }
-                    }
-                }
-                else if (minTransportSpan >= 2 && mp.Definition.Direction == PortDirection.Input && !mp.WorldFace.IsVertical() &&
-                    ownerId is not null && layout.Placeables.TryGetValue(ownerId, out var inOwnerPl) &&
-                    !(inOwnerPl is MachineInstance inMi && inMi.Definition.IsBypassInput(mp.Definition.Id)))
-                {
-                    bool blocksTightEntry = false;
-                    for (int step = 2; step <= minTransportSpan; step++)
-                    {
-                        if (bounds.Contains(mp.WorldCell.Step(mp.WorldFace, step)))
-                        {
-                            blocksTightEntry = true;
-                            break;
-                        }
-                    }
-                    if (blocksTightEntry && !HasAlternativeFreeInputForSameBuffer(inOwnerPl, mp, requireHorizontal: true))
-                        score += 180.0;
-                }
-                continue;
-            }
+        portIndex.CollectHits(bounds, nearHits, tightHits);
 
+        foreach (int idx in tightHits)
+        {
+            var mp = portIndex.Ports[idx];
+            string? ownerId = portIndex.OwnerIds[idx];
+            if (mp.Definition.Direction != PortDirection.Input)
+            {
+                if (ownerId is null || !directlyCoupledOwners.Contains(ownerId))
+                {
+                    bool isIntermTight = ownerId is not null && intermediateProducerIds is { Count: > 0 } && intermediateProducerIds.Contains(ownerId);
+                    score += isIntermTight ? 900.0 : (demandPortKeys.Contains(mp.Key) ? 320.0 : 220.0);
+                }
+            }
+            else if (ownerId is not null && layout.Placeables.TryGetValue(ownerId, out var inOwnerPl) &&
+                     !portIndex.IsBypassInput[idx] &&
+                     !HasAlternativeFreeInputForSameBuffer(inOwnerPl, mp, requireHorizontal: true))
+            {
+                score += 180.0;
+            }
+        }
+
+        foreach (int idx in nearHits)
+        {
+            var mp = portIndex.Ports[idx];
+            string? ownerId = portIndex.OwnerIds[idx];
             if (directlyCoupledDemands.Contains(mp.Key)) continue;
 
             // Portas secundárias/bypass na mesma face de uma máquina que já acopla direto com esta âncora não são bloqueio,
@@ -851,7 +943,7 @@ public static class AnchorAutoPlacer
                 if (mp.Definition.Direction != PortDirection.Input)
                     continue;
                 if (layout.Placeables.TryGetValue(ownerId, out var coupledPl) &&
-                    (coupledPl is MachineInstance coupledMi && coupledMi.Definition.IsBypassInput(mp.Definition.Id) ||
+                    (portIndex.IsBypassInput[idx] ||
                      HasAlternativeFreeInputForSameBuffer(coupledPl, mp, requireHorizontal: !mp.WorldFace.IsVertical())))
                 {
                     continue;
@@ -865,7 +957,7 @@ public static class AnchorAutoPlacer
             }
             else if (ownerId is not null && layout.Placeables.TryGetValue(ownerId, out var ownerPl))
             {
-                if (ownerPl is MachineInstance mi && mi.Definition.IsBypassInput(mp.Definition.Id))
+                if (portIndex.IsBypassInput[idx])
                     continue;
 
                 bool hasOtherFreeHoriz = HasAlternativeFreeInputForSameBuffer(ownerPl, mp, requireHorizontal: !mp.WorldFace.IsVertical());

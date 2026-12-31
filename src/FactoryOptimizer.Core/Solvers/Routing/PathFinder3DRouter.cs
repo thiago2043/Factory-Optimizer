@@ -149,26 +149,30 @@ public sealed class PathFinder3DRouter : IRoutingSolver
         public readonly GridCoord3D[] SweptRel;
         public readonly PreparedOutput[] Outputs;
         public readonly bool IsFirstCompat;
+        public readonly bool IsRoundRobinByFace;
         public readonly bool HorizTurnsOnly;
         public readonly bool IsAirSegment;
         public readonly int StackSize;
         public readonly int InputHorizontalSight;
         public readonly int DropReceiveBonus;
         public readonly int ContactDepth;
+        public readonly int InputIndex;
 
         public PreparedInputEntry(
             TransportPieceDef piece, Direction3D heading, GridCoord3D inputRel, GridCoord3D contactRel, bool beltInput,
             GridCoord3D[] sweptRel, PreparedOutput[] outputs,
             bool isFirstCompat, bool horizTurnsOnly, bool isAirSegment, int stackSize,
-            int inputHorizontalSight = 1, int dropReceiveBonus = 0, int contactDepth = 0)
+            int inputHorizontalSight = 1, int dropReceiveBonus = 0, int contactDepth = 0,
+            bool isRoundRobinByFace = false, int inputIndex = -1)
         {
             Piece = piece; Heading = heading; InputRel = inputRel; ContactRel = contactRel; BeltInput = beltInput;
             SweptRel = sweptRel; Outputs = outputs;
-            IsFirstCompat = isFirstCompat; HorizTurnsOnly = horizTurnsOnly;
+            IsFirstCompat = isFirstCompat; IsRoundRobinByFace = isRoundRobinByFace; HorizTurnsOnly = horizTurnsOnly;
             IsAirSegment = isAirSegment; StackSize = stackSize;
             InputHorizontalSight = inputHorizontalSight;
             DropReceiveBonus = dropReceiveBonus;
             ContactDepth = contactDepth;
+            InputIndex = inputIndex;
         }
     }
 
@@ -245,6 +249,7 @@ public sealed class PathFinder3DRouter : IRoutingSolver
             if (piece.Connections is not { } settings) continue;
             var headings = piece.AllowedHeadings.Count > 0 ? piece.AllowedHeadings : HorizontalHeadings;
             bool isFirstCompat = settings.Distribution == OutputDistribution.FirstCompatible;
+            bool isRoundRobinByFace = settings.Distribution == OutputDistribution.RoundRobinByFace;
             bool horizTurnsOnly = piece.IsJunctionOnly && !piece.AllowsTurns;
             bool isAirSegment = piece.SegmentKind is TransportSegmentKind.FreefallDrop or TransportSegmentKind.BallisticArc;
 
@@ -269,9 +274,10 @@ public sealed class PathFinder3DRouter : IRoutingSolver
                     for (int si = 0; si < sweptRel.Length; si++)
                         if (sweptRel[si] != anchor) stepRelList.Add(sweptRel[si]);
                     stepRelList.Add(anchor);
+                    bool portNeedsBelt = needsBelt && !port.BypassBeltInputRequirement;
                     var dropRules = FactoryRuleEvaluator.GetDropSightRules(layout, piece.Id, outDir, port.MaxDropSightHeight, piece.Tags);
                     outList.Add(new PreparedOutput(rank, index, outDir, outRel,
-                        dropRules is null ? port.MaxDropSightHeight : dropRules.SearchHeight, needsBelt, dropRules, stepRelList.ToArray(),
+                        dropRules is null ? port.MaxDropSightHeight : dropRules.SearchHeight, portNeedsBelt, dropRules, stepRelList.ToArray(),
                         port.MaxHorizontalSight ?? 1));
                 }
                 if (outList.Count == 0) continue;
@@ -292,11 +298,24 @@ public sealed class PathFinder3DRouter : IRoutingSolver
                     }
                     bool isBelt = piece.IsBeltInputPort(input);
                     int inHoriz = input.MaxHorizontalSight ?? 1;
+                    int inputIndex = -1;
+                    if (settings.InputPorts is { Count: > 0 } declaredInputs)
+                    {
+                        for (int di = 0; di < declaredInputs.Count; di++)
+                        {
+                            if (declaredInputs[di].Cell == input.Cell && declaredInputs[di].Face == input.Face)
+                            {
+                                inputIndex = di;
+                                break;
+                            }
+                        }
+                    }
                     for (var contact = input.Cell; piece.OccupiesLocalCell(contact); contact = contact.Step(input.Face))
                         bucket.Add(new PreparedInputEntry(piece, heading, inputRel, TransportPieceDef.OrientOffset(contact, heading),
                             isBelt, sweptRel, outputsArr,
                             isFirstCompat, horizTurnsOnly, isAirSegment, piece.StackSize,
-                            inHoriz, input.DropReceiveBonus, input.Cell.ManhattanDistanceTo(contact)));
+                            inHoriz, input.DropReceiveBonus, input.Cell.ManhattanDistanceTo(contact),
+                            isRoundRobinByFace, inputIndex));
                 }
             }
         }
@@ -473,7 +492,7 @@ public sealed class PathFinder3DRouter : IRoutingSolver
         ActiveFanoutGroups.Value = fanoutMap.Count > 0 ? fanoutMap : null;
         ActiveSplitPlans.Value = splitPlans.Count > 0 ? splitPlans : null;
         var rrPieceIdSet = transportCatalogAll
-            .Where(p => p.Connections is { Distribution: OutputDistribution.RoundRobin, Outputs.Count: > 1 })
+            .Where(p => p.Connections is { IsRoundRobinDistribution: true, EffectiveBranchCount: > 1 })
             .Select(p => p.Id)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
         ActiveRoundRobinPieceIds.Value = rrPieceIdSet.Count > 0 ? rrPieceIdSet : null;
@@ -696,10 +715,12 @@ public sealed class PathFinder3DRouter : IRoutingSolver
             }
         }
 
-        // Pass 1 sequencial com aborto imediato em falha estatica ou congestao irreversivel
+        // Pass 1 sequencial com aborto imediato em falha estatica, estouro repetido de limite A* ou congestao irreversivel
         int pass1ConflictCap = System.Math.Max(36, orderedNets.Count);
         int pass1FailedConflictCap = System.Math.Max(24, (int)(orderedNets.Count * 0.75));
         int pass1FailCap = System.Math.Max(4, orderedNets.Count / 10);
+        int pass1NodeLimitFails = 0;
+        bool pass1FastFailed = false;
         for (int ni = 0; ni < orderedNets.Count; ni++)
         {
             OptimizationRunContext.EnforceResourceGuard(allowGc: false);
@@ -711,12 +732,20 @@ public sealed class PathFinder3DRouter : IRoutingSolver
             if (route is null)
             {
                 failedIds.Add(net.NetId);
-                bool staticNow = diag.TryGetValue(net.NetId, out var dNow) && IsStaticUnroutableDiag(dNow);
-                if (staticNow || (!opt.DisableNegotiationFastFail && failedIds.Count > pass1FailCap))
+                string? dNow = diag.TryGetValue(net.NetId, out var dVal) ? dVal : null;
+                bool staticNow = dNow is not null && IsStaticUnroutableDiag(dNow);
+                if (dNow is not null && dNow.StartsWith("A*_NODE_LIMIT", StringComparison.Ordinal))
+                    pass1NodeLimitFails++;
+                if (staticNow || (!opt.DisableNegotiationFastFail && (
+                    failedIds.Count > pass1FailCap ||
+                    pass1NodeLimitFails >= 4 ||
+                    (failedIds.Count >= 3 && swRoute.ElapsedMilliseconds >= 20_000) ||
+                    (failedIds.Count >= 2 && swRoute.ElapsedMilliseconds >= 45_000))))
                 {
+                    pass1FastFailed = true;
                     for (int ri = ni + 1; ri < orderedNets.Count; ri++)
                         failedIds.Add(orderedNets[ri].NetId);
-                    OptimizationRunContext.Log($"FASTFAIL_ABORTED_PASS1 at={ni + 1}/{orderedNets.Count} static={staticNow} failed={failedIds.Count} ({swRoute.ElapsedMilliseconds}ms)");
+                    OptimizationRunContext.Log($"FASTFAIL_ABORTED_PASS1 at={ni + 1}/{orderedNets.Count} static={staticNow} nodeLimit={pass1NodeLimitFails} failed={failedIds.Count} ({swRoute.ElapsedMilliseconds}ms)");
                     break;
                 }
             }
@@ -730,6 +759,7 @@ public sealed class PathFinder3DRouter : IRoutingSolver
                     int curConf = CountCongestedCells(cellOccupancy, opt);
                     if (!opt.DisableNegotiationFastFail && (curConf > pass1ConflictCap || (failedIds.Count > 0 && curConf > pass1FailedConflictCap)))
                     {
+                        pass1FastFailed = true;
                         for (int ri = ni + 1; ri < orderedNets.Count; ri++)
                             failedIds.Add(orderedNets[ri].NetId);
                         OptimizationRunContext.Log($"FASTFAIL_ABORTED_PASS1 at={ni + 1}/{orderedNets.Count} conf={curConf} failed={failedIds.Count} ({swRoute.ElapsedMilliseconds}ms)");
@@ -742,7 +772,8 @@ public sealed class PathFinder3DRouter : IRoutingSolver
         // Portfolio paralelo de ordens alternativas quando Pass 1 teve conflitos/falhas nao estaticas
         bool pass1StaticFail = failedIds.Any(id => diag.TryGetValue(id, out var d) && IsStaticUnroutableDiag(d));
         int pass1Conflicts = CountCongestedCells(cellOccupancy, opt);
-        bool pass1ExcessiveCongestion = failedIds.Count > pass1FailCap
+        bool pass1ExcessiveCongestion = pass1FastFailed
+            || failedIds.Count > pass1FailCap
             || pass1Conflicts > pass1ConflictCap
             || (failedIds.Count > 0 && pass1Conflicts > pass1FailedConflictCap);
         if (!pass1StaticFail && !pass1ExcessiveCongestion && (failedIds.Count > 0 || pass1Conflicts > 0))
@@ -964,7 +995,7 @@ public sealed class PathFinder3DRouter : IRoutingSolver
                             cUsers.TryGetValue(id, out var entry) &&
                             entry.Segment.PieceId is not null &&
                             pieceLookup.TryGetValue(entry.Segment.PieceId, out var cPiece) &&
-                            cPiece.Connections is { Distribution: OutputDistribution.RoundRobin, Outputs.Count: > 1 })
+                            cPiece.Connections is { IsRoundRobinDistribution: true, EffectiveBranchCount: > 1 })
                         {
                             fullRipGroups.Add(sp.GroupKey);
                             break;
@@ -1458,9 +1489,10 @@ public sealed class PathFinder3DRouter : IRoutingSolver
         bool needsUpward = goalCells.Length > 0 && goalCells.All(g => g.Y > startCell.Y);
 
         static bool IsHeavyContainerPiece(TransportPieceDef p) =>
-            p.Connections is { Distribution: OutputDistribution.RoundRobin, Outputs.Count: > 1 }
+            p.Connections is { IsRoundRobinDistribution: true, EffectiveBranchCount: > 1 }
             || p.StackSize > 1
-            || p.TakeUnitsPerVolume > 0;
+            || p.TakeUnitsPerVolume > 0
+            || (p.IsFilter && p.BufferCapacity > 0);
 
         static bool IsBulkyRampPiece(TransportPieceDef p) =>
             p.SegmentKind is TransportSegmentKind.RampOrLiftUp or TransportSegmentKind.RampOrLiftDown
@@ -1471,6 +1503,7 @@ public sealed class PathFinder3DRouter : IRoutingSolver
 
         bool requireRoundRobinSplit = false;
         int requiredSplitterDepth = 0;
+        int requiredSplitterArity = 0;
         double fanoutTotalRate = net.RequiredRatePerSecond;
         RoundRobinFanoutGuide.NetSplitPlan? splitPlan = null;
         Dictionary<string, AssignedSplitterNode>? assignedSplitterNodes = null;
@@ -1481,6 +1514,7 @@ public sealed class PathFinder3DRouter : IRoutingSolver
             splitPlan = plannedSplit;
             requireRoundRobinSplit = true;
             requiredSplitterDepth = plannedSplit.RequiredDepth;
+            requiredSplitterArity = plannedSplit.Arity;
             fanoutTotalRate = plannedSplit.GroupTotalRate;
             if (routedContext is { Count: > 0 })
             {
@@ -1494,23 +1528,102 @@ public sealed class PathFinder3DRouter : IRoutingSolver
             if (srcOwnerId is not null &&
                 ActiveFanoutGroups.Value is { } fg &&
                 fg.TryGetValue((srcOwnerId, net.ItemId.ToLowerInvariant()), out var fInfo) &&
-                RoundRobinFanoutGuide.TrySelectArityAndDepth(allActivePieces, fInfo.TargetCount, fInfo.TotalRate, out _, out int fallbackDepth))
+                RoundRobinFanoutGuide.TrySelectArityAndDepth(allActivePieces, fInfo.TargetCount, fInfo.TotalRate, out int fallbackArity, out int fallbackDepth))
             {
                 requireRoundRobinSplit = true;
                 requiredSplitterDepth = fallbackDepth;
+                requiredSplitterArity = fallbackArity;
                 fanoutTotalRate = fInfo.TotalRate;
             }
         }
 
+        List<TransportPieceDef> SelectCanonicalSplitPieces(List<TransportPieceDef> sourcePieces, int targetArity, bool includeRamps)
+        {
+            var basePieces = sourcePieces
+                .Where(p => !IsHeavyContainerPiece(p) && (includeRamps || !IsBulkyRampPiece(p)))
+                .ToList();
+            var assignedPieceIds = assignedSplitterNodes?.Values
+                .Select(n => n.PieceId)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+            var selectedSplitters = new List<TransportPieceDef>();
+            var selectedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            void AddSplitter(TransportPieceDef p)
+            {
+                if (selectedIds.Add(p.Id))
+                    selectedSplitters.Add(p);
+            }
+
+            if (assignedPieceIds is { Count: > 0 })
+            {
+                foreach (var p in sourcePieces.Where(p => assignedPieceIds.Contains(p.Id)))
+                    AddSplitter(p);
+            }
+
+            var matchingArity = sourcePieces
+                .Where(p => p.Connections is { IsRoundRobinDistribution: true, HasUniformEqualSplit: true } c &&
+                    (targetArity < 2 || c.EffectiveBranchCount == targetArity))
+                .ToList();
+
+            // Prioridade 1: divisor horizontal neutro (evita explorar elevadores/droppers/filtros sem necessidade).
+            var neutral = matchingArity
+                .Where(p => p.TakeUnitsPerVolume == 0 && !p.IsFilter && p.StackSize == 1 &&
+                    p.LocalInputPorts.Any(ip => !ip.Face.IsVertical()) &&
+                    p.Connections!.Outputs.All(o => !o.Face.IsVertical()))
+                .OrderBy(p => p.IsSplitter ? 0 : 1)
+                .ThenBy(p => p.RoutingCost)
+                .ThenBy(p => p.SweptLocalCells.Count)
+                .ThenBy(p => p.Id, StringComparer.OrdinalIgnoreCase)
+                .FirstOrDefault();
+            if (neutral is not null)
+                AddSplitter(neutral);
+
+            double maxLooseRate = basePieces
+                .Where(p => p.IsFlatHorizontal && p.SegmentKind is not (TransportSegmentKind.FreefallDrop or TransportSegmentKind.BallisticArc))
+                .Select(p => System.Math.Min(p.MaxRatePerSecond, opt.MaxChannelRatePerCell))
+                .DefaultIfEmpty(0.0)
+                .Max();
+            bool needsPacker = mustPackBeforeArrival ||
+                ActivePackCollectors.Value?.Contains(net.NetId) == true ||
+                (maxLooseRate > 1e-6 && fanoutTotalRate > maxLooseRate + 1e-6);
+            if (needsPacker)
+            {
+                var packerSplitter = matchingArity
+                    .Where(p => p.StackSize > 1 && p.TakeUnitsPerVolume == 0)
+                    .OrderBy(p => p.RoutingCost)
+                    .ThenBy(p => p.SweptLocalCells.Count)
+                    .ThenBy(p => p.Id, StringComparer.OrdinalIgnoreCase)
+                    .FirstOrDefault();
+                if (packerSplitter is not null)
+                    AddSplitter(packerSplitter);
+            }
+
+            // Fallback (ex.: catálogos compactos sem divisor neutro): mantém apenas divisores exatos da aridade exigida.
+            if (selectedSplitters.Count == 0)
+            {
+                foreach (var p in matchingArity)
+                    AddSplitter(p);
+            }
+
+            basePieces.AddRange(selectedSplitters);
+            return basePieces;
+        }
+
         if (requireRoundRobinSplit)
         {
-            var splitPieces = (!needsUpward && hasBulkyRamp)
-                ? allActivePieces.Where(p => !IsBulkyRampPiece(p)).ToList()
-                : allActivePieces;
-            var splitRoute = RunAStar(splitPieces, requireDepth: requiredSplitterDepth);
+            var canonicalPieces = SelectCanonicalSplitPieces(allActivePieces, requiredSplitterArity, includeRamps: needsUpward || !hasBulkyRamp);
+            var splitRoute = RunAStar(canonicalPieces, requireDepth: requiredSplitterDepth);
             if (splitRoute is not null)
                 return splitRoute;
             if (!needsUpward && hasBulkyRamp)
+            {
+                var canonicalWithRamps = SelectCanonicalSplitPieces(allActivePieces, requiredSplitterArity, includeRamps: true);
+                splitRoute = RunAStar(canonicalWithRamps, requireDepth: requiredSplitterDepth);
+                if (splitRoute is not null)
+                    return splitRoute;
+                canonicalPieces = canonicalWithRamps;
+            }
+            if (allActivePieces.Count <= 8 && canonicalPieces.Count < allActivePieces.Count)
             {
                 splitRoute = RunAStar(allActivePieces, requireDepth: requiredSplitterDepth);
                 if (splitRoute is not null)
@@ -1522,18 +1635,36 @@ public sealed class PathFinder3DRouter : IRoutingSolver
 
         if (mustPackBeforeArrival || ActivePackCollectors.Value?.Contains(net.NetId) == true)
         {
-            var packed = RunAStar(allActivePieces, requireDepth: 0, requirePacked: true);
+            var packPieces = allActivePieces.Where(p => !IsHeavyContainerPiece(p) || p.StackSize > 1).ToList();
+            var packed = RunAStar(packPieces, requireDepth: 0, requirePacked: true);
+
+            // Só recorre a elevadores verticais quando o destino está acima e há contêiner que sobe (face Up);
+            // nunca libera todos os divisores/filtros/droppers irrelevantes em rotas planas ou descendentes.
+            if (packed is null && mustPackBeforeArrival && needsUpward)
+            {
+                var verticalLifters = allActivePieces
+                    .Where(p => IsHeavyContainerPiece(p) && p.StackSize == 1 &&
+                                p.Connections?.Outputs.Any(o => o.Face == Direction3D.Up) == true)
+                    .ToList();
+                if (verticalLifters.Count > 0)
+                {
+                    var packWithLift = packPieces.Concat(verticalLifters).Distinct().ToList();
+                    packed = RunAStar(packWithLift, requireDepth: 0, requirePacked: true);
+                }
+            }
             if (packed is not null || mustPackBeforeArrival) return packed;
         }
 
+        double looseRequiredRate = net.SourceUnitsPerVolume == 1 ? net.RequiredRatePerSecond : 0;
+        double packedRequiredRate = net.SourceUnitsPerVolume > 1 ? net.RequiredRatePerSecond : 0;
         bool triedUsableSimple = false;
         TransportRoute? conflictedSimpleRoute = null;
-        if (!needsUpward && net.SourceUnitsPerVolume == 1 && (hasHeavyContainer || hasBulkyRamp))
+        if (!needsUpward && (hasHeavyContainer || hasBulkyRamp))
         {
             var simplePieces = allActivePieces.Where(p => !IsHeavyContainerPiece(p) && !IsBulkyRampPiece(p)).ToList();
             bool hasUsableSimple = simplePieces.Any(p =>
                 p.SegmentKind is not (TransportSegmentKind.FreefallDrop or TransportSegmentKind.BallisticArc) &&
-                p.SupportsRates(net.RequiredRatePerSecond, 0));
+                p.SupportsRates(looseRequiredRate, packedRequiredRate));
             if (hasUsableSimple)
             {
                 triedUsableSimple = true;
@@ -1554,12 +1685,12 @@ public sealed class PathFinder3DRouter : IRoutingSolver
             }
         }
 
-        if (net.SourceUnitsPerVolume == 1 && (hasHeavyContainer || hasBulkyRamp) && (needsUpward || hasBulkyRamp))
+        if ((hasHeavyContainer || hasBulkyRamp) && (needsUpward || hasBulkyRamp))
         {
             var noContainerPieces = allActivePieces.Where(p => !IsHeavyContainerPiece(p)).ToList();
             bool hasUsable = noContainerPieces.Any(p =>
                 p.SegmentKind is not (TransportSegmentKind.FreefallDrop or TransportSegmentKind.BallisticArc) &&
-                p.SupportsRates(net.RequiredRatePerSecond, 0));
+                p.SupportsRates(looseRequiredRate, packedRequiredRate));
             if (hasUsable)
             {
                 var rampRoute = RunAStar(noContainerPieces, requireDepth: 0);
@@ -1737,7 +1868,7 @@ bool hasNearbySiblingRr = false;
                     if (u.Segment.PieceId is not null && u.Segment.PieceOrigin is { } po &&
                         po.ManhattanDistanceTo(startCell) <= 16 &&
                         pieceLookup.TryGetValue(u.Segment.PieceId, out var ep) &&
-                        ep.Connections is { Distribution: OutputDistribution.RoundRobin, Outputs.Count: > 1 })
+                        ep.Connections is { IsRoundRobinDistribution: true, EffectiveBranchCount: > 1 })
                     {
                         hasNearbySiblingRr = true;
                         break;
@@ -1754,7 +1885,7 @@ bool hasNearbySiblingRr = false;
             {
                 if (p.IsTeleporter || p.IsJunctionOnly || p.SegmentKind != TransportSegmentKind.BeltOrPipe || p.Connections is null)
                     continue;
-                if (p.Connections.Distribution == OutputDistribution.RoundRobin)
+                if (p.Connections.IsRoundRobinDistribution)
                     continue;
                 // Em coordenadas locais (heading East = +X), a largura transversal da esteira é o span em Z.
                 int w = p.SweptLocalCells.Max(c => c.Z) - p.SweptLocalCells.Min(c => c.Z) + 1;
@@ -1979,6 +2110,27 @@ bool hasNearbySiblingRr = false;
             var piece = pieceLookup.GetValueOrDefault(id);
             if (piece?.Connections is not { } settings) continue;
 
+            if (settings.InputInterferenceRules is { Count: > 0 })
+            {
+                bool anyInputBlocked = false;
+                foreach (var use in uses)
+                {
+                    if (use.Cell.PieceEntryCell is { } ec && use.Cell.PieceEntryDirection is { } ed &&
+                        piece.TryFindDeclaredInputIndex(origin, heading, ec, ed.Opposite(), out int inIdx, out _) &&
+                        TransportInputRules.IsInputBlockedByInterference(layout, piece, origin, heading, inIdx, cell => occupied[cell]))
+                    {
+                        anyInputBlocked = true;
+                        failedIds.Add(use.Route.NetId);
+                        diag[use.Route.NetId] = $"VAL_INPUT_BLOCKED({id}@{origin}h={heading}, in={inIdx})";
+                    }
+                }
+                if (anyInputBlocked)
+                {
+                    offendingInstances?.Add((id, origin, heading));
+                    continue;
+                }
+            }
+
             foreach (var itemGroup in uses.GroupBy(use => use.Route.ItemId))
             {
                 var net = netById[itemGroup.First().Route.NetId];
@@ -1999,20 +2151,61 @@ bool hasNearbySiblingRr = false;
                 }
                 else if (settings.Distribution == OutputDistribution.RoundRobin)
                 {
-                    var byTarget = connectedTargets.GroupBy(t => t.TargetKey, StringComparer.OrdinalIgnoreCase).ToArray();
-                    if (byTarget.Length > 1)
+                    var expectedShares = TransportTopology.ComputeExpectedOutputShares(settings, connectedTargets);
+                    if (expectedShares.Count > 1)
                     {
                         double totalRate = usedRates.Values.Sum();
-                        bool balanced = byTarget.All(group =>
+                        bool balanced = expectedShares.All(pair =>
                         {
-                            double expectedGroup = totalRate * group.Count() / connectedTargets.Length;
-                            double actualGroup = group.Sum(t => usedRates.GetValueOrDefault(t.OutputIndex));
+                            double expectedGroup = totalRate * pair.Value;
+                            double actualGroup = connectedTargets
+                                .Where(t => string.Equals(t.TargetKey, pair.Key, StringComparison.OrdinalIgnoreCase))
+                                .Sum(t => usedRates.GetValueOrDefault(t.OutputIndex));
                             return System.Math.Abs(actualGroup - expectedGroup) <= 1e-6;
                         });
                         if (!balanced)
                         {
                             valid = false;
                             failTag = $"VAL_ROUND_ROBIN({id}@{origin}h={heading})";
+                        }
+                    }
+                }
+                else if (settings.Distribution == OutputDistribution.RoundRobinByFace)
+                {
+                    var faceWinners = TransportTopology.SelectFaceWinners(settings, connectedTargets);
+                    var winnerByFace = faceWinners.ToDictionary(w => w.LocalFace, w => w.TargetKey);
+                    foreach (var usedOut in usedRates.Keys)
+                    {
+                        var face = settings.Outputs[usedOut].Face;
+                        var usedTarget = connectedTargets.FirstOrDefault(t => t.OutputIndex == usedOut).TargetKey;
+                        if (winnerByFace.TryGetValue(face, out var expectedTarget) &&
+                            !string.Equals(usedTarget, expectedTarget, StringComparison.OrdinalIgnoreCase))
+                        {
+                            valid = false;
+                            failTag = $"VAL_FIRST_COMPAT_IN_FACE({id}@{origin}h={heading}, face={face}, used={usedOut})";
+                            break;
+                        }
+                    }
+
+                    if (valid)
+                    {
+                        var expectedShares = TransportTopology.ComputeExpectedOutputShares(settings, connectedTargets);
+                        if (expectedShares.Count > 1)
+                        {
+                            double totalRate = usedRates.Values.Sum();
+                            bool balanced = expectedShares.All(pair =>
+                            {
+                                double expectedGroup = totalRate * pair.Value;
+                                double actualGroup = connectedTargets
+                                    .Where(t => string.Equals(t.TargetKey, pair.Key, StringComparison.OrdinalIgnoreCase))
+                                    .Sum(t => usedRates.GetValueOrDefault(t.OutputIndex));
+                                return System.Math.Abs(actualGroup - expectedGroup) <= 1e-6;
+                            });
+                            if (!balanced)
+                            {
+                                valid = false;
+                                failTag = $"VAL_ROUND_ROBIN_BY_FACE({id}@{origin}h={heading})";
+                            }
                         }
                     }
                 }
@@ -2133,7 +2326,7 @@ bool hasNearbySiblingRr = false;
                 if (!current.CanExitTowards(direction) && !coveredDrop) continue;
 
                 var entry = current.Cell.Step(coveredDrop ? current.IncomingDir : direction);
-                if (direction != Direction3D.Down && allowedFlatLayers is not null && !allowedFlatLayers.Contains(entry.Y) &&
+                if (direction != Direction3D.Down && direction != Direction3D.Up && allowedFlatLayers is not null && !allowedFlatLayers.Contains(entry.Y) &&
                     (navGrid is not null ? navGrid.IsNavigable(entry.Step(Direction3D.Down)) : IsCellNavigable(layout, entry.Step(Direction3D.Down))))
                     continue;
 
@@ -2220,7 +2413,12 @@ bool hasNearbySiblingRr = false;
                     if (hasBlockTransferRules && TransportTopology.IsTransferBlocked(layout, pe.Piece.Id, origin, pe.Heading, TransportAt, evaluatingCandidate: true, pieces: pieceLookup))
                         continue;
 
+                    if (pe.Piece.Connections?.InputInterferenceRules is { Count: > 0 } && pe.InputIndex >= 0 &&
+                        TransportInputRules.IsInputBlockedByInterference(layout, pe.Piece, origin, pe.Heading, pe.InputIndex, TransportAt))
+                        continue;
+
                     int priority = -1;
+                    HashSet<int>? blockedByFacePriority = null;
                     if (pe.IsFirstCompat)
                     {
                         var pKey = (pe.Piece.Id, origin, pe.Heading);
@@ -2286,6 +2484,22 @@ bool hasNearbySiblingRr = false;
                             if (priorityCache is not null) priorityCache[pKey] = priority;
                         }
                     }
+                    else if (pe.IsRoundRobinByFace)
+                    {
+                        var connectedTargets = TransportTopology.ConnectedOutputTargets(layout, pe.Piece, origin, pe.Heading, net, catalog, TransportAt, portLookup, pieceLookup).ToArray();
+                        if (connectedTargets.Length > 0)
+                        {
+                            var winnerByFace = TransportTopology.SelectFaceWinners(pe.Piece.Connections!, connectedTargets)
+                                .ToDictionary(w => w.LocalFace, w => w.OutputIndex);
+                            for (int oi2 = 0; oi2 < pe.Outputs.Length; oi2++)
+                            {
+                                int outIdx = pe.Outputs[oi2].OutputIndex;
+                                var localFace = pe.Piece.Connections!.Outputs[outIdx].Face;
+                                if (winnerByFace.TryGetValue(localFace, out int winnerIdx) && winnerIdx != outIdx)
+                                    (blockedByFacePriority ??= []).Add(outIdx);
+                            }
+                        }
+                    }
 
                     int unitsPerVolQuick = pe.StackSize > 1 ? pe.StackSize : current.UnitsPerVolume;
                     var outs = pe.Outputs;
@@ -2293,6 +2507,7 @@ bool hasNearbySiblingRr = false;
                     {
                         var po = outs[oi];
                         if (priority >= 0 && priority != po.OutputIndex) continue;
+                        if (blockedByFacePriority is not null && blockedByFacePriority.Contains(po.OutputIndex)) continue;
 
                         if (pe.IsFirstCompat && oi > 0 && opt.ReservedFutureTransportCells is { Count: > 0 } reservedTransport)
                         {
@@ -2330,7 +2545,7 @@ bool hasNearbySiblingRr = false;
                         }
 
                         var outputCell = origin + po.OutputRel;
-                        bool peIsRrSplit = pe.Piece.Connections is { Distribution: OutputDistribution.RoundRobin, Outputs.Count: > 1 };
+                        bool peIsRrSplit = pe.Piece.Connections is { HasUniformEqualSplit: true };
                         int quickNextDepth = requireSplitterDepth > 0 && peIsRrSplit && current.SplitterDepth < requireSplitterDepth
                             ? current.SplitterDepth + 1
                             : current.SplitterDepth;
@@ -2480,11 +2695,17 @@ bool hasNearbySiblingRr = false;
                 previous.PieceOrigin is { } prevRrOrigin &&
                 previous.PieceHeading is { } prevRrHeading &&
                 pieceLookup.TryGetValue(prevRrId, out var prevRrPiece) &&
-                prevRrPiece.Connections is { Distribution: OutputDistribution.RoundRobin, Outputs.Count: > 1 } prevRrConn)
+                prevRrPiece.Connections is { IsRoundRobinDistribution: true, EffectiveBranchCount: > 1 } prevRrConn)
             {
+                var prevFace = prevRrConn.Outputs[prevRrOutIdx].Face;
+                bool isByFace = prevRrConn.Distribution == OutputDistribution.RoundRobinByFace;
+                var prevOrdered = isByFace ? GetPieceHeadingRules(layout, prevRrPiece, prevRrHeading, pieceRuleCache).OrderedOutputs : [];
                 for (int rrIdx = 0; rrIdx < prevRrConn.Outputs.Count; rrIdx++)
                 {
                     if (rrIdx == prevRrOutIdx) continue;
+                    if (isByFace && prevRrConn.Outputs[rrIdx].Face == prevFace &&
+                        Array.IndexOf(prevOrdered, rrIdx) > Array.IndexOf(prevOrdered, prevRrOutIdx))
+                        continue;
                     var rrOut = prevRrConn.Outputs[rrIdx];
                     var rrCell = prevRrOrigin + TransportPieceDef.OrientOffset(rrOut.ExitCell, prevRrHeading);
                     var rrFace = TransportPieceDef.OrientFace(rrOut.Face, prevRrHeading);
@@ -2508,6 +2729,9 @@ bool hasNearbySiblingRr = false;
 
         bool usesExplicitOutput = outputIndex.HasValue;
         int unitsPerVolume = piece.StackSize > 1 ? piece.StackSize : current.UnitsPerVolume;
+        // Peça de retirada parcial (ex.: TakeUnitsPerVolume=1) não pode ser usada em linha sobre fluxo empilhado.
+        if (current.UnitsPerVolume > 1 && piece.TakeUnitsPerVolume > 0 && piece.TakeUnitsPerVolume < current.UnitsPerVolume)
+            return;
         double volumeRate = net.VolumeRate(unitsPerVolume);
         if (volumeRate > opt.GetChannelRateCap(net.EffectiveChannelId) + 1e-9 ||
             !piece.SupportsRates(unitsPerVolume == 1 ? volumeRate : 0, unitsPerVolume > 1 ? volumeRate : 0))
@@ -2518,7 +2742,7 @@ bool hasNearbySiblingRr = false;
             outputIndex.HasValue && piece.Connections is not null
             ? piece.Connections.Outputs[outputIndex.Value].MaxDropSightHeight
             : null;
-        bool isRoundRobinSplitter = piece.Connections is { Distribution: OutputDistribution.RoundRobin, Outputs.Count: > 1 };
+        bool isRoundRobinSplitter = piece.Connections is { HasUniformEqualSplit: true };
         if (requireRoundRobinSplit && isRoundRobinSplitter)
         {
             // Já atingiu todos os níveis necessários da árvore: evita inserir contêineres redundantes
@@ -2603,14 +2827,18 @@ bool hasNearbySiblingRr = false;
                             adjPiece.Connections is not { } adjConn)
                             continue;
 
-                        if (adjConn.Distribution == OutputDistribution.FirstCompatible)
+                        if (adjConn.Distribution is OutputDistribution.FirstCompatible or OutputDistribution.RoundRobinByFace)
                         {
                             var adjRules = GetPieceHeadingRules(layout, adjPiece, u.Segment.PieceHeading.Value, pieceRuleCache);
-                            bool requiresBelt = adjRules.RequiresBelt;
+                            bool ruleRequiresBelt = adjRules.RequiresBelt;
+                            var usedFace = adjConn.Outputs[u.Segment.OutputIndex.Value].Face;
                             foreach (int hiIdx in adjRules.OrderedOutputs)
                             {
                                 if (hiIdx == u.Segment.OutputIndex.Value) break;
                                 var hiOut = adjConn.Outputs[hiIdx];
+                                if (adjConn.Distribution == OutputDistribution.RoundRobinByFace && hiOut.Face != usedFace)
+                                    continue;
+                                bool requiresBelt = ruleRequiresBelt && !hiOut.BypassBeltInputRequirement;
                                 var hiCell = u.Segment.PieceOrigin.Value + TransportPieceDef.OrientOffset(hiOut.ExitCell, u.Segment.PieceHeading.Value);
                                 var hiFace = TransportPieceDef.OrientFace(hiOut.Face, u.Segment.PieceHeading.Value);
                                 if (hiCell == adj && hiCell.Step(hiFace) == c &&
@@ -2618,11 +2846,14 @@ bool hasNearbySiblingRr = false;
                                     return;
                             }
                         }
-                        else if (adjConn.Distribution == OutputDistribution.RoundRobin && adjConn.Outputs.Count > 1)
+                        if (adjConn.IsRoundRobinDistribution && adjConn.EffectiveBranchCount > 1)
                         {
+                            var usedFace = adjConn.Outputs[u.Segment.OutputIndex.Value].Face;
                             for (int rrIdx = 0; rrIdx < adjConn.Outputs.Count; rrIdx++)
                             {
                                 if (rrIdx == u.Segment.OutputIndex.Value) continue;
+                                if (adjConn.Distribution == OutputDistribution.RoundRobinByFace && adjConn.Outputs[rrIdx].Face == usedFace)
+                                    continue;
                                 if (cameFrom.TryGetValue(current, out var prevStep) &&
                                     prevStep.PieceId == u.Segment.PieceId &&
                                     prevStep.PieceOrigin == u.Segment.PieceOrigin &&
@@ -2658,7 +2889,7 @@ bool hasNearbySiblingRr = false;
                     if (ancStep.PieceId is not null && ancStep.PieceOrigin is { } ancOrig &&
                         ancStep.PieceHeading is { } ancHead && ancStep.OutputIndex is { } ancOutIdx &&
                         pieceLookup.TryGetValue(ancStep.PieceId, out var ancPiece) &&
-                        ancPiece.Connections is { Distribution: OutputDistribution.RoundRobin, Outputs.Count: > 1 } ancConn)
+                        ancPiece.Connections is { IsRoundRobinDistribution: true, EffectiveBranchCount: > 1 } ancConn)
                     {
                         bool isSameInst = string.Equals(ancStep.PieceId, piece.Id, StringComparison.OrdinalIgnoreCase) &&
                             ancOrig == pieceOrigin && ancHead == pieceHeading;
@@ -2804,8 +3035,10 @@ bool hasNearbySiblingRr = false;
                     if (!sameInstance)
                         return;
 
-                    int expectedOut = (assignedNode.BaseOutputIdx + splitPlan.BranchDigits[current.SplitterDepth]) % splitPlan.Arity;
-                    if (outputIndex != expectedOut)
+                    int[] ord = GetPieceHeadingRules(layout, piece, pieceHeading, pieceRuleCache).OrderedOutputs;
+                    int expectedSlot = (assignedNode.BaseOutputIdx + splitPlan.BranchDigits[current.SplitterDepth]) % splitPlan.Arity;
+                    int actualSlot = GetBranchSlot(piece, outputIndex ?? -1, ord);
+                    if (actualSlot != expectedSlot)
                         return;
 
                     // Mantém todas as irmãs entrando pelo mesmo ponto/direção do tronco comum do divisor,
@@ -2826,7 +3059,7 @@ bool hasNearbySiblingRr = false;
                 {
                     // Primeira net a ancorar este nó da árvore: exige aridade compatível, evita reutilizar
                     // um divisor já dedicado a outro nó da árvore e exige que todas as saídas sejam navegáveis.
-                    if (piece.Connections!.Outputs.Count != splitPlan.Arity)
+                    if (piece.Connections!.EffectiveBranchCount != splitPlan.Arity)
                         return;
                     if (usedTreeSplitters is not null && usedTreeSplitters.Contains((piece.Id, pieceOrigin, pieceHeading)))
                         return;
@@ -3310,9 +3543,16 @@ bool hasNearbySiblingRr = false;
                 }
                 else if (candidateIsConfigured || entry.Segment.OutputIndex.HasValue)
                 {
-                    bool sameOutputIfPriority = candidatePiece?.Connections?.Distribution != OutputDistribution.FirstCompatible
-                        || entry.Segment.OutputIndex == candidateOutputIndex;
-                    bool sameItemIfRoundRobin = candidatePiece?.Connections is not { Distribution: OutputDistribution.RoundRobin, Outputs.Count: > 1 }
+                    bool sameOutputIfPriority = candidatePiece?.Connections?.Distribution switch
+                    {
+                        OutputDistribution.FirstCompatible => entry.Segment.OutputIndex == candidateOutputIndex,
+                        OutputDistribution.RoundRobinByFace when candidateOutputIndex.HasValue && entry.Segment.OutputIndex.HasValue =>
+                            candidatePiece.Connections.Outputs[candidateOutputIndex.Value].Face != candidatePiece.Connections.Outputs[entry.Segment.OutputIndex.Value].Face ||
+                            entry.Segment.OutputIndex == candidateOutputIndex,
+                        _ => true
+                    };
+                    bool sameItemIfRoundRobin = (candidatePiece?.Connections is not { IsRoundRobinDistribution: true, EffectiveBranchCount: > 1 } &&
+                        !(candidatePiece is { IsFilter: true, BufferCapacity: > 0 }))
                         || sameItem;
                     geometryMatches = candidateIsConfigured && entry.Segment.OutputIndex.HasValue
                         && sameOutputIfPriority
@@ -3462,7 +3702,16 @@ bool hasNearbySiblingRr = false;
             if (matchedPiece.Connections?.Distribution == OutputDistribution.FirstCompatible &&
                 users.Values.Any(e => e.Segment.OutputIndex != first.Segment.OutputIndex))
                 return false;
-            if (matchedPiece.Connections is { Distribution: OutputDistribution.RoundRobin, Outputs.Count: > 1 } && mixed)
+            if (matchedPiece.Connections?.Distribution == OutputDistribution.RoundRobinByFace)
+            {
+                if (mixed) return false;
+                var usedFaceByOut = users.Values
+                    .GroupBy(e => matchedPiece.Connections.Outputs[e.Segment.OutputIndex!.Value].Face);
+                if (usedFaceByOut.Any(g => g.Select(e => e.Segment.OutputIndex!.Value).Distinct().Skip(1).Any()))
+                    return false;
+            }
+            if ((matchedPiece.Connections is { Distribution: OutputDistribution.RoundRobin, Outputs.Count: > 1 } ||
+                 matchedPiece is { IsFilter: true, BufferCapacity: > 0 }) && mixed)
                 return false;
             return true;
         }
@@ -3522,14 +3771,18 @@ bool hasNearbySiblingRr = false;
                 if (seg.PieceId is null || !seg.PieceOrigin.HasValue || !seg.PieceHeading.HasValue || !seg.OutputIndex.HasValue)
                     continue;
                 if (!pieceLookup.TryGetValue(seg.PieceId, out var piece) ||
-                    piece.Connections is not { Distribution: OutputDistribution.RoundRobin, Outputs.Count: > 1 })
+                    piece.Connections is not { HasUniformEqualSplit: true })
                     continue;
 
                 var inst = (seg.PieceId, seg.PieceOrigin.Value, seg.PieceHeading.Value);
                 if (lastInst == inst) continue;
                 lastInst = inst;
 
-                int baseOut = (seg.OutputIndex.Value - plan.BranchDigits[depth] + plan.Arity) % plan.Arity;
+                int[] ord = TransportTopology.OrderTransportOutputs(
+                    new FactoryLayout(BuildSpace.FromBox(new BoundingBox3D(GridCoord3D.Zero, GridCoord3D.One)), new Grid2DRuleset()),
+                    piece, inst.Item3).ToArray();
+                int slot = GetBranchSlot(piece, seg.OutputIndex.Value, ord);
+                int baseOut = (slot - plan.BranchDigits[depth] + plan.Arity) % plan.Arity;
                 nodes.TryAdd(plan.NodeKeyAt(depth), new AssignedSplitterNode(
                     inst.PieceId, inst.Item2, inst.Item3, baseOut, seg.PieceEntryCell, seg.PieceEntryDirection));
                 used.Add(inst);
@@ -3538,6 +3791,23 @@ bool hasNearbySiblingRr = false;
         }
 
         return (nodes, used);
+    }
+
+    private static int GetBranchSlot(TransportPieceDef piece, int outputIndex, int[] orderedOutputs)
+    {
+        if (outputIndex < 0) return -1;
+        var conn = piece.Connections!;
+        if (conn.Distribution == OutputDistribution.RoundRobinByFace)
+        {
+            var seenFaces = new List<Direction3D>(conn.Outputs.Count);
+            for (int i = 0; i < orderedOutputs.Length; i++)
+            {
+                var f = conn.Outputs[orderedOutputs[i]].Face;
+                if (!seenFaces.Contains(f)) seenFaces.Add(f);
+            }
+            return seenFaces.IndexOf(conn.Outputs[outputIndex].Face);
+        }
+        return outputIndex;
     }
 
     private static bool WouldRouteIntroduceConflict(

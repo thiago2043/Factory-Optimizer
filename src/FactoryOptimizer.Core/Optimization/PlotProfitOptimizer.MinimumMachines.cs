@@ -144,7 +144,19 @@ public sealed partial class PlotProfitOptimizer
         if (before.Truncated || after.Truncated || wrongItem || waitAfter > waitBefore + waitTolerance)
         {
             if (hasSidePickups)
-                OptimizationRunContext.Log($"SIDE_PICKUP_VERIFY_FAIL timeline beforeTrunc={before.Truncated} afterTrunc={after.Truncated} wrong={wrongItem} waitBefore={waitBefore} waitAfter={waitAfter} cap={waitBefore + waitTolerance}");
+            {
+                var beforeWaitByMachine = before.Machines.ToDictionary(m => m.MachineId, m => m.WaitingUnitsOutside, StringComparer.OrdinalIgnoreCase);
+                var topWait = after.Machines
+                    .Where(m => m.WaitingUnitsOutside > 0)
+                    .OrderByDescending(m => m.WaitingUnitsOutside - beforeWaitByMachine.GetValueOrDefault(m.MachineId))
+                    .ThenByDescending(m => m.WaitingUnitsOutside)
+                    .Take(6)
+                    .Select(m => $"{m.MachineId}:{beforeWaitByMachine.GetValueOrDefault(m.MachineId)}->{m.WaitingUnitsOutside}");
+                var rateByItem = after.Deliveries
+                    .GroupBy(d => d.ItemId, StringComparer.OrdinalIgnoreCase)
+                    .Select(g => $"{g.Key}={g.Sum(d => d.Units) / System.Math.Max(1e-6, after.Seconds):0.##}/s");
+                OptimizationRunContext.Log($"SIDE_PICKUP_VERIFY_FAIL timeline beforeTrunc={before.Truncated} afterTrunc={after.Truncated} wrong={wrongItem} waitBefore={waitBefore} waitAfter={waitAfter} cap={waitBefore + waitTolerance} top=[{string.Join(", ", topWait)}] rates=[{string.Join(", ", rateByItem)}]");
+            }
             return null;
         }
 

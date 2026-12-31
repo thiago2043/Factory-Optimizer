@@ -75,16 +75,22 @@ public sealed partial class PlotProfitOptimizer
         if (geomCandidates.Count == 0) return null;
 
         EvaluatedCandidate? bestVerified = null;
+        System.Diagnostics.Stopwatch? postVerifiedSw = null;
         double currentBest = incumbentProfitPerSecond;
         foreach (var geom in geomCandidates)
         {
+            if (bestVerified is not null &&
+                geom.Strategy is "multi_tile" or "compact_tiles" &&
+                postVerifiedSw is not null && postVerifiedSw.ElapsedMilliseconds >= 15_000)
+                break;
             var cand = TryEvaluateSingleGeometry(
                 catalog, request, pairs, continuousCounts, buildSpace, ruleset, pOpt, rOpt, effectivePhysics,
-                allowedRecipes, geom, currentBest, ref evaluatedCount);
+                allowedRecipes, geom, currentBest, ref evaluatedCount, ref postVerifiedSw);
             if (cand is not null && cand.IsBetterThan(bestVerified))
             {
                 bestVerified = cand;
                 currentBest = cand.NetProfitPerSecond;
+                postVerifiedSw ??= System.Diagnostics.Stopwatch.StartNew();
             }
         }
         return bestVerified;
@@ -103,7 +109,8 @@ public sealed partial class PlotProfitOptimizer
         HashSet<string> allowedRecipes,
         SidePickupBusGeometry geom,
         double incumbentProfitPerSecond,
-        ref int evaluatedCount)
+        ref int evaluatedCount,
+        ref System.Diagnostics.Stopwatch? postVerifiedSw)
     {
         var contByPair = new Dictionary<RecipeMachinePair, double>();
         foreach (var (idx, cont) in continuousCounts)
@@ -122,14 +129,20 @@ public sealed partial class PlotProfitOptimizer
             string.Equals(p.RecipeId, geom.Chain0FinalRecipeId, StringComparison.OrdinalIgnoreCase));
         var final1Pair = contByPair.Keys.FirstOrDefault(p =>
             string.Equals(p.RecipeId, geom.Chain1FinalRecipeId, StringComparison.OrdinalIgnoreCase));
-        var pre0Pair = geom.Chain0PreRecipeId is null
-            ? null
-            : contByPair.Keys.FirstOrDefault(p =>
-                string.Equals(p.RecipeId, geom.Chain0PreRecipeId, StringComparison.OrdinalIgnoreCase));
-        var pre1Pair = geom.Chain1PreRecipeId is null
-            ? null
-            : contByPair.Keys.FirstOrDefault(p =>
-                string.Equals(p.RecipeId, geom.Chain1PreRecipeId, StringComparison.OrdinalIgnoreCase));
+        var pre0Ids = geom.Chain0PreRecipeIds ?? (geom.Chain0PreRecipeId is null ? [] : [geom.Chain0PreRecipeId]);
+        var pre1Ids = geom.Chain1PreRecipeIds ?? (geom.Chain1PreRecipeId is null ? [] : [geom.Chain1PreRecipeId]);
+        var pre0Pairs = pre0Ids
+            .Select(rid => contByPair.Keys.FirstOrDefault(p => string.Equals(p.RecipeId, rid, StringComparison.OrdinalIgnoreCase)))
+            .Where(p => p is not null)
+            .Select(p => p!)
+            .ToArray();
+        var pre1Pairs = pre1Ids
+            .Select(rid => contByPair.Keys.FirstOrDefault(p => string.Equals(p.RecipeId, rid, StringComparison.OrdinalIgnoreCase)))
+            .Where(p => p is not null)
+            .Select(p => p!)
+            .ToArray();
+        if (pre0Pairs.Length != pre0Ids.Count || pre1Pairs.Length != pre1Ids.Count)
+            return null;
         var ext0IdSet = geom.Chain0ExtractorRecipeIds.ToHashSet(StringComparer.OrdinalIgnoreCase);
         var ext1IdSet = geom.Chain1ExtractorRecipeIds.ToHashSet(StringComparer.OrdinalIgnoreCase);
         var ext0Pairs = contByPair.Keys.Where(p => ext0IdSet.Contains(p.RecipeId)).ToArray();
@@ -151,11 +164,8 @@ public sealed partial class PlotProfitOptimizer
         double cExt1 = ext1Pairs.Sum(p => contByPair[p]);
         double cFinal0 = contByPair[final0Pair];
         double cFinal1 = contByPair[final1Pair];
-        double cPre0 = pre0Pair is null ? 0.0 : contByPair[pre0Pair];
-        double cPre1 = pre1Pair is null ? 0.0 : contByPair[pre1Pair];
-
         int fixedPerChain = System.Math.Max(1, geom.RequiredFixedPerChain);
-        int fixedCount = fixedPerChain * (2 + (pre0Pair is not null ? 1 : 0) + (pre1Pair is not null ? 1 : 0));
+        int fixedCount = fixedPerChain * (2 + pre0Pairs.Length + pre1Pairs.Length);
         if (request.MaxTotalMachines is { } maxTotalLimit &&
             maxTotalLimit < fixedCount + geom.MinConsumers + geom.MinPostConsumers + ext0Pairs.Length + ext1Pairs.Length)
             return null;
@@ -180,10 +190,12 @@ public sealed partial class PlotProfitOptimizer
             scale = System.Math.Min(scale, geom.MaxPostConsumers / cPost);
         scale = System.Math.Min(scale, fixedPerChain / cFinal0);
         scale = System.Math.Min(scale, fixedPerChain / cFinal1);
-        if (pre0Pair is not null && cPre0 > Eps)
-            scale = System.Math.Min(scale, fixedPerChain / cPre0);
-        if (pre1Pair is not null && cPre1 > Eps)
-            scale = System.Math.Min(scale, fixedPerChain / cPre1);
+        foreach (var prePair in pre0Pairs.Concat(pre1Pairs))
+        {
+            double cPre = contByPair[prePair];
+            if (cPre > Eps)
+                scale = System.Math.Min(scale, fixedPerChain / cPre);
+        }
 
         double flow0PerUnit = final0Pair.CyclesPerSec * final0Pair.Recipe.Outputs.Values.DefaultIfEmpty(0).Max();
         double flow1PerUnit = final1Pair.CyclesPerSec * final1Pair.Recipe.Outputs.Values.DefaultIfEmpty(0).Max();
@@ -214,8 +226,7 @@ public sealed partial class PlotProfitOptimizer
             fixedByMachine[p.MachineId] = fixedByMachine.GetValueOrDefault(p.MachineId) + fixedPerChain;
         AddFixedMachine(final0Pair);
         AddFixedMachine(final1Pair);
-        if (pre0Pair is not null) AddFixedMachine(pre0Pair);
-        if (pre1Pair is not null) AddFixedMachine(pre1Pair);
+        foreach (var prePair in pre0Pairs.Concat(pre1Pairs)) AddFixedMachine(prePair);
         foreach (var (mId, needed) in fixedByMachine)
             if (needed > GetHardCap(mId)) return null;
 
@@ -252,8 +263,8 @@ public sealed partial class PlotProfitOptimizer
             [final0Pair] = fixedPerChain,
             [final1Pair] = fixedPerChain
         };
-        if (pre0Pair is not null) counts[pre0Pair] = fixedPerChain;
-        if (pre1Pair is not null) counts[pre1Pair] = fixedPerChain;
+        foreach (var prePair in pre0Pairs.Concat(pre1Pairs))
+            counts[prePair] = counts.GetValueOrDefault(prePair) + fixedPerChain;
 
         var placedByMachine = new Dictionary<string, int>(fixedByMachine, StringComparer.OrdinalIgnoreCase);
         int sumExt0 = 0, sumExt1 = 0;
@@ -501,6 +512,7 @@ public sealed partial class PlotProfitOptimizer
         {
             OptimizationRunContext.ThrowIfCancellationRequested();
             bool refineVerified = tiled && bestCompact is not null;
+            if (refineVerified && postVerifiedSw is not null && postVerifiedSw.ElapsedMilliseconds >= 15_000) break;
             bool economyProbe = incumbentProfitPerSecond > Eps &&
                 (tiled || geom.Strategy is "single" or "compact_corridor");
             if (refineVerified && !expansionTrials.Contains(trialCounts)) break;
@@ -573,6 +585,7 @@ public sealed partial class PlotProfitOptimizer
                 OptimizationRunContext.Log($"SIDE_PICKUP_BUS_VERIFIED strategy={geom.Strategy} machines={verified.Report.Layout!.Placeables.Count} profit={verified.NetProfitPerSecond * 60:0.##}/min");
                 if (!compact && !tiled) return verified;
                 bestCompact = verified;
+                postVerifiedSw ??= System.Diagnostics.Stopwatch.StartNew();
             }
         }
 
@@ -716,5 +729,465 @@ public sealed partial class PlotProfitOptimizer
                     .Select(entry => entry.machine)
                     .ToArray();
         }
+    }
+
+    /// <summary>
+    /// Testa automaticamente um barramento 3D em cascata com duas etapas de consumidores de 2 buffers
+    /// (<c>C1 -&gt; C2 -&gt; SellZone</c>) e três cadeias lineares rápidas independentes.
+    /// </summary>
+    private EvaluatedCandidate? TryEvaluateCascadedDualBus(
+        FactoryCatalog catalog,
+        PlotProfitRequest request,
+        List<RecipeMachinePair> pairs,
+        Dictionary<int, double> continuousCounts,
+        string[] soldItems,
+        BuildSpace buildSpace,
+        GameRuleset ruleset,
+        PlacementOptions pOpt,
+        RoutingOptions rOpt,
+        PhysicsConfig effectivePhysics,
+        double incumbentProfitPerSecond,
+        ref int evaluatedCount)
+    {
+        if (InResidualPass.Value || rOpt.TransportPieces is not { Count: > 0 } pieces ||
+            !pieces.Any(p => p.TakeUnitsPerVolume > 0))
+            return null;
+
+        var probeAllocs = new List<RecipeAllocation>();
+        var exactByMachine = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+        var roundedByMachine = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var contByPair = new Dictionary<RecipeMachinePair, double>();
+
+        foreach (var (idx, cont) in continuousCounts)
+        {
+            if (cont <= Eps) continue;
+            var pair = pairs[idx];
+            contByPair[pair] = cont;
+            int rounded = System.Math.Max(1, (int)System.Math.Ceiling(cont - 1e-6));
+            double cycles = cont * pair.CyclesPerSec;
+            var inputs = pair.Recipe.Inputs.ToDictionary(kv => kv.Key, kv => kv.Value * cycles, StringComparer.OrdinalIgnoreCase);
+            var outputs = pair.Recipe.Outputs.ToDictionary(kv => kv.Key, kv => kv.Value * cycles, StringComparer.OrdinalIgnoreCase);
+            probeAllocs.Add(new RecipeAllocation(pair.RecipeId, pair.MachineId, cont, rounded, cycles, 0, 0, inputs, outputs));
+            exactByMachine[pair.MachineId] = exactByMachine.GetValueOrDefault(pair.MachineId) + cont;
+            roundedByMachine[pair.MachineId] = roundedByMachine.GetValueOrDefault(pair.MachineId) + rounded;
+        }
+        if (probeAllocs.Count < 5) return null;
+
+        var emptyRates = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+        var targetRates = soldItems.ToDictionary(id => id, _ => 1.0, StringComparer.OrdinalIgnoreCase);
+        var probeFlows = ProductionFlows.Build(probeAllocs, emptyRates, targetRates, emptyRates, Eps, null, catalog);
+        var probePlan = new ProductionPlan(
+            ProductionSolveStatus.Optimal, "Sonda de barramento duplo em cascata", 0, probeAllocs,
+            exactByMachine, roundedByMachine, emptyRates, emptyRates, probeFlows, 0, 0, 0,
+            targetRates: targetRates);
+
+        var allowedRecipes = pairs.Select(p => p.RecipeId).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var unifiedAligned = TryEvaluateUnifiedCascadedDualAlignedBus(
+            catalog, request, pairs, contByPair, probePlan, buildSpace, ruleset,
+            pOpt, rOpt, effectivePhysics, allowedRecipes, incumbentProfitPerSecond, ref evaluatedCount);
+        if (unifiedAligned is not null)
+            return unifiedAligned;
+
+        var unified = TryEvaluateUnifiedCascadedDualBus(
+            catalog, request, pairs, contByPair, probePlan, buildSpace, ruleset,
+            pOpt, rOpt, effectivePhysics, allowedRecipes, incumbentProfitPerSecond, ref evaluatedCount);
+        if (unified is not null)
+            return unified;
+
+        var geom = SidePickupBusPlacer.TryAnalyzeCascadedDual(
+            catalog, probePlan, buildSpace, ruleset, rOpt, allowedRecipes);
+        if (geom is null) return null;
+
+        RecipeMachinePair? FindPair(string rid) =>
+            contByPair.Keys.FirstOrDefault(p => string.Equals(p.RecipeId, rid, StringComparison.OrdinalIgnoreCase));
+
+        var c1Pair = FindPair(geom.C1PrimaryRecipeId) ?? FindPair(geom.C1MirrorRecipeId);
+        var c2Pair = FindPair(geom.C2PrimaryRecipeId) ?? FindPair(geom.C2MirrorRecipeId);
+        var f0Pair = FindPair(geom.Chain0FinalRecipeId);
+        var f1Pair = FindPair(geom.Chain1FinalRecipeId);
+        var f2Pair = FindPair(geom.Chain2FinalRecipeId);
+        var prePairs = geom.Chain0PreRecipeIds.Concat(geom.Chain1PreRecipeIds).Concat(geom.Chain2PreRecipeIds)
+            .Select(FindPair).ToArray();
+        var ext0Pairs = geom.Chain0ExtractorRecipeIds.Select(FindPair).Where(p => p is not null).Select(p => p!).ToArray();
+        var ext1Pairs = geom.Chain1ExtractorRecipeIds.Select(FindPair).Where(p => p is not null).Select(p => p!).ToArray();
+        var ext2Pairs = geom.Chain2ExtractorRecipeIds.Select(FindPair).Where(p => p is not null).Select(p => p!).ToArray();
+        if (c1Pair is null || c2Pair is null || f0Pair is null || f1Pair is null || f2Pair is null ||
+            prePairs.Any(p => p is null) || ext0Pairs.Length == 0 || ext1Pairs.Length == 0 || ext2Pairs.Length == 0)
+            return null;
+
+        int sectors = geom.Sectors;
+        int consCount = geom.TotalConsumerPairs;
+        var counts = new Dictionary<RecipeMachinePair, int>
+        {
+            [c1Pair] = consCount,
+            [c2Pair] = consCount,
+            [f0Pair] = sectors,
+            [f1Pair] = sectors,
+            [f2Pair] = sectors
+        };
+        foreach (var pp in prePairs)
+            counts[pp!] = counts.GetValueOrDefault(pp!) + sectors;
+
+        // Calcula o menor número de extratoras por cadeia suficiente para saturar as consumidoras C2 dos setores.
+        bool uniformSectors = sectors > 1 && geom.SectorBounds.All(b => b.Size == geom.SectorBounds[0].Size);
+        double c2RatePerPair = c2Pair.CyclesPerSec * c2Pair.Recipe.Inputs.Values.First();
+        double totalC2Demand = consCount * c2RatePerPair;
+        int NeededExt(RecipeMachinePair[] extPairs, int maxCap)
+        {
+            double unitRate = extPairs[0].CyclesPerSec * extPairs[0].Recipe.Outputs.Values.Max();
+            if (uniformSectors)
+            {
+                int perSector = (int)System.Math.Ceiling((consCount / (double)sectors) * c2RatePerPair / unitRate - 1e-6);
+                int minUniform = System.Math.Max(extPairs.Length, sectors);
+                return System.Math.Clamp(perSector * sectors, minUniform, maxCap);
+            }
+            return System.Math.Clamp((int)System.Math.Ceiling(totalC2Demand / unitRate - 1e-6), extPairs.Length, maxCap);
+        }
+
+        int ext0Total = NeededExt(ext0Pairs, geom.MaxExtPerDeck1Chain);
+        int ext1Total = NeededExt(ext1Pairs, System.Math.Max(1, geom.MaxExtDeck2Combined / 2));
+        int ext2Total = NeededExt(ext2Pairs, System.Math.Max(1, geom.MaxExtDeck2Combined - ext1Total));
+
+        // Se a demanda exceder a capacidade física de um deck, equilibra para baixo mantendo as 3 cadeias proporcionais.
+        int step = uniformSectors ? sectors : 1;
+        while (ext1Total + ext2Total > geom.MaxExtDeck2Combined && (ext1Total > step || ext2Total > step))
+        {
+            if (ext1Total >= ext2Total && ext1Total > step) ext1Total -= step;
+            else if (ext2Total > step) ext2Total -= step;
+            else break;
+        }
+        while (ext1Total + ext2Total > geom.MaxExtDeck2Combined && (ext1Total > 1 || ext2Total > 1))
+        {
+            if (ext1Total >= ext2Total && ext1Total > 1) ext1Total--;
+            else if (ext2Total > 1) ext2Total--;
+        }
+
+        void AssignChainExt(RecipeMachinePair[] extPairs, int total)
+        {
+            int per = total / extPairs.Length;
+            int rem = total % extPairs.Length;
+            for (int i = 0; i < extPairs.Length; i++)
+                counts[extPairs[i]] = System.Math.Max(1, per + (i < rem ? 1 : 0));
+        }
+        AssignChainExt(ext0Pairs, ext0Total);
+        AssignChainExt(ext1Pairs, ext1Total);
+        AssignChainExt(ext2Pairs, ext2Total);
+
+        if (!IsWithinInventoryAndBudget(catalog, request, counts))
+            return null;
+
+        var tp = SolveFixedMachineThroughputLp(catalog, request, counts, buildSpace);
+        if (!tp.Success || tp.NetProfitPerSecond <= incumbentProfitPerSecond + Eps)
+            return null;
+
+        var plan = BuildProductionPlanFromThroughput(catalog, counts, tp);
+        var busPlacement = WithOpenCorridors(pOpt) with { Physics = effectivePhysics };
+        var busRouting = rOpt with { AllowIntermediateRoutingLayers = true };
+        var pairsByAllocation = pairs.ToDictionary(pair => (pair.MachineId, pair.RecipeId));
+
+        ProductionPlan? PlanSector(BuildSpace space, IReadOnlyList<RecipeAllocation> allocations)
+        {
+            var sectorCounts = allocations
+                .GroupBy(allocation => pairsByAllocation[(allocation.MachineId, allocation.RecipeId)])
+                .ToDictionary(group => group.Key, group => group.Sum(allocation => allocation.RoundedMachines));
+            var sectorTp = SolveFixedMachineThroughputLp(catalog, request, sectorCounts, space);
+            return sectorTp.Success ? BuildProductionPlanFromThroughput(catalog, sectorCounts, sectorTp) : null;
+        }
+
+        var busPlan = SidePickupBusPlacer.TryBuildCascadedDual(
+            catalog, plan, buildSpace, ruleset, busPlacement, busRouting, geom, allowedRecipes, PlanSector);
+        if (busPlan is null || !busPlan.Placement.AllPlaced)
+        {
+            OptimizationRunContext.Log($"BUS_PLACEMENT_REJECT strategy=cascaded_dual sectors={sectors} machines={counts.Values.Sum()}");
+            return null;
+        }
+
+        evaluatedCount++;
+        OptimizationRunContext.Log($"BUS_TRY strategy=cascaded_dual sectors={sectors} focus={request.FocusItemId ?? "(livre)"} machines={counts.Values.Sum()} est=${tp.NetProfitPerSecond * 60:N1}/min");
+        var routed = FlowPortMatcher.TryRouteThroughSidePickups(
+            catalog, busPlan.EffectivePlan, busPlan.Placement, busRouting, _routingSolver, busPlan);
+        if (routed is null)
+        {
+            OptimizationRunContext.Log($"BUS_ROUTE_FAIL strategy=cascaded_dual sectors={sectors} machines={counts.Values.Sum()}");
+            return null;
+        }
+
+        var verified = EvaluateMachineMinimum(catalog, request, pairs, routed,
+            busRouting, request.MinimumActiveMachines, moduleCopies: 1);
+        if (verified is not null && verified.NetProfitPerSecond > incumbentProfitPerSecond + Eps)
+        {
+            OptimizationRunContext.Log($"SIDE_PICKUP_BUS_VERIFIED strategy=cascaded_dual machines={verified.Report.Layout!.Placeables.Count} profit={verified.NetProfitPerSecond * 60:0.##}/min");
+            return verified;
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// Tenta primeiro o barramento 3D em cascata unificado rotacionado em 90° e alinhado às baías
+    /// (<c>cascaded_dual_unified_aligned</c>). Caso o fluxo temporal exija folga na cauda,
+    /// reforça gargalos laterais e recua até 2 extratoras por cadeia antes de cair no modo horizontal.
+    /// </summary>
+    private EvaluatedCandidate? TryEvaluateUnifiedCascadedDualAlignedBus(
+        FactoryCatalog catalog,
+        PlotProfitRequest request,
+        List<RecipeMachinePair> pairs,
+        Dictionary<RecipeMachinePair, double> contByPair,
+        ProductionPlan probePlan,
+        BuildSpace buildSpace,
+        GameRuleset ruleset,
+        PlacementOptions pOpt,
+        RoutingOptions rOpt,
+        PhysicsConfig effectivePhysics,
+        HashSet<string> allowedRecipes,
+        double incumbentProfitPerSecond,
+        ref int evaluatedCount)
+    {
+        var geom = SidePickupBusPlacer.TryAnalyzeUnifiedCascadedDualAligned(
+            catalog, probePlan, buildSpace, ruleset, rOpt, allowedRecipes);
+        if (geom is null) return null;
+
+        RecipeMachinePair? FindPair(string rid) =>
+            contByPair.Keys.FirstOrDefault(p => string.Equals(p.RecipeId, rid, StringComparison.OrdinalIgnoreCase));
+
+        var c1Pair = FindPair(geom.C1PrimaryRecipeId) ?? FindPair(geom.C1MirrorRecipeId);
+        var c2Pair = FindPair(geom.C2PrimaryRecipeId) ?? FindPair(geom.C2MirrorRecipeId);
+        var f0Pair = FindPair(geom.Chain0FinalRecipeId);
+        var f1Pair = FindPair(geom.Chain1FinalRecipeId);
+        var f2Pair = FindPair(geom.Chain2FinalRecipeId);
+        var pre2Pairs = geom.Chain2PreRecipeIds.Select(FindPair).ToArray();
+        var ext0Pairs = geom.Chain0ExtractorRecipeIds.Select(FindPair).Where(p => p is not null).Select(p => p!).ToArray();
+        var ext1Pairs = geom.Chain1ExtractorRecipeIds.Select(FindPair).Where(p => p is not null).Select(p => p!).ToArray();
+        var ext2Pairs = geom.Chain2ExtractorRecipeIds.Select(FindPair).Where(p => p is not null).Select(p => p!).ToArray();
+        if (c1Pair is null || c2Pair is null || f0Pair is null || f1Pair is null || f2Pair is null ||
+            pre2Pairs.Any(p => p is null) || ext0Pairs.Length == 0 || ext1Pairs.Length == 0 || ext2Pairs.Length == 0)
+            return null;
+
+        int totalPairs = geom.TotalConsumerPairs;
+        double c2RatePerPair = c2Pair.CyclesPerSec * c2Pair.Recipe.Inputs.Values.First();
+        double extUnitRate = ext0Pairs.Concat(ext1Pairs).Concat(ext2Pairs)
+            .Min(ep => ep.CyclesPerSec * ep.Recipe.Outputs.Values.Max());
+        int maxNoSurplusExt = (int)System.Math.Floor(totalPairs * c2RatePerPair / extUnitRate + 1e-6);
+        int maxExt = System.Math.Min(maxNoSurplusExt, geom.MaxExtPerChain);
+        if (maxExt < 1) return null;
+
+        var busPlacement = WithOpenCorridors(pOpt) with { Physics = effectivePhysics };
+        var busRouting = rOpt with { AllowIntermediateRoutingLayers = true };
+        var registered = busRouting.TransportPieces ?? [];
+
+        EvaluatedCandidate? TryReinforceOnce(FactoryLayout srcLayout, ref int trials)
+        {
+            double slowest = srcLayout.Placeables.Values.OfType<MachineInstance>()
+                .SelectMany(m => m.AssignedRecipeIds.Select(r => 1.0 / catalog.Recipes[r].CyclesPerSecond(m.Definition, 1)))
+                .DefaultIfEmpty(1.0).Max();
+            var (_, after) = TransportTimeline.MeasureProduction(srcLayout, catalog, slowest);
+
+            var trial = new FactoryLayout(srcLayout.Space, srcLayout.Ruleset, srcLayout.Physics);
+            foreach (var pl in srcLayout.Placeables.Values) trial.AddPlaceable(pl);
+            foreach (var rt in srcLayout.Routes.Values) trial.SetRoute(rt);
+
+            int added = SidePickupPlanner.TryReinforceBottlenecks(trial, catalog, registered, after);
+            if (added <= 0) return null;
+
+            trials++;
+            return EvaluateMachineMinimum(catalog, request, pairs, trial, busRouting,
+                request.MinimumActiveMachines, moduleCopies: 1);
+        }
+
+        for (int step = 0; step <= 2; step++)
+        {
+            int extPerChain = maxExt - step;
+            if (extPerChain < 1) break;
+
+            var counts = new Dictionary<RecipeMachinePair, int>
+            {
+                [c1Pair] = totalPairs,
+                [c2Pair] = totalPairs,
+                [f0Pair] = 1,
+                [f1Pair] = 1,
+                [f2Pair] = 1
+            };
+            foreach (var pp in pre2Pairs)
+                counts[pp!] = counts.GetValueOrDefault(pp!) + 1;
+
+            void AssignBalanced(RecipeMachinePair[] extPairs, int total)
+            {
+                int per = total / extPairs.Length;
+                int rem = total % extPairs.Length;
+                for (int i = 0; i < extPairs.Length; i++)
+                    counts[extPairs[i]] = System.Math.Max(1, per + (i < rem ? 1 : 0));
+            }
+            AssignBalanced(ext0Pairs, extPerChain);
+            AssignBalanced(ext1Pairs, extPerChain);
+            AssignBalanced(ext2Pairs, extPerChain);
+
+            if (!IsWithinInventoryAndBudget(catalog, request, counts))
+                continue;
+
+            var tp = SolveFixedMachineThroughputLp(catalog, request, counts, buildSpace);
+            if (!tp.Success || tp.NetProfitPerSecond <= incumbentProfitPerSecond + Eps)
+                continue;
+
+            var plan = BuildProductionPlanFromThroughput(catalog, counts, tp);
+            var busPlan = SidePickupBusPlacer.TryBuildUnifiedCascadedDualAligned(
+                catalog, plan, buildSpace, ruleset, busPlacement, busRouting, allowedRecipes);
+            if (busPlan is null || !busPlan.Placement.AllPlaced)
+            {
+                OptimizationRunContext.Log($"BUS_PLACEMENT_REJECT strategy=cascaded_dual_unified_aligned machines={counts.Values.Sum()}");
+                continue;
+            }
+
+            evaluatedCount++;
+            OptimizationRunContext.Log($"BUS_TRY strategy=cascaded_dual_unified_aligned focus={request.FocusItemId ?? "(livre)"} machines={counts.Values.Sum()} est=${tp.NetProfitPerSecond * 60:N1}/min");
+            var routed = FlowPortMatcher.TryRouteThroughSidePickups(
+                catalog, busPlan.EffectivePlan, busPlan.Placement, busRouting, _routingSolver, busPlan);
+            if (routed is null)
+            {
+                OptimizationRunContext.Log($"BUS_ROUTE_FAIL strategy=cascaded_dual_unified_aligned machines={counts.Values.Sum()}");
+                continue;
+            }
+
+            var verified = EvaluateMachineMinimum(catalog, request, pairs, routed,
+                busRouting, request.MinimumActiveMachines, moduleCopies: 1);
+            bool routedValid = verified is not null ||
+                _validationPipeline.Validate(routed, registered, catalog).IsValid;
+            if (routedValid && (verified is null || verified.NetProfitPerSecond < tp.NetProfitPerSecond - Eps))
+            {
+                var reinforced = TryReinforceOnce(verified?.Report.Layout ?? routed, ref evaluatedCount);
+                if (reinforced is not null && reinforced.IsBetterThan(verified))
+                {
+                    OptimizationRunContext.Log($"SIDE_PICKUP_REINFORCED strategy=cascaded_dual_unified_aligned profit={(verified?.NetProfitPerSecond ?? 0) * 60:0.##}->{reinforced.NetProfitPerSecond * 60:0.##}/min");
+                    verified = reinforced;
+                }
+            }
+
+            if (verified is not null && verified.NetProfitPerSecond > incumbentProfitPerSecond + Eps)
+            {
+                OptimizationRunContext.Log($"SIDE_PICKUP_BUS_VERIFIED strategy=cascaded_dual_unified_aligned machines={verified.Report.Layout!.Placeables.Count} profit={verified.NetProfitPerSecond * 60:0.##}/min");
+                return verified;
+            }
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// Tenta primeiro o barramento 3D em cascata unificado (<c>cascaded_dual_unified</c>), com
+    /// corredor central de dupla face, <c>SellZone</c> compartilhada e 1 único conjunto de processadores.
+    /// Se a capacidade máxima exata falhar na simulação temporal, recua 1 linha no Deck 2 Norte.
+    /// </summary>
+    private EvaluatedCandidate? TryEvaluateUnifiedCascadedDualBus(
+        FactoryCatalog catalog,
+        PlotProfitRequest request,
+        List<RecipeMachinePair> pairs,
+        Dictionary<RecipeMachinePair, double> contByPair,
+        ProductionPlan probePlan,
+        BuildSpace buildSpace,
+        GameRuleset ruleset,
+        PlacementOptions pOpt,
+        RoutingOptions rOpt,
+        PhysicsConfig effectivePhysics,
+        HashSet<string> allowedRecipes,
+        double incumbentProfitPerSecond,
+        ref int evaluatedCount)
+    {
+        var baseGeom = SidePickupBusPlacer.TryAnalyzeUnifiedCascadedDual(
+            catalog, probePlan, buildSpace, ruleset, rOpt, allowedRecipes);
+        if (baseGeom is null) return null;
+
+        RecipeMachinePair? FindPair(string rid) =>
+            contByPair.Keys.FirstOrDefault(p => string.Equals(p.RecipeId, rid, StringComparison.OrdinalIgnoreCase));
+
+        var attempts = new List<UnifiedCascadedDualGeometry> { baseGeom };
+        if (baseGeom.D2NorthRows > 2)
+        {
+            var fallback = SidePickupBusPlacer.TryAnalyzeUnifiedCascadedDual(
+                catalog, probePlan, buildSpace, ruleset, rOpt, allowedRecipes,
+                d2NorthRowsOverride: baseGeom.D2NorthRows - 1);
+            if (fallback is not null && fallback.MaxExtPerChain < baseGeom.MaxExtPerChain)
+                attempts.Add(fallback);
+        }
+
+        var busPlacement = WithOpenCorridors(pOpt) with { Physics = effectivePhysics };
+        var busRouting = rOpt with { AllowIntermediateRoutingLayers = true };
+
+        foreach (var geom in attempts)
+        {
+            var c1Pair = FindPair(geom.C1PrimaryRecipeId) ?? FindPair(geom.C1MirrorRecipeId);
+            var c2Pair = FindPair(geom.C2PrimaryRecipeId) ?? FindPair(geom.C2MirrorRecipeId);
+            var f0Pair = FindPair(geom.Chain0FinalRecipeId);
+            var f1Pair = FindPair(geom.Chain1FinalRecipeId);
+            var f2Pair = FindPair(geom.Chain2FinalRecipeId);
+            var pre2Pairs = geom.Chain2PreRecipeIds.Select(FindPair).ToArray();
+            var ext0Pairs = geom.Chain0ExtractorRecipeIds.Select(FindPair).Where(p => p is not null).Select(p => p!).ToArray();
+            var ext1Pairs = geom.Chain1ExtractorRecipeIds.Select(FindPair).Where(p => p is not null).Select(p => p!).ToArray();
+            var ext2Pairs = geom.Chain2ExtractorRecipeIds.Select(FindPair).Where(p => p is not null).Select(p => p!).ToArray();
+            if (c1Pair is null || c2Pair is null || f0Pair is null || f1Pair is null || f2Pair is null ||
+                pre2Pairs.Any(p => p is null) || ext0Pairs.Length == 0 || ext1Pairs.Length == 0 || ext2Pairs.Length == 0)
+                return null;
+
+            int totalPairs = geom.TotalConsumerPairs;
+            double c2RatePerPair = c2Pair.CyclesPerSec * c2Pair.Recipe.Inputs.Values.First();
+            double extUnitRate = ext0Pairs.Concat(ext1Pairs).Concat(ext2Pairs)
+                .Min(ep => ep.CyclesPerSec * ep.Recipe.Outputs.Values.Max());
+            int maxNoSurplusExt = (int)System.Math.Floor(totalPairs * c2RatePerPair / extUnitRate + 1e-6);
+            int extPerChain = System.Math.Min(maxNoSurplusExt, geom.MaxExtPerChain);
+            if (extPerChain < 1) continue;
+
+            var counts = new Dictionary<RecipeMachinePair, int>
+            {
+                [c1Pair] = totalPairs,
+                [c2Pair] = totalPairs,
+                [f0Pair] = 1,
+                [f1Pair] = 1,
+                [f2Pair] = 1
+            };
+            foreach (var pp in pre2Pairs)
+                counts[pp!] = counts.GetValueOrDefault(pp!) + 1;
+
+            void AssignBalanced(RecipeMachinePair[] extPairs, int total)
+            {
+                int per = total / extPairs.Length;
+                int rem = total % extPairs.Length;
+                for (int i = 0; i < extPairs.Length; i++)
+                    counts[extPairs[i]] = System.Math.Max(1, per + (i < rem ? 1 : 0));
+            }
+            AssignBalanced(ext0Pairs, extPerChain);
+            AssignBalanced(ext1Pairs, extPerChain);
+            AssignBalanced(ext2Pairs, extPerChain);
+
+            if (!IsWithinInventoryAndBudget(catalog, request, counts))
+                continue;
+
+            var tp = SolveFixedMachineThroughputLp(catalog, request, counts, buildSpace);
+            if (!tp.Success || tp.NetProfitPerSecond <= incumbentProfitPerSecond + Eps)
+                continue;
+
+            var plan = BuildProductionPlanFromThroughput(catalog, counts, tp);
+            var busPlan = SidePickupBusPlacer.TryBuildUnifiedCascadedDual(
+                catalog, plan, buildSpace, ruleset, busPlacement, busRouting, geom, allowedRecipes);
+            if (busPlan is null || !busPlan.Placement.AllPlaced)
+            {
+                OptimizationRunContext.Log($"BUS_PLACEMENT_REJECT strategy=cascaded_dual_unified machines={counts.Values.Sum()}");
+                continue;
+            }
+
+            evaluatedCount++;
+            OptimizationRunContext.Log($"BUS_TRY strategy=cascaded_dual_unified focus={request.FocusItemId ?? "(livre)"} machines={counts.Values.Sum()} est=${tp.NetProfitPerSecond * 60:N1}/min");
+            var routed = FlowPortMatcher.TryRouteThroughSidePickups(
+                catalog, busPlan.EffectivePlan, busPlan.Placement, busRouting, _routingSolver, busPlan);
+            if (routed is null)
+            {
+                OptimizationRunContext.Log($"BUS_ROUTE_FAIL strategy=cascaded_dual_unified machines={counts.Values.Sum()}");
+                continue;
+            }
+
+            var verified = EvaluateMachineMinimum(catalog, request, pairs, routed,
+                busRouting, request.MinimumActiveMachines, moduleCopies: 1);
+            if (verified is not null && verified.NetProfitPerSecond > incumbentProfitPerSecond + Eps)
+            {
+                OptimizationRunContext.Log($"SIDE_PICKUP_BUS_VERIFIED strategy=cascaded_dual_unified machines={verified.Report.Layout!.Placeables.Count} profit={verified.NetProfitPerSecond * 60:0.##}/min");
+                return verified;
+            }
+        }
+        return null;
     }
 }

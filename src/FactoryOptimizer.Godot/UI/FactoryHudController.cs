@@ -5,6 +5,7 @@ using FactoryOptimizer.Core.Application;
 using FactoryOptimizer.Core.Geometry;
 using FactoryOptimizer.Core.Layout;
 using FactoryOptimizer.Core.Optimization;
+using FactoryOptimizer.Core.Persistence;
 using FactoryOptimizer.Core.Rules;
 using FactoryOptimizer.Core.Solvers.Placement;
 using FactoryOptimizer.Core.Solvers.Production;
@@ -22,8 +23,12 @@ public partial class FactoryHudController : CanvasLayer
     private const string PreferencesPath = "user://workspace.cfg";
     private const string LastOptimizeLogPath = "user://last_optimize.log";
     private const string LocalProjectsPath = "user://projects";
+    private const string TerrainsLibraryPath = "user://terrains.json";
     private enum WorkspacePage { Planner, Project, Items, Machines, Recipes, Transport, Plot, Inspection, Result, View, FactoryRules, RecipeTree }
     private readonly ConfigFile _preferences = new();
+    private readonly ITerrainLibraryRepository _terrainLibraryRepo = new JsonTerrainLibraryRepository();
+    private readonly List<SavedTerrain> _globalTerrains = [];
+    private bool _updatingTerrainSelectors;
 
     private FactorySession _session = null!;
     private IReadOnlyList<FactoryPreset> _presets = Array.Empty<FactoryPreset>();
@@ -56,6 +61,7 @@ public partial class FactoryHudController : CanvasLayer
     private SpinBox _beltCapSpin = null!;
 
     private OptionButton _plannerModeOption = null!;
+    private OptionButton _plannerTerrainOption = null!;
     private VBoxContainer _fixedTargetBox = null!;
     private VBoxContainer _plotProfitBox = null!;
 
@@ -80,6 +86,9 @@ public partial class FactoryHudController : CanvasLayer
     private FoldableContainer _extraTargets = null!;
 
     private RichTextLabel _inspectorText = null!;
+    private VBoxContainer _filterItemBox = null!;
+    private OptionButton _filterItemOption = null!;
+    private bool _updatingFilterOption;
     private RichTextLabel _reportText = null!;
     private BuildGuidePanel _buildGuidePanel = null!;
     private CameraCompassWidget _compassWidget = null!;
@@ -94,7 +103,12 @@ public partial class FactoryHudController : CanvasLayer
     private ConfirmationDialog _newProjectDialog = null!;
     private LineEdit _newProjectNameEdit = null!;
     private OptionButton _newProjectModeOpt = null!;
+    private OptionButton _newProjectTerrainOpt = null!;
     private CheckBox _newProjectCloneCheck = null!;
+
+    private ConfirmationDialog _saveTerrainDialog = null!;
+    private LineEdit _saveTerrainNameEdit = null!;
+    private CheckBox _saveTerrainAnchorsCheck = null!;
 
     private ConfirmationDialog _renameProjectDialog = null!;
     private LineEdit _renameProjectEdit = null!;
@@ -147,10 +161,17 @@ public partial class FactoryHudController : CanvasLayer
         _presets = BuiltinPresets.GetAll();
         _catalogTabs = new CatalogEditorTabs(_session, msg => _statusLabel.Text = msg, this);
         _transportTab = new TransportEditorTab(_session, msg => _statusLabel.Text = msg, _catalogTabs.ConfirmDeletion);
-        _plotTab = new PlotAndPhysicsTab(_session, msg => _statusLabel.Text = msg);
+        _plotTab = new PlotAndPhysicsTab(
+            _session,
+            msg => _statusLabel.Text = msg,
+            GetMergedSavedTerrains,
+            SaveCurrentTerrainFromUi,
+            ApplySavedTerrainFromUi,
+            DeleteSavedTerrainFromUi);
         _factoryRulesTab = new FactoryRulesTab(_session, msg => _statusLabel.Text = msg);
 
         BuildUiTree();
+        LoadGlobalTerrains();
         _autoSaveTimer = new global::Godot.Timer { Name = "ProjectAutoSave", WaitTime = 1, OneShot = true };
         _autoSaveTimer.Timeout += () => TryAutoSave();
         AddChild(_autoSaveTimer);
@@ -466,8 +487,41 @@ public partial class FactoryHudController : CanvasLayer
             Text = "Copiar catálogo atual",
             TooltipText = "Deixe desmarcado para começar com um catálogo vazio."
         };
+        newBox.AddChild(new Label { Text = "Terreno inicial:" });
+        _newProjectTerrainOpt = MakeOptionButton("Opcional: cria o projeto já usando um terreno salvo.");
+        newBox.AddChild(_newProjectTerrainOpt);
         newBox.AddChild(_newProjectCloneCheck);
         AddChild(_newProjectDialog);
+
+        _saveTerrainDialog = new ConfirmationDialog
+        {
+            Title = "Salvar terreno",
+            OkButtonText = "Salvar",
+            CancelButtonText = "Cancelar"
+        };
+        _saveTerrainDialog.Confirmed += ConfirmSaveTerrainFromDialog;
+        _saveTerrainDialog.GetOkButton().TooltipText = "Salva o terreno atual no projeto e na biblioteca local.";
+        _saveTerrainDialog.GetCancelButton().TooltipText = "Fecha sem salvar o terreno.";
+
+        var saveTerrainBox = new VBoxContainer();
+        saveTerrainBox.AddThemeConstantOverride("separation", 8);
+        _saveTerrainDialog.AddChild(saveTerrainBox);
+        saveTerrainBox.AddChild(new Label { Text = "Nome do terreno:" });
+        _saveTerrainNameEdit = new LineEdit
+        {
+            PlaceholderText = "Ex.: Plot L (3 blocos)",
+            TooltipText = "Nome usado para encontrar e reaproveitar este terreno.",
+            SizeFlagsHorizontal = Control.SizeFlags.ExpandFill
+        };
+        _saveTerrainNameEdit.TextSubmitted += _ => { _saveTerrainDialog.Hide(); ConfirmSaveTerrainFromDialog(); };
+        saveTerrainBox.AddChild(_saveTerrainNameEdit);
+        _saveTerrainAnchorsCheck = new CheckBox
+        {
+            Text = "Incluir âncoras/SellZones no terreno",
+            TooltipText = "Quando marcado, salva e restaura âncoras manuais e modelos automáticos junto com o terreno."
+        };
+        saveTerrainBox.AddChild(_saveTerrainAnchorsCheck);
+        AddChild(_saveTerrainDialog);
 
         _renameProjectDialog = new ConfirmationDialog
         {
@@ -592,6 +646,7 @@ public partial class FactoryHudController : CanvasLayer
 • [b]Sushi Belts / Backboard:[/b] habilitam esteiras mistas e queda vertical reta (dx=0).
 • [b]Canais Customizados:[/b] crie canais próprios com cor (ex.: [code]torque[/code], [code]#FF8800[/code]).
 • [b]Regiões / Bloqueios / Âncoras / Plataformas 3D:[/b] monte plots em L, buracos, Sell Zones com portas em toda a borda e pisos elevados para 2º/3º andar.
+• [b]Terrenos salvos:[/b] salve terrenos em [b]Terreno e física[/b] ou em [b]Planejar produção[/b] para reutilizá-los ao criar projetos ou layouts.
 
 [b][color=#8ad9dd]Regras da fábrica[/color][/b]
 • Escolha um alvo, uma condição e uma ação. Use essa área para bloquear transferências, proibir posições ou desativar receitas num tipo de grade.
@@ -752,6 +807,17 @@ public partial class FactoryHudController : CanvasLayer
         };
         _plotProfitBox.AddChild(_inventoryTextEdit);
 
+        rootBox.AddChild(MakeFieldLabel("Terreno para o layout"));
+        var terrainRow = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+        _plannerTerrainOption = MakeOptionButton("Aplica um terreno salvo (regiões, bloqueios e plataformas) antes de otimizar.");
+        _plannerTerrainOption.ItemSelected += idx => OnPlannerTerrainSelected((int)idx);
+        var btnSaveTerrain = MakeActionButton("Salvar", OpenSaveTerrainDialog, "Salva o terreno atual para reutilizar em outros layouts e projetos.");
+        btnSaveTerrain.SizeFlagsHorizontal = Control.SizeFlags.ShrinkEnd;
+        btnSaveTerrain.CustomMinimumSize = new Vector2(88, 44);
+        terrainRow.AddChild(_plannerTerrainOption);
+        terrainRow.AddChild(btnSaveTerrain);
+        rootBox.AddChild(terrainRow);
+
         _plannerHint = MakeFieldLabel("");
         _plannerHint.Visible = false;
         rootBox.AddChild(_plannerHint);
@@ -877,6 +943,14 @@ public partial class FactoryHudController : CanvasLayer
             Text = "Clique ou toque para selecionar uma peça. Use Ctrl e clique para adicionar ou retirar peças da seleção."
         };
         rootBox.AddChild(_inspectorText);
+
+        _filterItemBox = new VBoxContainer { Visible = false, SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+        _filterItemBox.AddThemeConstantOverride("separation", 4);
+        _filterItemBox.AddChild(MakeFieldLabel("Item filtrado (Filter Container)"));
+        _filterItemOption = MakeOptionButton("Escolha qual item este filtro deve puxar manualmente ou deixe em Automático (1º item que chegar).");
+        _filterItemOption.ItemSelected += idx => OnInspectorFilterItemSelected((int)idx);
+        _filterItemBox.AddChild(_filterItemOption);
+        rootBox.AddChild(_filterItemBox);
 
         var editGrid = new GridContainer { Columns = 4, SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
         editGrid.AddThemeConstantOverride("h_separation", 4);
@@ -1043,6 +1117,8 @@ public partial class FactoryHudController : CanvasLayer
     {
         _newProjectNameEdit.Text = "Meu Projeto";
         _newProjectModeOpt.Selected = _rulesModeOption.Selected;
+        PopulateSavedTerrainSelectors();
+        _newProjectTerrainOpt.Selected = 0;
         _newProjectCloneCheck.ButtonPressed = false;
         _newProjectDialog.PopupCentered();
         _newProjectNameEdit.GrabFocus();
@@ -1056,15 +1132,220 @@ public partial class FactoryHudController : CanvasLayer
 
         bool is3D = _newProjectModeOpt.Selected == 1;
         bool cloneCatalog = _newProjectCloneCheck.ButtonPressed;
+        SavedTerrain? initialTerrain = null;
+        if (_newProjectTerrainOpt.Selected > 0 && _newProjectTerrainOpt.Selected < _newProjectTerrainOpt.ItemCount)
+        {
+            string terrainName = _newProjectTerrainOpt.GetItemMetadata(_newProjectTerrainOpt.Selected).AsString();
+            initialTerrain = GetMergedSavedTerrains()
+                .FirstOrDefault(t => string.Equals(t.Name, terrainName, StringComparison.OrdinalIgnoreCase));
+        }
 
         _multiTargets.Clear();
         RefreshMultiTargetsList();
         _currentPick = ViewportPickResult.Empty;
 
         _session.CreateNewProject(projectName, is3D: is3D, cloneCurrentCatalog: cloneCatalog);
+        if (initialTerrain is not null)
+            _session.ApplySavedTerrain(initialTerrain);
         SyncControlsFromSession();
         RefocusCameraRequested?.Invoke();
         ShowPage(cloneCatalog ? WorkspacePage.Planner : WorkspacePage.Items);
+    }
+
+    private void OpenSaveTerrainDialog()
+    {
+        _saveTerrainNameEdit.Text = _session.ActiveTerrainName ?? "";
+        _saveTerrainAnchorsCheck.ButtonPressed = false;
+        _saveTerrainDialog.PopupCentered();
+        _saveTerrainNameEdit.GrabFocus();
+        _saveTerrainNameEdit.SelectAll();
+    }
+
+    private void ConfirmSaveTerrainFromDialog()
+    {
+        string name = _saveTerrainNameEdit.Text.Trim();
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            _statusLabel.Text = "Informe um nome para salvar o terreno.";
+            return;
+        }
+        SaveCurrentTerrainFromUi(name, _saveTerrainAnchorsCheck.ButtonPressed);
+    }
+
+    private void LoadGlobalTerrains()
+    {
+        try
+        {
+            string path = ProjectSettings.GlobalizePath(TerrainsLibraryPath);
+            _globalTerrains.Clear();
+            _globalTerrains.AddRange(_terrainLibraryRepo.LoadFromFile(path));
+        }
+        catch (Exception ex)
+        {
+            _globalTerrains.Clear();
+            GD.PushWarning($"Não foi possível carregar a biblioteca de terrenos: {ex.Message}");
+        }
+    }
+
+    private void SaveGlobalTerrains()
+    {
+        try
+        {
+            string path = ProjectSettings.GlobalizePath(TerrainsLibraryPath);
+            _terrainLibraryRepo.SaveToFile(path, _globalTerrains);
+        }
+        catch (Exception ex)
+        {
+            GD.PushWarning($"Não foi possível salvar a biblioteca de terrenos: {ex.Message}");
+            _statusLabel.Text = $"Falha ao gravar biblioteca local de terrenos: {ex.Message}";
+        }
+    }
+
+    private IReadOnlyList<SavedTerrain> GetMergedSavedTerrains()
+    {
+        var merged = new Dictionary<string, SavedTerrain>(StringComparer.OrdinalIgnoreCase);
+        foreach (var terrain in _globalTerrains)
+            merged[terrain.Name] = terrain;
+        foreach (var terrain in _session.SavedTerrains)
+            merged[terrain.Name] = terrain;
+
+        return merged.Values
+            .OrderBy(t => t.Name, StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+    }
+
+    private void SaveCurrentTerrainFromUi(string name, bool includeAnchors)
+    {
+        try
+        {
+            var saved = _session.SaveCurrentTerrain(name, includeAnchors);
+            int globalIdx = _globalTerrains.FindIndex(t => string.Equals(t.Name, saved.Name, StringComparison.OrdinalIgnoreCase));
+            if (globalIdx >= 0) _globalTerrains[globalIdx] = saved;
+            else _globalTerrains.Add(saved);
+
+            SaveGlobalTerrains();
+            PopulateSavedTerrainSelectors();
+            _plotTab.RefreshSavedTerrainsList();
+        }
+        catch (Exception ex)
+        {
+            _statusLabel.Text = $"Erro ao salvar terreno: {ex.Message}";
+        }
+    }
+
+    private void ApplySavedTerrainFromUi(string name)
+    {
+        var terrain = GetMergedSavedTerrains()
+            .FirstOrDefault(t => string.Equals(t.Name, name, StringComparison.OrdinalIgnoreCase));
+        if (terrain is null)
+        {
+            _statusLabel.Text = $"Terreno '{name}' não encontrado.";
+            return;
+        }
+
+        _session.ApplySavedTerrain(terrain);
+        SyncControlsFromSession();
+        RefocusCameraRequested?.Invoke();
+    }
+
+    private void DeleteSavedTerrainFromUi(string name)
+    {
+        string cleanName = name.Trim();
+        if (string.IsNullOrWhiteSpace(cleanName)) return;
+
+        int removedGlobal = _globalTerrains.RemoveAll(t => string.Equals(t.Name, cleanName, StringComparison.OrdinalIgnoreCase));
+        if (removedGlobal > 0)
+            SaveGlobalTerrains();
+
+        bool removedProject = _session.DeleteSavedTerrain(cleanName);
+        if (!removedProject && removedGlobal > 0)
+            _statusLabel.Text = $"Terreno removido da biblioteca: {cleanName}.";
+
+        PopulateSavedTerrainSelectors();
+        _plotTab.RefreshSavedTerrainsList();
+    }
+
+    private void OnPlannerTerrainSelected(int idx)
+    {
+        if (_updatingTerrainSelectors || idx <= 0 || idx >= _plannerTerrainOption.ItemCount)
+            return;
+        string name = _plannerTerrainOption.GetItemMetadata(idx).AsString();
+        if (!string.IsNullOrWhiteSpace(name))
+            ApplySavedTerrainFromUi(name);
+    }
+
+    private void PopulateSavedTerrainSelectors()
+    {
+        if (_plannerTerrainOption is null && _newProjectTerrainOpt is null)
+            return;
+
+        _updatingTerrainSelectors = true;
+        try
+        {
+            var terrains = GetMergedSavedTerrains();
+            var size = _session.BuildSpace.OverallBounds.Size;
+            string currentSummary = _session.BuildSpace.AllowedRegions.Count == 1
+                ? $"Terreno atual ({size.X}×{size.Y}×{size.Z})"
+                : $"Terreno atual ({_session.BuildSpace.AllowedRegions.Count} reg. {size.X}×{size.Y}×{size.Z})";
+
+            if (_plannerTerrainOption is not null)
+            {
+                _plannerTerrainOption.Clear();
+                _plannerTerrainOption.AddItem(currentSummary);
+                _plannerTerrainOption.SetItemMetadata(0, "");
+                int selectedIdx = 0;
+                bool hasExplicitActive = !string.IsNullOrWhiteSpace(_session.ActiveTerrainName) &&
+                    terrains.Any(t => string.Equals(t.Name, _session.ActiveTerrainName, StringComparison.OrdinalIgnoreCase));
+                bool matchedGeometry = false;
+
+                for (int i = 0; i < terrains.Count; i++)
+                {
+                    var t = terrains[i];
+                    int optIdx = _plannerTerrainOption.ItemCount;
+                    _plannerTerrainOption.AddItem($"{t.Name} · {t.DescribeSummary()}");
+                    _plannerTerrainOption.SetItemMetadata(optIdx, t.Name);
+
+                    bool isActive = hasExplicitActive
+                        ? string.Equals(t.Name, _session.ActiveTerrainName, StringComparison.OrdinalIgnoreCase)
+                        : (!matchedGeometry && t.MatchesGeometry(_session.BuildSpace));
+                    if (isActive)
+                    {
+                        selectedIdx = optIdx;
+                        matchedGeometry = true;
+                    }
+                }
+
+                _plannerTerrainOption.Selected = selectedIdx;
+            }
+
+            if (_newProjectTerrainOpt is not null)
+            {
+                string? prevName = _newProjectTerrainOpt.ItemCount > 0 && _newProjectTerrainOpt.Selected > 0
+                    ? _newProjectTerrainOpt.GetItemMetadata(_newProjectTerrainOpt.Selected).AsString()
+                    : null;
+
+                _newProjectTerrainOpt.Clear();
+                _newProjectTerrainOpt.AddItem("Padrão (retangular)");
+                _newProjectTerrainOpt.SetItemMetadata(0, "");
+                int selectedIdx = 0;
+
+                for (int i = 0; i < terrains.Count; i++)
+                {
+                    var t = terrains[i];
+                    int optIdx = _newProjectTerrainOpt.ItemCount;
+                    _newProjectTerrainOpt.AddItem($"{t.Name} · {t.DescribeSummary()}");
+                    _newProjectTerrainOpt.SetItemMetadata(optIdx, t.Name);
+                    if (!string.IsNullOrEmpty(prevName) && string.Equals(t.Name, prevName, StringComparison.OrdinalIgnoreCase))
+                        selectedIdx = optIdx;
+                }
+
+                _newProjectTerrainOpt.Selected = selectedIdx;
+            }
+        }
+        finally
+        {
+            _updatingTerrainSelectors = false;
+        }
     }
 
     private void OpenRenameProjectDialog()
@@ -1374,6 +1655,7 @@ _plannerHint.Visible = !canPlan || (!profit && _multiTargets.Count > 0);
         _areaYSpin.Editable = _session.Ruleset.Is3D;
 
         SyncProjectBannerAndSelector();
+        PopulateSavedTerrainSelectors();
         PopulateTargetItems(preferredTargetItem);
         _catalogTabs.RefreshLists();
         _transportTab.RefreshList();
@@ -2088,6 +2370,7 @@ private void ApplyResourceControlsToActiveRun()
         _viewMenu.SetItemDisabled(_viewMenu.GetItemIndex(4), !_session.History.CanRedo);
 
         SyncProjectBannerAndSelector();
+        PopulateSavedTerrainSelectors();
         PopulateTargetItems();
         RefreshPlannerAction();
         _catalogTabs.RefreshLists();
@@ -2179,6 +2462,8 @@ private void ApplyResourceControlsToActiveRun()
 
     private void RefreshInspectorText()
     {
+        if (_filterItemBox is not null)
+            _filterItemBox.Visible = false;
         var sb = new StringBuilder();
         var layout = _session.ActiveLayout;
         if (_session.SelectedMapEntities.Count > 1)
@@ -2265,11 +2550,27 @@ if (!string.IsNullOrEmpty(_session.SelectedEntityId) && layout is not null)
                     if (piece.Connections is { Outputs.Count: > 1 } connections &&
                         seg.PieceHeading is { } heading && seg.PieceOrigin is { } origin)
                     {
-                        string mode = connections.Distribution == OutputDistribution.RoundRobin ? "Alternância" : "Prioridade";
+                        string mode = connections.Distribution switch
+                        {
+                            OutputDistribution.RoundRobin => "Alternância",
+                            OutputDistribution.RoundRobinByFace => "Alternância por face",
+                            _ => "Prioridade"
+                        };
+                        if (connections.RoundRobinSequence is { Count: > 0 } rrSeq)
+                            mode += $" (ciclo {string.Join(",", rrSeq)})";
                         var order = TransportTopology.OrderTransportOutputs(layout, piece, heading)
                             .Select(i => connections.Outputs[i]);
                         sb.AppendLine($"{mode} · " + string.Join(" → ", order.Select(p =>
                             $"{origin + TransportPieceDef.OrientOffset(p.ExitCell, heading)} {TransportEditorTab.FaceName(TransportPieceDef.OrientFace(p.Face, heading))}")));
+                    }
+                    if (piece.IsFilter)
+                    {
+                        string filterLabel = _session.GetTransportFilteredItemAt(cell, out bool isFilter) ?? "Automático (1º item)";
+                        if (isFilter)
+                        {
+                            sb.AppendLine($"Filtro: [b]{filterLabel}[/b] (retém {piece.EffectiveFilterRetentionUnits} un.)");
+                            PopulateInspectorFilterDropdown(cell);
+                        }
                     }
                     var ports = new HashSet<string>();
                     foreach (var route in routes)
@@ -2292,6 +2593,47 @@ if (!string.IsNullOrEmpty(_session.SelectedEntityId) && layout is not null)
         }
 
         _inspectorText.Text = "Clique/toque em uma máquina ou esteira/tubo para inspecionar.\nAtalhos: Setas=Mover, PgUp/PgDn=Altura Y, R=Girar, Del=Remover, WASD=Câmera.";
+    }
+
+    private void PopulateInspectorFilterDropdown(GridCoord3D cell)
+    {
+        if (_filterItemBox is null || _filterItemOption is null) return;
+        string? current = _session.GetTransportFilteredItemAt(cell, out bool isFilter);
+        _filterItemBox.Visible = isFilter;
+        if (!isFilter) return;
+
+        _updatingFilterOption = true;
+        try
+        {
+            _filterItemOption.Clear();
+            _filterItemOption.AddItem("Automático (1º item)");
+            _filterItemOption.SetItemMetadata(0, "");
+            int selected = 0;
+
+            var items = _session.Catalog.Items.Values.OrderBy(i => i.DisplayName, StringComparer.OrdinalIgnoreCase).ToList();
+            for (int i = 0; i < items.Count; i++)
+            {
+                int optIdx = _filterItemOption.ItemCount;
+                _filterItemOption.AddItem($"{items[i].DisplayName} ({items[i].Id})");
+                _filterItemOption.SetItemMetadata(optIdx, items[i].Id);
+                if (!string.IsNullOrEmpty(current) && string.Equals(items[i].Id, current, StringComparison.OrdinalIgnoreCase))
+                    selected = optIdx;
+            }
+            _filterItemOption.Selected = selected;
+        }
+        finally
+        {
+            _updatingFilterOption = false;
+        }
+    }
+
+    private void OnInspectorFilterItemSelected(int idx)
+    {
+        if (_updatingFilterOption || idx < 0 || idx >= _filterItemOption.ItemCount) return;
+        var activeRouteCell = _session.SelectedRouteCell ?? (_currentPick.HasRoute ? _currentPick.RouteCell : null);
+        if (!activeRouteCell.HasValue) return;
+        string selectedItem = _filterItemOption.GetItemMetadata(idx).AsString();
+        _session.TrySetTransportFilteredItem(activeRouteCell.Value, string.IsNullOrWhiteSpace(selectedItem) ? null : selectedItem);
     }
 
     private string BuildFormattedReport()

@@ -80,8 +80,8 @@ internal static class RoundRobinFanoutGuide
                 hasSingleCellSplitter = true;
                 break;
             }
-            if (p.Connections is { Distribution: OutputDistribution.RoundRobin, Outputs.Count: >= 2 } conn)
-                minArity = System.Math.Min(minArity, conn.Outputs.Count);
+            if (p.Connections is { HasUniformEqualSplit: true } conn)
+                minArity = System.Math.Min(minArity, conn.EffectiveBranchCount);
         }
 
         return !hasSingleCellSplitter && minArity < int.MaxValue ? minArity : 0;
@@ -122,9 +122,9 @@ internal static class RoundRobinFanoutGuide
             return false;
 
         var candidateArities = activePieces
-            .Where(p => p.Connections is { Distribution: OutputDistribution.RoundRobin, Outputs.Count: >= 2 } &&
+            .Where(p => p.Connections is { HasUniformEqualSplit: true } &&
                 (p.SupportsRates(totalRate, 0) || (p.StackSize > 1 && p.SupportsRates(0, totalRate / p.StackSize))))
-            .Select(p => p.Connections!.Outputs.Count)
+            .Select(p => p.Connections!.EffectiveBranchCount)
             .Distinct()
             .OrderByDescending(m => m)
             .ToArray();
@@ -235,7 +235,8 @@ internal static class RoundRobinFanoutGuide
         var neighbors = new GridCoord3D[conn.Outputs.Count];
         var faces = new Direction3D[conn.Outputs.Count];
         var sights = new int?[conn.Outputs.Count];
-        bool needsBelt = FactoryRuleEvaluator.RequiresBeltInput(layout, piece.Id, heading, piece.Tags);
+        var reachable = new bool[conn.Outputs.Count];
+        bool ruleNeedsBelt = FactoryRuleEvaluator.RequiresBeltInput(layout, piece.Id, heading, piece.Tags);
 
         for (int oi = 0; oi < conn.Outputs.Count; oi++)
         {
@@ -246,27 +247,55 @@ internal static class RoundRobinFanoutGuide
             neighbors[oi] = neighbor;
             faces[oi] = outFace;
             sights[oi] = o.MaxDropSightHeight;
+            bool needsBelt = ruleNeedsBelt && !o.BypassBeltInputRequirement;
 
             if (!layout.Space.Contains(neighbor))
-                return false;
-            if (isNavigable(neighbor))
+            {
+                reachable[oi] = false;
                 continue;
+            }
+            if (isNavigable(neighbor))
+            {
+                reachable[oi] = true;
+                continue;
+            }
             if (allowDirectTargetOnActiveOutput &&
                 portLookup.TryGetValue((neighbor, outFace.Opposite()), out var ports) &&
                 ports.Any(p => p.Definition.Direction != PortDirection.Output && (!needsBelt || p.Definition.IsBeltInput)))
             {
                 if (activeOutputIndex == oi)
+                {
+                    reachable[oi] = true;
                     continue;
+                }
                 // No nível folha, permite que outra saída do divisor acople diretamente em uma
                 // máquina/âncora destino DISTINTA (ex.: 2 destinos lado a lado sem esteira intermediária),
                 // mas rejeita quando ambas as saídas apontam para a MESMA máquina destino.
                 string? siblingOwner = GetPortOwnerId(layout, neighbor);
                 if (siblingOwner is not null &&
                     (activeTargetOwnerId is null || !string.Equals(siblingOwner, activeTargetOwnerId, StringComparison.OrdinalIgnoreCase)))
+                {
+                    reachable[oi] = true;
                     continue;
+                }
             }
-            return false;
+            reachable[oi] = false;
         }
+
+        if (conn.Distribution == OutputDistribution.RoundRobinByFace)
+        {
+            var ordered = TransportTopology.OrderTransportOutputs(layout, piece, heading).ToArray();
+            foreach (var faceGroup in ordered.GroupBy(idx => conn.Outputs[idx].Face))
+            {
+                if (!faceGroup.Any(idx => reachable[idx]))
+                    return false;
+            }
+            return true;
+        }
+
+        for (int oi = 0; oi < reachable.Length; oi++)
+            if (!reachable[oi])
+                return false;
 
         // Quando todas as esteiras têm largura >= 2 e duas saídas adjacentes apontam para a mesma face,
         // cada saída que sai para célula livre (esteira) precisa de uma célula externa livre (no mesmo Y

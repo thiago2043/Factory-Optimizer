@@ -14,7 +14,8 @@ internal sealed class FactoryRulesTab(FactorySession session, Action<string> sho
         "Bloquear transferência", "Proibir posicionamento", "Desativar receita",
         "Inverter prioridade das saídas", "Exigir entrada encostada na saída",
         "Preferir saída à esquerda", "Preferir saída à direita", "Exigir entrada de esteira", "Definir visão de queda",
-        "Exigir continuação reta na retirada lateral"
+        "Exigir continuação reta na retirada lateral",
+        "Ignorar prioridade global de saídas"
     ];
 
     internal static string EffectLabel(FactoryRuleEffect effect) => EffectLabels[(int)effect];
@@ -53,7 +54,8 @@ internal sealed class FactoryRulesTab(FactorySession session, Action<string> sho
             "Prioriza a saída do lado direito de quem olha no sentido do fluxo.",
             "Limita os destinos às faces marcadas como entradas de esteira.",
             "Define a altura máxima de queda para um remetente e receptor. A última regra correspondente prevalece.",
-            "Exige continuação em linha reta à frente na esteira (ou rampa descendente) quando esta peça faz retirada lateral.");
+            "Exige continuação em linha reta à frente na esteira (ou rampa descendente) quando esta peça faz retirada lateral.",
+            "Mantém a ordem local exata das saídas declaradas na peça, ignorando regras globais por direção no mapa.");
         box.AddChild(_effect);
         AddLabel("Elemento-alvo");
         _subject = new LineEdit { PlaceholderText = "ID do alvo, @tag (ex: @miner) ou * para todos",
@@ -116,6 +118,8 @@ internal sealed class FactoryRulesTab(FactorySession session, Action<string> sho
                 ? "Direção da saída no mapa. Olhe no sentido do fluxo para identificar os lados. Sem seleção, vale para todas as direções. Saídas alternadas mantêm a alternância."
                 : effect == FactoryRuleEffect.RequireBeltInput
                 ? "Indique o ID da peça que envia. Só recebe quem tiver a face marcada com a ferramenta Esteira. A visão de queda da saída limita o desnível. Sem direção marcada, vale para todos os giros."
+                : effect == FactoryRuleEffect.IgnoreGlobalOutputPriority
+                ? "Impede que regras globais de esquerda/direita ou inversão alterem a ordem local das saídas do alvo."
                 : "Direção no mapa (nenhuma marcada = todas)";
             _condition.SetItemDisabled(0, !canUseNeighbors);
             _condition.SetItemDisabled(1, !canUseNeighbors);

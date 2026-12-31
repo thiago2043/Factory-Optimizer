@@ -91,8 +91,8 @@ internal static partial class SidePickupBusPlacer
         out CentralLTransport selectedTransport)
     {
         selectedTransport = default;
-        if (topo.Chain0.PreAlloc is null || topo.Chain0.PreDef is null) return false;
-        if (topo.Chain1.PreAlloc is null || topo.Chain1.PreDef is null) return false;
+        if (topo.Chain0.PreStages.Count != 1 || topo.Chain0.PreDef is null) return false;
+        if (topo.Chain1.PreStages.Count != 1 || topo.Chain1.PreDef is null) return false;
         if (topo.DC != 6 || topo.WC != 6 || topo.HC != 4 ||
             topo.ExtW != 5 || topo.ExtD != 5 || topo.ExtH != 5 ||
             topo.DeckCount < 2 || topo.BeltWidth != 2)
@@ -113,9 +113,9 @@ internal static partial class SidePickupBusPlacer
         if (topo.Chain1.FinalDef.Size != new GridCoord3D(5, 3, 4)) return false;
 
         // Exige preservação de pilhas nos 4 processadores para operar com 1 tronco empilhado por cadeia.
-        if (!catalog.Recipes.TryGetValue(topo.Chain0.PreAlloc.RecipeId, out var p0Rec) ||
+        if (!catalog.Recipes.TryGetValue(topo.Chain0.PreAlloc!.RecipeId, out var p0Rec) ||
             !catalog.Recipes.TryGetValue(topo.Chain0.FinalAlloc.RecipeId, out var f0Rec) ||
-            !catalog.Recipes.TryGetValue(topo.Chain1.PreAlloc.RecipeId, out var p1Rec) ||
+            !catalog.Recipes.TryGetValue(topo.Chain1.PreAlloc!.RecipeId, out var p1Rec) ||
             !catalog.Recipes.TryGetValue(topo.Chain1.FinalAlloc.RecipeId, out var f1Rec))
             return false;
         if (!p0Rec.PreserveStacks || !f0Rec.PreserveStacks || !p1Rec.PreserveStacks || !f1Rec.PreserveStacks)

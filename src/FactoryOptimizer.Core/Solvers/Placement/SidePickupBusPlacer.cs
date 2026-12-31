@@ -97,7 +97,9 @@ internal sealed record SidePickupBusGeometry(
     string? PostConsumerMachineId = null,
     int MinPostConsumers = 0,
     int MaxPostConsumers = 0,
-    IReadOnlyList<BoundingBox3D>? SectorBounds = null);
+    IReadOnlyList<BoundingBox3D>? SectorBounds = null,
+    IReadOnlyList<string>? Chain0PreRecipeIds = null,
+    IReadOnlyList<string>? Chain1PreRecipeIds = null);
 
 /// <summary>
 /// Resumo público interno da topologia detectada quando há pós-processador de 1 entrada com buffer
@@ -130,7 +132,9 @@ internal sealed record SidePickupBusPlan(
     IReadOnlyList<SidePickupSector>? Sectors = null,
     UnifiedLBusSpec? UnifiedLSpec = null,
     CentralLBusSpec? CentralLSpec = null,
-    CentralLPostBusSpec? CentralLPostSpec = null);
+    CentralLPostBusSpec? CentralLPostSpec = null,
+    UnifiedCascadedDualBusSpec? UnifiedCascadedDualSpec = null,
+    UnifiedCascadedDualAlignedBusSpec? UnifiedCascadedDualAlignedSpec = null);
 
 /// <summary>
 /// Posicionador genérico de barramento duplo 3D para fábricas densas com retiradas laterais
@@ -143,9 +147,12 @@ internal static partial class SidePickupBusPlacer
         string ItemId,
         RecipeAllocation FinalAlloc,
         MachineDef FinalDef,
-        RecipeAllocation? PreAlloc,
-        MachineDef? PreDef,
-        List<(RecipeAllocation Alloc, MachineDef Def)> Extractors);
+        IReadOnlyList<(RecipeAllocation Alloc, MachineDef Def)> PreStages,
+        List<(RecipeAllocation Alloc, MachineDef Def)> Extractors)
+    {
+        public RecipeAllocation? PreAlloc => PreStages.Count > 0 ? PreStages[^1].Alloc : null;
+        public MachineDef? PreDef => PreStages.Count > 0 ? PreStages[^1].Def : null;
+    }
 
     private sealed record ConsumerProfile(
         RecipeAllocation PrimaryAlloc,
@@ -238,7 +245,9 @@ internal static partial class SidePickupBusPlacer
             Chain0ExtractorRecipeIds: topo.Chain0.Extractors.Select(e => e.Alloc.RecipeId).ToArray(),
             Chain1ExtractorRecipeIds: topo.Chain1.Extractors.Select(e => e.Alloc.RecipeId).ToArray(),
             Strategy: compactCorridor ? "compact_corridor" : "single",
-            Chain0PreRecipeId: topo.Chain0.PreAlloc?.RecipeId);
+            Chain0PreRecipeId: topo.Chain0.PreAlloc?.RecipeId,
+            Chain0PreRecipeIds: topo.Chain0.PreStages.Select(s => s.Alloc.RecipeId).ToArray(),
+            Chain1PreRecipeIds: topo.Chain1.PreStages.Select(s => s.Alloc.RecipeId).ToArray());
     }
 
     /// <summary>
@@ -349,37 +358,36 @@ internal static partial class SidePickupBusPlacer
         if (chains is null) return null;
 
         // Identifica cadeia de 1 estágio (tronco inferior Y=0) e cadeia de 2 estágios (tronco superior Y=2).
-        // Se ambas tiverem o mesmo número de estágios, mantém a ordem original.
+        // Se ambas tiverem o mesmo número de estágios, posiciona o processador final mais largo em Z na cadeia 0
+        // (que dispõe da largura total da baía Leste / Final0), evitando rejeição ou falta de folga na cadeia 1.
         var chain0 = chains.Value.Item0Chain;
         var chain1 = chains.Value.Item1Chain;
-        if (chain0.PreAlloc is not null && chain1.PreAlloc is null)
+        if ((chain0.PreAlloc is not null && chain1.PreAlloc is null) ||
+            ((chain0.PreAlloc is null) == (chain1.PreAlloc is null) &&
+             GridTransform.RotateSizeY(chain0.FinalDef.Size, 1).X < GridTransform.RotateSizeY(chain1.FinalDef.Size, 1).X))
         {
-            // Troca para que a cadeia de 1 estágio fique no nível inferior e a de 2 estágios no nível superior.
             (chain0, chain1) = (chain1, chain0);
         }
 
-        // Permite tanto cadeias 1+2 estágios quanto 2+2 estágios (pre0 na ponte Norte e pre1 na ponte Sul).
-        // Garante que as receitas intermediárias das duas cadeias sejam distintas.
-        if (string.Equals(chain0.FinalAlloc.RecipeId, chain1.FinalAlloc.RecipeId, StringComparison.OrdinalIgnoreCase) ||
-            (chain1.PreAlloc is not null &&
-             string.Equals(chain0.FinalAlloc.RecipeId, chain1.PreAlloc.RecipeId, StringComparison.OrdinalIgnoreCase)) ||
-            (chain0.PreAlloc is not null &&
-             (string.Equals(chain0.PreAlloc.RecipeId, chain1.FinalAlloc.RecipeId, StringComparison.OrdinalIgnoreCase) ||
-              (chain1.PreAlloc is not null &&
-               string.Equals(chain0.PreAlloc.RecipeId, chain1.PreAlloc.RecipeId, StringComparison.OrdinalIgnoreCase)))))
-            return null;
+        // Permite cadeias lineares rápidas com múltiplos pré-estágios (ex.: 1+3 ou 3+3 estágios).
+        // Garante que todas as receitas intermediárias das duas cadeias sejam distintas entre si.
+        var intermediateRecipeIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string rid in chain0.PreStages.Select(s => s.Alloc.RecipeId)
+                     .Append(chain0.FinalAlloc.RecipeId)
+                     .Concat(chain1.PreStages.Select(s => s.Alloc.RecipeId))
+                     .Append(chain1.FinalAlloc.RecipeId))
+        {
+            if (!intermediateRecipeIds.Add(rid))
+                return null;
+        }
 
         // Exige que 100% das alocações ativas do plano estejam cobertas pela topologia do barramento
         // (evita descartar silenciosamente estágios extras como um 3º estágio consumidor).
-        var accountedRecipes = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        var accountedRecipes = new HashSet<string>(intermediateRecipeIds, StringComparer.OrdinalIgnoreCase)
         {
             consumer.PrimaryRecipe.Id,
-            consumer.MirrorRecipe.Id,
-            chain0.FinalAlloc.RecipeId,
-            chain1.FinalAlloc.RecipeId
+            consumer.MirrorRecipe.Id
         };
-        if (chain0.PreAlloc is not null) accountedRecipes.Add(chain0.PreAlloc.RecipeId);
-        if (chain1.PreAlloc is not null) accountedRecipes.Add(chain1.PreAlloc.RecipeId);
         if (postConsumer is not null) accountedRecipes.Add(postConsumer.Alloc.RecipeId);
         foreach (var (extAlloc, _) in chain0.Extractors) accountedRecipes.Add(extAlloc.RecipeId);
         foreach (var (extAlloc, _) in chain1.Extractors) accountedRecipes.Add(extAlloc.RecipeId);
@@ -457,8 +465,15 @@ internal static partial class SidePickupBusPlacer
                 return null;
         }
 
-        bool chain0Preserves = catalog.Recipes.TryGetValue(chain0.FinalAlloc.RecipeId, out var c0Rec) && c0Rec.PreserveStacks;
-        bool chain1Preserves = catalog.Recipes.TryGetValue(chain1.FinalAlloc.RecipeId, out var c1Rec) && c1Rec.PreserveStacks;
+        int skybridgeSpan = eastBayX - beltWidth - plot.Min.X;
+        if ((chain0.PreStages.Count > 1 && chain0.PreStages.Sum(s => s.Def.Size.X) > skybridgeSpan) ||
+            (chain1.PreStages.Count > 1 && chain1.PreStages.Sum(s => s.Def.Size.X) > skybridgeSpan))
+            return null;
+
+        bool chain0Preserves = chain0.PreStages.Select(s => s.Alloc.RecipeId).Append(chain0.FinalAlloc.RecipeId)
+            .All(rid => catalog.Recipes.TryGetValue(rid, out var r) && r.PreserveStacks);
+        bool chain1Preserves = chain1.PreStages.Select(s => s.Alloc.RecipeId).Append(chain1.FinalAlloc.RecipeId)
+            .All(rid => catalog.Recipes.TryGetValue(rid, out var r) && r.PreserveStacks);
         double baseBeltRate = System.Math.Min(flatBelt.MaxRatePerSecond, routingOptions.MaxChannelRatePerCell);
         double maxTrunkRate = stackPacer is not null && stackW == beltWidth
             ? (chain0Preserves && chain1Preserves
@@ -624,8 +639,9 @@ internal static partial class SidePickupBusPlacer
             int upperSpineOffset = cols % 2 == 0 ? compactDepth - 2 : 0;
             int minNorthPad = final0Size.Z + final1Size.Z + wantedPacerGap - (sellDepth + wC + upperSpineOffset);
             int maxNorthPad = plot.Size.Z - totalZ;
-            if (chain1.PreDef is not null && chain1.PreDef.Size.Z > sellDepth)
-                maxNorthPad = System.Math.Min(maxNorthPad, plot.Size.Z - totalZ + sellDepth - chain1.PreDef.Size.Z);
+            int maxPre1Z = chain1.PreStages.Select(s => s.Def.Size.Z).DefaultIfEmpty(0).Max();
+            if (maxPre1Z > sellDepth)
+                maxNorthPad = System.Math.Min(maxNorthPad, plot.Size.Z - totalZ + sellDepth - maxPre1Z);
             if (minNorthPad > northPad && minNorthPad <= maxNorthPad)
                 northPad = System.Math.Min(maxNorthPad, minNorthPad + beltWidth);
         }
@@ -682,35 +698,49 @@ internal static partial class SidePickupBusPlacer
             if (c == 0) s0 = inst;
         }
 
-        // 1º processador da cadeia de 2 estágios na ponte aérea Sul (acima das SellZones em Y=groundY+sellHeight).
-        MachineInstance? pre1 = null;
-        if (chain1.PreAlloc is not null && chain1.PreDef is not null)
+        // Posiciona cadeias lineares rápidas nas pontes aéreas Sul (cadeia 1) e Norte (cadeia 0),
+        // andando de jusante para montante para suportar 1, 2 ou mais pré-estágios em série.
+        List<MachineInstance>? PlacePreStagesSkybridge(IReadOnlyList<(RecipeAllocation Alloc, MachineDef Def)> preStages, bool isSouth)
         {
-            // Posiciona o 1º processador encostado abaixo do Deck 1 quando houver folga,
-            // mantendo uma passagem inferior livre em Y=groundY+sellHeight e reduzindo a subida até o estágio final.
-            int preY = System.Math.Max(groundY + sellHeight, deck1Y - chain1.PreDef.Size.Y);
-            int preZ = plot.MaxExclusive.Z - chain1.PreDef.Size.Z;
-            int preX = eastBayX - beltWidth - chain1.PreDef.Size.X;
-            if (preY + chain1.PreDef.Size.Y > deck1Y || chain1.PreDef.Size.Z > sellDepth)
-                preX = eastBayX;
-            pre1 = new MachineInstance($"{chain1.PreAlloc.RecipeId}#1", chain1.PreDef,
-                new GridCoord3D(preX, preY, preZ), 0, chain1.PreAlloc.RecipeId);
-            if (!TryAddMachine(pre1, chain1.PreAlloc.RecipeId)) return null;
+            var placed = new List<MachineInstance>(preStages.Count);
+            MachineInstance? downstream = null;
+            for (int i = preStages.Count - 1; i >= 0; i--)
+            {
+                var (alloc, def) = preStages[i];
+                int y, z, x;
+                if (downstream is null)
+                {
+                    y = System.Math.Max(groundY + sellHeight, deck1Y - def.Size.Y);
+                    z = isSouth ? plot.MaxExclusive.Z - def.Size.Z : plot.Min.Z;
+                    x = eastBayX - beltWidth - def.Size.X;
+                    if (y + def.Size.Y > deck1Y || def.Size.Z > sellDepth)
+                        x = eastBayX;
+                }
+                else
+                {
+                    y = downstream.Origin.Y;
+                    z = isSouth ? plot.MaxExclusive.Z - def.Size.Z : plot.Min.Z;
+                    int tightX = downstream.Origin.X - def.Size.X;
+                    var tightProbe = new MachineInstance($"{alloc.RecipeId}#1", def, new GridCoord3D(tightX, y, z), 0, alloc.RecipeId);
+                    bool coupled = tightProbe.GetExternalPorts().Any(op =>
+                        op.Definition.Direction != PortDirection.Input &&
+                        downstream.GetExternalPorts().Any(ip =>
+                            ip.Definition.Direction != PortDirection.Output && op.IsDirectlyConnectedTo(ip)));
+                    x = coupled ? tightX : tightX - 2;
+                }
+                if (x < plot.Min.X) return null;
+                var inst = new MachineInstance($"{alloc.RecipeId}#1", def, new GridCoord3D(x, y, z), 0, alloc.RecipeId);
+                if (!TryAddMachine(inst, alloc.RecipeId)) return null;
+                placed.Insert(0, inst);
+                downstream = inst;
+            }
+            return placed;
         }
 
-        // Quando a cadeia inferior também tem pré-processador (2+2 estágios), posiciona pre0 na ponte aérea Norte.
-        MachineInstance? pre0 = null;
-        if (chain0.PreAlloc is not null && chain0.PreDef is not null)
-        {
-            int pre0Y = System.Math.Max(groundY + sellHeight, deck1Y - chain0.PreDef.Size.Y);
-            int pre0Z = plot.Min.Z;
-            int pre0X = eastBayX - beltWidth - chain0.PreDef.Size.X;
-            if (pre0Y + chain0.PreDef.Size.Y > deck1Y || chain0.PreDef.Size.Z > sellDepth)
-                pre0X = eastBayX;
-            pre0 = new MachineInstance($"{chain0.PreAlloc.RecipeId}#1", chain0.PreDef,
-                new GridCoord3D(pre0X, pre0Y, pre0Z), 0, chain0.PreAlloc.RecipeId);
-            if (!TryAddMachine(pre0, chain0.PreAlloc.RecipeId)) return null;
-        }
+        var pre1Stages = PlacePreStagesSkybridge(chain1.PreStages, isSouth: true);
+        if (pre1Stages is null) return null;
+        var pre0Stages = PlacePreStagesSkybridge(chain0.PreStages, isSouth: false);
+        if (pre0Stages is null) return null;
 
         // Processadores finais em East Bay Deck 1, apontando para Sul.
         // Quando a soma das alturas cabe no pé-direito do Deck 1, mantém empilhamento vertical idêntico.
@@ -723,7 +753,16 @@ internal static partial class SidePickupBusPlacer
             : plot.Min.Z;
         if (final0X + final0Size.X > plot.MaxExclusive.X || final0Z + final0Size.Z > spineZMin) return null;
 
-        int final1X = plot.MaxExclusive.X - final1Size.X;
+        var probeFinal1 = new MachineInstance("__probe_f1", chain1.FinalDef, GridCoord3D.Zero, 1, chain1.FinalAlloc.RecipeId);
+        var probeFinal1Outs = probeFinal1.GetExternalPorts()
+            .Where(p => p.Definition.Direction != PortDirection.Input)
+            .ToArray();
+        int final1OutMinXOffset = probeFinal1Outs.Length > 0 ? probeFinal1Outs.Min(p => p.WorldCell.X) : -1;
+        int maxFinal1X = plot.MaxExclusive.X - final1Size.X;
+        int desiredFinal1X = hasOverflow && final1OutMinXOffset >= 0
+            ? System.Math.Min(maxFinal1X, plot.MaxExclusive.X - beltWidth - 1 - final1OutMinXOffset)
+            : maxFinal1X;
+        int final1X = System.Math.Min(maxFinal1X, System.Math.Max(eastBayX + beltWidth, desiredFinal1X));
         int final1Y = stackFinalsVertically ? deck1Y + final0Size.Y : deck2Y - final1Size.Y;
         int final1PacerGap = stackPacer is not null && stackW == beltWidth &&
                              final1Y + stackH <= deck2Y &&
@@ -759,7 +798,8 @@ internal static partial class SidePickupBusPlacer
             stackH >= 2 &&
             final1Y + stackH <= deck2Y &&
             final1Y >= deck1Y + 2 &&
-            final0OutMinX > eastBayX + 1;
+            final0OutMinX > eastBayX + 1 &&
+            final1OutMinX < plot.MaxExclusive.X - beltWidth;
         int ovCorrDepth = tapLen + SpanAlong(flatBelt.SweptLocalCells, axisX: true);
         int overflowZ = spineZMax + 1 + ovCorrDepth;
         if (hasOverflow)
@@ -900,9 +940,8 @@ internal static partial class SidePickupBusPlacer
         // Protege as células imediatamente adjacentes às portas de entrada e saída dos processadores
         // para que minas extras na faixa Leste não bloqueiem o acoplamento do barramento.
         var processorPortGuards = new HashSet<GridCoord3D>();
-        foreach (var proc in new[] { pre0, pre1, final0, final1 })
+        foreach (var proc in pre0Stages.Concat(pre1Stages).Append(final0).Append(final1))
         {
-            if (proc is null) continue;
             foreach (var port in proc.GetExternalPorts())
             {
                 var cell = port.ExternalNeighborCell;
@@ -914,8 +953,8 @@ internal static partial class SidePickupBusPlacer
         var eastExitClearances = new HashSet<GridCoord3D>();
         var eastRowUsed = new bool[rowsPerBay];
         int exitClearanceLength = SpanAlong(flatBelt.SweptLocalCells, axisX: true) + beltWidth - 1;
-        if (!PlaceEastExtras(extQueue0, pre0 ?? final0, ref placedExt0, preferSouthRows: false) ||
-            !PlaceEastExtras(extQueue1, pre1 ?? final1, ref placedExt1, preferSouthRows: true))
+        if (!PlaceEastExtras(extQueue0, pre0Stages.Count > 0 ? pre0Stages[0] : final0, ref placedExt0, preferSouthRows: false) ||
+            !PlaceEastExtras(extQueue1, pre1Stages.Count > 0 ? pre1Stages[0] : final1, ref placedExt1, preferSouthRows: true))
             return null;
 
         bool IsExitCellFree(GridCoord3D cell) =>
@@ -1257,8 +1296,7 @@ internal static partial class SidePickupBusPlacer
                 !catalog.Machines.TryGetValue(finalAlloc.MachineId, out var finalDef))
                 return null;
 
-            RecipeAllocation? preAlloc = null;
-            MachineDef? preDef = null;
+            var preStages = new List<(RecipeAllocation Alloc, MachineDef Def)>();
             var extractors = new List<(RecipeAllocation, MachineDef)>();
             var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { finalAlloc.RecipeId };
 
@@ -1277,10 +1315,10 @@ internal static partial class SidePickupBusPlacer
                     {
                         extractors.Add((upAlloc, upDef));
                     }
-                    else if (preAlloc is null && (!enforcePlanCounts || upAlloc.RoundedMachines == 1))
+                    else if (preStages.Count < 4 && upRec.Inputs.Count == 1 && upRec.InputPositions.Count == 0 &&
+                             (!enforcePlanCounts || upAlloc.RoundedMachines == 1))
                     {
-                        preAlloc = upAlloc;
-                        preDef = upDef;
+                        preStages.Insert(0, (upAlloc, upDef));
                         if (!CollectUpstream(upAlloc.RecipeId)) return false;
                     }
                     else
@@ -1292,7 +1330,7 @@ internal static partial class SidePickupBusPlacer
             }
 
             if (!CollectUpstream(finalAlloc.RecipeId) || extractors.Count == 0) return null;
-            return new ChainInfo(itemId, finalAlloc, finalDef, preAlloc, preDef, extractors);
+            return new ChainInfo(itemId, finalAlloc, finalDef, preStages, extractors);
         }
 
         var c0 = Trace(consumer.Item0);

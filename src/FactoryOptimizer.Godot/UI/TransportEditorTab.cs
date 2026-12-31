@@ -48,6 +48,12 @@ public sealed partial class TransportEditorTab
     private SpinBox _stackSizeSpin = null!;
     private SpinBox _bufferCapacitySpin = null!;
     private SpinBox _takeUnitsSpin = null!;
+    private SpinBox _filterRetentionSpin = null!;
+    private CheckBox _fixedLocalPriorityCheck = null!;
+    private LineEdit _roundRobinSequenceEdit = null!;
+    private LineEdit _roundRobinStartupEdit = null!;
+    private CheckBox _directBlocksExtendedCheck = null!;
+    private LineEdit _interferenceRulesEdit = null!;
     private SpinBox _routingCostSpin = null!;
     private SpinBox _objectCountSpin = null!;
     private CheckBox _isTeleporterCheck = null!;
@@ -213,10 +219,12 @@ public sealed partial class TransportEditorTab
         _distribution.AddItem("Saída única por deslocamento");
         _distribution.AddItem("Primeira saída compatível");
         _distribution.AddItem("Alternar entre saídas compatíveis");
+        _distribution.AddItem("Alternar por face (prioridade em cada face)");
         CatalogEditorTabs.DescribeOptions(_distribution,
             "Usa as coordenadas do deslocamento da peça para determinar uma saída única.",
             "Usa a primeira saída compatível na ordem configurada, incluindo as regras de orientação.",
-            "Alterna entre as saídas compatíveis conectadas, como em um divisor.");
+            "Alterna entre as saídas compatíveis conectadas, como em um divisor.",
+            "Aplica prioridade fixa dentro de cada face local e alterna igualmente entre as faces conectadas.");
         box.AddChild(_distribution);
         var connectionFields = new VBoxContainer();
         connectionFields.AddChild(MakeTitle("Entradas por célula e face"));
@@ -284,6 +292,33 @@ public sealed partial class TransportEditorTab
         dropBatchRow.AddChild(outputDropSightSpin);
         dropBatchRow.AddChild(applyAllSightBtn);
         connectionFields.AddChild(dropBatchRow);
+
+        _fixedLocalPriorityCheck = new CheckBox
+        {
+            Text = "Prioridade local fixa (ignora rotação no mapa)",
+            TooltipText = "Mantém a ordem exata das saídas declaradas mesmo quando a peça gira no mapa."
+        };
+        connectionFields.AddChild(_fixedLocalPriorityCheck);
+
+        _roundRobinSequenceEdit = MakeLineEdit(
+            "Ciclo RoundRobin (ex.: 0,1,0,1,2,3)",
+            "Índices das saídas em ordem cíclica (ex.: 0,1,0,1,2,3 para proporção 2:2:1:1). Deixe vazio para ciclo igualitário.");
+        _roundRobinStartupEdit = MakeLineEdit(
+            "Início RoundRobin (ex.: 0,1,2,3,0,1)",
+            "Sequência opcional executada uma única vez antes de entrar no ciclo repetitivo.");
+        _directBlocksExtendedCheck = new CheckBox
+        {
+            Text = "Contato direto bloqueia alcance 2",
+            TooltipText = "Quando ativo, se qualquer entrada adjacente estiver recebendo item, ignora coletas a 1 bloco de distância."
+        };
+        _interferenceRulesEdit = MakeLineEdit(
+            "Bloqueio de entrada (ex.: 0 Baixo 3)",
+            "Regras separadas por ';': índice_entrada Face mín_fontes_individuais. Ex.: 0 Baixo 3 bloqueia a entrada #0 se 3+ fontes tocarem só 1 entrada na face Baixo.");
+        connectionFields.AddChild(_roundRobinSequenceEdit);
+        connectionFields.AddChild(_roundRobinStartupEdit);
+        connectionFields.AddChild(_directBlocksExtendedCheck);
+        connectionFields.AddChild(_interferenceRulesEdit);
+
         box.AddChild(connectionFields);
         void ApplyConnectionVisibility()
         {
@@ -332,6 +367,9 @@ public sealed partial class TransportEditorTab
         bufferGrid.AddChild(_bufferCapacitySpin);
         bufferGrid.AddChild(_takeUnitsSpin);
         adv.AddChild(bufferGrid);
+        _filterRetentionSpin = MakeSpinBox(0, 100, 1, 0, "Retenção filtro: ",
+            "Unidades retidas internamente por um container de filtro (0 = automático: 1 se Filtro + Buffer > 0).");
+        adv.AddChild(_filterRetentionSpin);
 
         var flagsGrid = new GridContainer { Columns = 2, SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
         flagsGrid.AddThemeConstantOverride("h_separation", 2);
@@ -354,8 +392,9 @@ public sealed partial class TransportEditorTab
         _layout.FooterBox.AddChild(_form.Actions);
         CatalogEditorTabs.WireDirtyTracking(_form, _nameEdit, _tagsEdit, _channelOpt, _kindOpt, _customChannelEdit,
             _exitX, _exitY, _exitZ, _sweptCellsEdit, _headings, _distribution, _inputFaces, _outputs, _outputOffset,
+            _fixedLocalPriorityCheck, _roundRobinSequenceEdit, _roundRobinStartupEdit, _directBlocksExtendedCheck, _interferenceRulesEdit,
             _maxRateSpin, _packedRateSpin, _mixedRateSpin, _outputRateSpin, _stackSizeSpin, _bufferCapacitySpin,
-            _takeUnitsSpin, _routingCostSpin, _objectCountSpin, _isTeleporterCheck, _isSplitterCheck,
+            _takeUnitsSpin, _filterRetentionSpin, _routingCostSpin, _objectCountSpin, _isTeleporterCheck, _isSplitterCheck,
             _isMergerCheck, _isFilterCheck, _allowsTurnsCheck, _buildCostEdit);
 
         UpdatePreviewMesh();
@@ -617,6 +656,7 @@ public sealed partial class TransportEditorTab
             _form.LoadNumber(_stackSizeSpin, p.StackSize);
             _form.LoadNumber(_bufferCapacitySpin, p.BufferCapacity);
             _form.LoadNumber(_takeUnitsSpin, p.TakeUnitsPerVolume);
+            _form.LoadNumber(_filterRetentionSpin, p.FilterRetentionUnits);
             _form.LoadNumber(_routingCostSpin, p.RoutingCost);
             _form.LoadNumber(_objectCountSpin, p.ObjectCount);
             _isTeleporterCheck.ButtonPressed = p.IsTeleporter;
@@ -736,7 +776,8 @@ public sealed partial class TransportEditorTab
                     stackSize: Field((int)_form.ReadNumber(_stackSizeSpin), p => p.StackSize),
                     bufferCapacity: Field((int)_form.ReadNumber(_bufferCapacitySpin), p => p.BufferCapacity),
                     takeUnitsPerVolume: Field((int)_form.ReadNumber(_takeUnitsSpin), p => p.TakeUnitsPerVolume),
-                    paint: paint, tags: original is null ? tags : CatalogEdits.Set(lead!.Tags.Values, tags, original.Tags.Values));
+                    paint: paint, tags: original is null ? tags : CatalogEdits.Set(lead!.Tags.Values, tags, original.Tags.Values),
+                    filterRetentionUnits: Field((int)_form.ReadNumber(_filterRetentionSpin), p => p.FilterRetentionUnits));
 
                 T Field<T>(T edited, Func<TransportPieceDef, T> stored) =>
                     original is null ? edited : CatalogEdits.Value(stored(lead!), edited, stored(original));
@@ -776,6 +817,12 @@ public sealed partial class TransportEditorTab
             _form.LoadNumber(_stackSizeSpin, 1);
             _form.LoadNumber(_bufferCapacitySpin, 0);
             _form.LoadNumber(_takeUnitsSpin, 0);
+            _form.LoadNumber(_filterRetentionSpin, 0);
+            _fixedLocalPriorityCheck.ButtonPressed = false;
+            _roundRobinSequenceEdit.Text = "";
+            _roundRobinStartupEdit.Text = "";
+            _directBlocksExtendedCheck.ButtonPressed = false;
+            _interferenceRulesEdit.Text = "";
             _form.LoadNumber(_routingCostSpin, 1);
             _form.LoadNumber(_objectCountSpin, 1);
             _isTeleporterCheck.ButtonPressed = false;
@@ -803,6 +850,7 @@ public sealed partial class TransportEditorTab
         if ((int)_stackSizeSpin.Value > 1) count++;
         if ((int)_bufferCapacitySpin.Value > 0) count++;
         if ((int)_takeUnitsSpin.Value > 0) count++;
+        if ((int)_filterRetentionSpin.Value > 0) count++;
         if (_isTeleporterCheck.ButtonPressed) count++;
         if (_isSplitterCheck.ButtonPressed) count++;
         if (_isMergerCheck.ButtonPressed) count++;
@@ -827,7 +875,20 @@ public sealed partial class TransportEditorTab
         _beltInputs.Clear();
         _beltInputs.UnionWith(connections?.BeltInputs ?? []);
         _outputOffset.Text = "";
-        _distribution.Select(connections is null ? 0 : connections.Distribution == OutputDistribution.FirstCompatible ? 1 : 2);
+        _distribution.Select(connections is null ? 0 : connections.Distribution switch
+        {
+            OutputDistribution.FirstCompatible => 1,
+            OutputDistribution.RoundRobin => 2,
+            OutputDistribution.RoundRobinByFace => 3,
+            _ => 1
+        });
+        _fixedLocalPriorityCheck.ButtonPressed = connections?.UseFixedLocalOutputPriority == true;
+        _roundRobinSequenceEdit.Text = connections?.RoundRobinSequence is { Count: > 0 } rrSeq ? string.Join(",", rrSeq) : "";
+        _roundRobinStartupEdit.Text = connections?.RoundRobinStartupSequence is { Count: > 0 } rrStart ? string.Join(",", rrStart) : "";
+        _directBlocksExtendedCheck.ButtonPressed = connections?.DirectInputBlocksExtendedSight == true;
+        _interferenceRulesEdit.Text = connections?.InputInterferenceRules is { Count: > 0 } ir
+            ? string.Join("; ", ir.Select(r => $"{r.BlockedInputIndex} {FaceName(r.InputFace)} {r.MinDistinctSingleEntrySources}"))
+            : "";
         _inputFaces.Text = connections is null ? "Todas" : string.Join("; ",
             (connections.AllExternalInputs ? new[] { "Todas" } : connections.InputFaces.Select(FaceName))
             .Concat((connections.InputPorts ?? []).Select(FormatPort)));
@@ -954,9 +1015,24 @@ public sealed partial class TransportEditorTab
                 faces.Add(ParseDirection(line));
         }
         var outputs = SplitPorts(_outputs.Text).Select(line => ParsePort(line, "Saída")).ToArray();
+        var dist = _distribution.Selected switch
+        {
+            1 => OutputDistribution.FirstCompatible,
+            2 => OutputDistribution.RoundRobin,
+            3 => OutputDistribution.RoundRobinByFace,
+            _ => OutputDistribution.FirstCompatible
+        };
+        var rrSeq = ParseIndexSequence(_roundRobinSequenceEdit?.Text, "Ciclo RoundRobin");
+        var rrStart = ParseIndexSequence(_roundRobinStartupEdit?.Text, "Início RoundRobin");
+        var interference = ParseInterferenceRules(_interferenceRulesEdit?.Text);
         return new TransportConnections(all ? [] : faces, outputs,
-            _distribution.Selected == 1 ? OutputDistribution.FirstCompatible : OutputDistribution.RoundRobin,
-            entries.Count == 0 ? null : entries, AllExternalInputs: all);
+            dist,
+            entries.Count == 0 ? null : entries, AllExternalInputs: all,
+            UseFixedLocalOutputPriority: _fixedLocalPriorityCheck?.ButtonPressed == true,
+            RoundRobinSequence: rrSeq,
+            RoundRobinStartupSequence: rrStart,
+            InputInterferenceRules: interference,
+            DirectInputBlocksExtendedSight: _directBlocksExtendedCheck?.ButtonPressed == true);
     }
 
     private static string[] SplitPorts(string text) =>
@@ -984,6 +1060,8 @@ public sealed partial class TransportEditorTab
     {
         int? maxDropSight = null;
         int? maxHorizSight = null;
+        int? maxVertSight = null;
+        bool bypassBelt = false;
         int dropReceiveBonus = 0;
         GridCoord3D? offset = null;
         var parts = line.Split('|', StringSplitOptions.TrimEntries);
@@ -1005,6 +1083,20 @@ public sealed partial class TransportEditorTab
                 maxHorizSight = reach == 1 ? null : reach;
                 continue;
             }
+            if (extra.StartsWith("vertical", StringComparison.OrdinalIgnoreCase))
+            {
+                string vertText = extra[8..].Replace("=", "").Trim();
+                if (!int.TryParse(vertText, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int vert) || vert < 1)
+                    throw new FormatException($"{kind} inválida em '{line}'. Use '| vertical N' com N >= 1.");
+                maxVertSight = vert == 1 ? null : vert;
+                continue;
+            }
+            if (string.Equals(extra, "sem-esteira", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(extra, "sem esteira", StringComparison.OrdinalIgnoreCase))
+            {
+                bypassBelt = true;
+                continue;
+            }
             if (extra.StartsWith("bônus", StringComparison.OrdinalIgnoreCase) || extra.StartsWith("bonus", StringComparison.OrdinalIgnoreCase))
             {
                 string bonusText = extra[5..].Replace("=", "").Trim();
@@ -1024,7 +1116,7 @@ public sealed partial class TransportEditorTab
         int separator = mainPart.LastIndexOf(' ');
         if (separator < 0 || !TransportShape.TryCoordinate(mainPart[..separator], out var cell))
             throw new FormatException($"{kind} inválida em '{line}'. Use um valor como 3,0,0 Leste ou 3,0,0 Leste | visão 2.");
-        return new TransportPort(cell, ParseDirection(mainPart[(separator + 1)..]), maxDropSight, offset, maxHorizSight, dropReceiveBonus);
+        return new TransportPort(cell, ParseDirection(mainPart[(separator + 1)..]), maxDropSight, offset, maxHorizSight, dropReceiveBonus, maxVertSight, bypassBelt);
     }
 
     private static string FormatPort(TransportPort port) =>
@@ -1032,7 +1124,42 @@ public sealed partial class TransportEditorTab
         (port.MaxDropSightHeight is { } sight ? $" | visão {sight}" : "") +
         (port.ExitOffset is { } shift ? $" | deslocar {shift.X},{shift.Y},{shift.Z}" : "") +
         (port.MaxHorizontalSight is { } reach && reach > 1 ? $" | alcance {reach}" : "") +
-        (port.DropReceiveBonus > 0 ? $" | bônus {port.DropReceiveBonus}" : "");
+        (port.MaxVerticalSight is { } vert && vert > 1 ? $" | vertical {vert}" : "") +
+        (port.DropReceiveBonus > 0 ? $" | bônus {port.DropReceiveBonus}" : "") +
+        (port.BypassBeltInputRequirement ? " | sem-esteira" : "");
+
+    private static int[]? ParseIndexSequence(string? text, string label)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return null;
+        var tokens = text.Split([',', ';', ' '], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        var values = new int[tokens.Length];
+        for (int i = 0; i < tokens.Length; i++)
+        {
+            if (!int.TryParse(tokens[i], System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int idx) || idx < 0)
+                throw new FormatException($"{label} inválido em '{tokens[i]}'. Use índices inteiros separados por vírgula (ex.: 0,1,0,1,2,3).");
+            values[i] = idx;
+        }
+        return values.Length == 0 ? null : values;
+    }
+
+    private static InputInterferenceRule[]? ParseInterferenceRules(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return null;
+        var entries = text.Split([';', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        var rules = new List<InputInterferenceRule>(entries.Length);
+        foreach (var entry in entries)
+        {
+            var parts = entry.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            if (parts.Length != 3 ||
+                !int.TryParse(parts[0], System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int blockedIdx) ||
+                blockedIdx < 0 ||
+                !int.TryParse(parts[2], System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int minSources) ||
+                minSources < 1)
+                throw new FormatException($"Regra de bloqueio inválida em '{entry}'. Use 'índice Face mín_fontes' (ex.: 0 Baixo 3).");
+            rules.Add(new InputInterferenceRule(blockedIdx, ParseDirection(parts[1]), minSources));
+        }
+        return rules.Count == 0 ? null : rules.ToArray();
+    }
 
     private static Direction3D ParseDirection(string text) => text.Trim().ToLowerInvariant() switch
     {

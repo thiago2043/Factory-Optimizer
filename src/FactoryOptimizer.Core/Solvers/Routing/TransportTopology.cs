@@ -109,11 +109,12 @@ public static class TransportTopology
         var baseOrder = machine.Definition.OutputPriority;
         if (baseOrder.Count == 0 && machine.Definition.OutputDistribution == OutputDistribution.RoundRobin)
             return ports.Where(port => port.Definition.Direction != PortDirection.Input);
-        var order = baseOrder.Count > 1 && machine.Definition.OutputDistribution == OutputDistribution.FirstCompatible &&
+        bool ignoreGlobal = FactoryRuleEvaluator.IgnoresGlobalOutputPriority(layout, machine.Definition.Id, heading, machine.Definition.Tags);
+        var order = !ignoreGlobal && baseOrder.Count > 1 && machine.Definition.OutputDistribution == OutputDistribution.FirstCompatible &&
             FactoryRuleEvaluator.ReversesOutputPriority(layout, machine.Definition.Id, heading, machine.Definition.Tags)
             ? baseOrder.Reverse() : baseOrder;
         var ordered = order.SelectMany(id => outputs[id]);
-        return baseOrder.Count > 1 && machine.Definition.OutputDistribution == OutputDistribution.FirstCompatible
+        return !ignoreGlobal && baseOrder.Count > 1 && machine.Definition.OutputDistribution == OutputDistribution.FirstCompatible
             ? FactoryRuleEvaluator.OrderByOutputSide(layout, machine.Definition.Id, machine.Definition.Tags, ordered,
                 p => p.WorldFace, p => p.WorldCell)
             : ordered;
@@ -123,11 +124,82 @@ public static class TransportTopology
     {
         var settings = piece.Connections!;
         var indices = Enumerable.Range(0, settings.Outputs.Count);
-        if (settings.Distribution != OutputDistribution.FirstCompatible || settings.Outputs.Count < 2) return indices;
+        if (settings.Distribution is not (OutputDistribution.FirstCompatible or OutputDistribution.RoundRobinByFace) ||
+            settings.Outputs.Count < 2)
+            return indices;
+        if (settings.UseFixedLocalOutputPriority ||
+            FactoryRuleEvaluator.IgnoresGlobalOutputPriority(layout, piece.Id, heading, piece.Tags))
+            return indices;
         if (FactoryRuleEvaluator.ReversesOutputPriority(layout, piece.Id, heading, piece.Tags)) indices = indices.Reverse();
         return FactoryRuleEvaluator.OrderByOutputSide(layout, piece.Id, piece.Tags, indices,
             i => TransportPieceDef.OrientFace(settings.Outputs[i].Face, heading),
             i => TransportPieceDef.OrientOffset(settings.Outputs[i].ExitCell, heading));
+    }
+
+    /// <summary>
+    /// Seleciona apenas o primeiro destino válido de cada face local (na ordem já ordenada por prioridade).
+    /// </summary>
+    internal static (int OutputIndex, string TargetKey, Direction3D LocalFace)[] SelectFaceWinners(
+        TransportConnections settings, IReadOnlyList<(int OutputIndex, string TargetKey)> connected)
+    {
+        var seenFaces = new HashSet<Direction3D>();
+        var winners = new List<(int OutputIndex, string TargetKey, Direction3D LocalFace)>(connected.Count);
+        for (int i = 0; i < connected.Count; i++)
+        {
+            var item = connected[i];
+            var localFace = settings.Outputs[item.OutputIndex].Face;
+            if (seenFaces.Add(localFace))
+                winners.Add((item.OutputIndex, item.TargetKey, localFace));
+        }
+        return winners.ToArray();
+    }
+
+    /// <summary>
+    /// Calcula a fração esperada de vazão por destino conectado conforme a política da peça
+    /// (FirstCompatible, RoundRobin uniforme ou ponderado, e RoundRobinByFace).
+    /// </summary>
+    internal static Dictionary<string, double> ComputeExpectedOutputShares(
+        TransportConnections settings, IReadOnlyList<(int OutputIndex, string TargetKey)> connected)
+    {
+        var shares = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+        if (connected.Count == 0) return shares;
+
+        if (settings.Distribution == OutputDistribution.FirstCompatible)
+        {
+            shares[connected[0].TargetKey] = 1.0;
+            return shares;
+        }
+
+        if (settings.Distribution == OutputDistribution.RoundRobinByFace)
+        {
+            var winners = SelectFaceWinners(settings, connected);
+            if (winners.Length == 0) return shares;
+            double share = 1.0 / winners.Length;
+            for (int i = 0; i < winners.Length; i++)
+                shares[winners[i].TargetKey] = shares.GetValueOrDefault(winners[i].TargetKey) + share;
+            return shares;
+        }
+
+        double totalWeight = 0.0;
+        for (int i = 0; i < connected.Count; i++)
+            totalWeight += settings.GetOutputWeight(connected[i].OutputIndex);
+
+        if (totalWeight <= 1e-12)
+        {
+            double equal = 1.0 / connected.Count;
+            for (int i = 0; i < connected.Count; i++)
+                shares[connected[i].TargetKey] = shares.GetValueOrDefault(connected[i].TargetKey) + equal;
+            return shares;
+        }
+
+        for (int i = 0; i < connected.Count; i++)
+        {
+            var c = connected[i];
+            double w = settings.GetOutputWeight(c.OutputIndex);
+            if (w > 0)
+                shares[c.TargetKey] = shares.GetValueOrDefault(c.TargetKey) + (w / totalWeight);
+        }
+        return shares;
     }
 
     internal sealed class OutputResolution
@@ -152,8 +224,9 @@ public static class TransportTopology
                 m.Definition.OutputDistribution == OutputDistribution.FirstCompatible).ToArray();
         bool beltRules = layout.Physics.FactoryRules?.Any(r => r.Effect == FactoryRuleEffect.RequireBeltInput) == true;
         int maxDropReceiveBonus = pieces.Select(p => p.MaxDropReceiveBonus).DefaultIfEmpty(0).Max();
-        bool checkTransport = pieces.Any(p => p.Connections is { Distribution: OutputDistribution.FirstCompatible, Outputs.Count: > 1 } ||
-            p.Connections?.Outputs.Any(o => o.ExitOffset is not null) == true ||
+        bool checkTransport = pieces.Any(p =>
+            p.Connections is { Distribution: OutputDistribution.FirstCompatible or OutputDistribution.RoundRobinByFace, Outputs.Count: > 1 } ||
+            p.Connections?.Outputs.Any(o => o.ExitOffset is not null || o.BypassBeltInputRequirement) == true ||
             p.MaxOutputHorizontalSight > 1 || p.MaxInputHorizontalSight > 1 || p.MaxDropReceiveBonus > 0);
         if (machines.Length == 0 && !checkTransport && !beltRules) return result;
 
@@ -263,32 +336,38 @@ public static class TransportTopology
                 if (segment.OutputIndex is not { } used || segment.PieceOrigin is not { } origin ||
                     segment.PieceHeading is not { } heading || !pieceLookup.TryGetValue(id, out var piece) ||
                     piece.Connections is not { } settings || used < 0 || used >= settings.Outputs.Count) continue;
-                bool needsBelt = beltRules && FactoryRuleEvaluator.RequiresBeltInput(layout, id, heading, piece.Tags);
-                bool priority = settings is { Distribution: OutputDistribution.FirstCompatible, Outputs.Count: > 1 };
                 var savedExit = settings.Outputs[used];
+                bool needsBelt = beltRules && !savedExit.BypassBeltInputRequirement &&
+                    FactoryRuleEvaluator.RequiresBeltInput(layout, id, heading, piece.Tags);
+                bool priority = settings is { Distribution: OutputDistribution.FirstCompatible, Outputs.Count: > 1 };
+                bool facePriority = settings is { Distribution: OutputDistribution.RoundRobinByFace, Outputs.Count: > 1 };
                 bool hasHorizGap = (savedExit.MaxHorizontalSight ?? 1) > 1;
-                if (!priority && !needsBelt && savedExit.ExitOffset is null && !hasHorizGap) continue;
+                if (!priority && !facePriority && !needsBelt && savedExit.ExitOffset is null && !hasHorizGap) continue;
                 // Numa emenda de esteiras largas, as duas saídas podem entregar ao
                 // mesmo receptor. A troca de lado por si só não interrompe o fluxo.
                 var connected = ConnectedOutputTargets(layout, piece, origin, heading, net, pieces,
                     cell => occupied[cell], ports, pieceLookup).ToArray();
-                var selected = priority && connected.Length > 0 ? connected[0] : connected.FirstOrDefault(c => c.OutputIndex == used);
+                var scopedConnected = facePriority
+                    ? connected.Where(c => settings.Outputs[c.OutputIndex].Face == savedExit.Face).ToArray()
+                    : connected;
+                bool checkLocalPriority = priority || facePriority;
+                var selected = checkLocalPriority && scopedConnected.Length > 0 ? scopedConnected[0] : scopedConnected.FirstOrDefault(c => c.OutputIndex == used);
                 bool reachesNext = (needsBelt || savedExit.ExitOffset is not null || hasHorizGap) &&
                     ReachesNextStage(i + 1, selected.TargetKey, allowAirStage: !needsBelt);
                 if ((needsBelt || savedExit.ExitOffset is not null) && !reachesNext &&
-                    (!priority || selected.TargetKey is null || selected.OutputIndex == used))
+                    (!checkLocalPriority || selected.TargetKey is null || selected.OutputIndex == used))
                     result.MissingInputs.Add((route.NetId, origin + TransportPieceDef.OrientOffset(savedExit.ExitCell, heading), needsBelt));
-                if (!priority) continue;
-                if (connected.Length == 0 || connected[0].OutputIndex == used) continue;
-                int preferred = connected[0].OutputIndex;
+                if (!checkLocalPriority) continue;
+                if (scopedConnected.Length == 0 || scopedConnected[0].OutputIndex == used) continue;
+                int preferred = scopedConnected[0].OutputIndex;
                 result.ChangedExits[(route.NetId, id, origin, heading)] = preferred;
                 if (reachesNext) continue;
-                if (connected.Any(c => c.OutputIndex == used && c.TargetKey == connected[0].TargetKey)) continue;
+                if (scopedConnected.Any(c => c.OutputIndex == used && c.TargetKey == scopedConnected[0].TargetKey)) continue;
 
                 // Na curva, a saída preferida pode desembocar mais adiante na própria linha.
                 // Só encurte a simulação se não saltar nenhuma operação sobre o item.
                 int next = stages.FindIndex(i + 1, s => s.PieceId is not null &&
-                    BuildTransportTargetKey(s, s.Cell) == connected[0].TargetKey);
+                    BuildTransportTargetKey(s, s.Cell) == scopedConnected[0].TargetKey);
                 if (next < 0 || stages.Skip(i + 1).Take(next - i - 1).Any(s =>
                     s.Kind == TransportSegmentKind.MachineBypass || s.PieceId is { } p &&
                     pieceLookup.GetValueOrDefault(p) is { StackSize: > 1 } or { TakeUnitsPerVolume: > 0 }))
@@ -464,9 +543,10 @@ public static class TransportTopology
         {
             var cell = origin + TransportPieceDef.OrientOffset(outputs[i].ExitCell, heading);
             var direction = TransportPieceDef.OrientFace(outputs[i].Face, heading);
+            bool portNeedsBelt = needsBelt && !outputs[i].BypassBeltInputRequirement;
             if (HasCompatibleReceiverWithTarget(layout, cell, direction, net, catalog, neighbor => transportAt(neighbor).Where(segment =>
                 segment.PieceId != piece.Id || segment.PieceOrigin != origin || segment.PieceHeading != heading),
-                out string targetKey, portLookup, pieceLookup, outputs[i].MaxDropSightHeight, needsBelt,
+                out string targetKey, portLookup, pieceLookup, outputs[i].MaxDropSightHeight, portNeedsBelt,
                 FactoryRuleEvaluator.GetDropSightRules(layout, piece.Id, direction, outputs[i].MaxDropSightHeight, piece.Tags),
                 outputHorizontalSight: outputs[i].MaxHorizontalSight ?? 1, maxDropReceiveBonus: maxDropReceiveBonus))
                 yield return (i, targetKey);
@@ -883,6 +963,10 @@ public static class TransportTopology
                 segment.PieceOrigin is { } nextOrigin)
             {
                 if (!nextPiece.TryFindInputPort(nextOrigin, orientation, targetCell, targetFace, requiresBelt, out int depth, out var inPort))
+                    return false;
+                if (nextPiece.Connections.InputInterferenceRules is { Count: > 0 } &&
+                    nextPiece.TryFindDeclaredInputIndex(nextOrigin, orientation, targetCell, targetFace, out int inIdx, out _) &&
+                    TransportInputRules.IsInputBlockedByInterference(layout, nextPiece, nextOrigin, orientation, inIdx, transportAt))
                     return false;
                 if (targetFace == Direction3D.Up)
                     return (!coveredOnly || depth > 0) && DropAllowed(neighbor.Y - targetCell.Y + depth, nextPiece.Id, nextPiece.Tags, inPort.DropReceiveBonus);

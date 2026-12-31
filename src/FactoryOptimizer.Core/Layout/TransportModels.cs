@@ -33,7 +33,8 @@ public readonly record struct TransportCell(
     string? MachineEntryPortId = null,
     string? MachineExitPortId = null,
     int? UnitsPerVolume = null,
-    bool IsSidePickup = false)
+    bool IsSidePickup = false,
+    string? FilteredItemId = null)
 {
     public string EffectiveChannelId => string.IsNullOrWhiteSpace(CustomChannelId)
         ? Channel.ToString().ToLowerInvariant()

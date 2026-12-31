@@ -22,6 +22,8 @@ public sealed class TransportPieceDef
     public int StackSize { get; }
     public int BufferCapacity { get; }
     public int TakeUnitsPerVolume { get; }
+    public int FilterRetentionUnits { get; }
+    public int EffectiveFilterRetentionUnits => FilterRetentionUnits > 0 ? FilterRetentionUnits : (IsFilter && BufferCapacity > 0 ? 1 : 0);
     public FlowChannel Channel { get; }
     public string? CustomChannelId { get; }
     public string ChannelId => CustomChannelId ?? Channel.ToString().ToLowerInvariant();
@@ -47,6 +49,7 @@ public sealed class TransportPieceDef
     internal int MaxDropReceiveBonus { get; }
     internal int MaxInputHorizontalSight { get; } = 1;
     internal int MaxOutputHorizontalSight { get; } = 1;
+    internal int MaxInputVerticalSight { get; } = 1;
     public IReadOnlyList<Direction3D> AllowedHeadings { get; }
 
     public bool IsPurelyVertical => Connections is null && !IsTeleporter && ExitLocalOffset.X == 0 && ExitLocalOffset.Z == 0 && ExitLocalOffset.Y != 0;
@@ -83,7 +86,8 @@ public sealed class TransportPieceDef
         IEnumerable<VoxelPaint>? paint = null,
         int bufferCapacity = 0,
         int takeUnitsPerVolume = 0,
-        IEnumerable<string>? tags = null)
+        IEnumerable<string>? tags = null,
+        int filterRetentionUnits = 0)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(id);
         ArgumentNullException.ThrowIfNull(sweptLocalCells);
@@ -112,6 +116,9 @@ StackSize = stackSize;
             throw new ArgumentException("Teleporte não suporta buffer interno.", nameof(bufferCapacity));
         BufferCapacity = bufferCapacity;
         TakeUnitsPerVolume = takeUnitsPerVolume;
+        if (filterRetentionUnits < 0)
+            throw new ArgumentOutOfRangeException(nameof(filterRetentionUnits), "A retenção do filtro não pode ser negativa.");
+        FilterRetentionUnits = filterRetentionUnits;
 
         var cells = sweptLocalCells.Distinct().ToList();
         if (cells.Count == 0)
@@ -132,11 +139,19 @@ StackSize = stackSize;
                 connections.Outputs.Select(port => (port.Cell, port.Face)).Distinct().Count() != connections.Outputs.Count ||
                 connections.Outputs.Any(port => !port.IsExternalTo(_occupiedCells)))
                 throw new ArgumentException("Cadastre saídas sem repetição em faces externas da peça.", nameof(connections));
-            if (connections.Outputs.Any(p => p.MaxDropSightHeight is < 0 || p.MaxHorizontalSight is < 1 || p.DropReceiveBonus < 0 || _occupiedCells.Contains(p.ExitCell.Step(p.Face))) ||
+            if (connections.Outputs.Any(p => p.MaxDropSightHeight is < 0 || p.MaxHorizontalSight is < 1 || p.MaxVerticalSight is < 1 || p.DropReceiveBonus < 0 || _occupiedCells.Contains(p.ExitCell.Step(p.Face))) ||
                 connections.Outputs.Select(p => (p.ExitCell, p.Face)).Distinct().Count() != connections.Outputs.Count)
-                throw new ArgumentException("Confira a altura de queda, o alcance horizontal e as saídas deslocadas. Elas devem ser distintas e apontar para fora da peça.", nameof(connections));
-            if (connections.InputPorts?.Any(port => !_occupiedCells.Contains(port.Cell) || port.ExitOffset is not null || port.MaxHorizontalSight is < 1 || port.DropReceiveBonus < 0) == true)
+                throw new ArgumentException("Confira a altura de queda, o alcance horizontal/vertical e as saídas deslocadas. Elas devem ser distintas e apontar para fora da peça.", nameof(connections));
+            if (connections.InputPorts?.Any(port => !_occupiedCells.Contains(port.Cell) || port.ExitOffset is not null || port.MaxHorizontalSight is < 1 || port.MaxVerticalSight is < 1 || port.DropReceiveBonus < 0) == true)
                 throw new ArgumentException("Cada entrada com coordenadas deve estar em uma célula da hitbox e ter alcance/bônus válidos.", nameof(connections));
+            if (connections.RoundRobinSequence is { } rrSeq && (rrSeq.Count == 0 || rrSeq.Any(i => i < 0 || i >= connections.Outputs.Count)))
+                throw new ArgumentException("A sequência de RoundRobin precisa ter ao menos um índice válido de saída.", nameof(connections));
+            if (connections.RoundRobinStartupSequence is { } rrStart && rrStart.Any(i => i < 0 || i >= connections.Outputs.Count))
+                throw new ArgumentException("A sequência inicial de RoundRobin contém índice de saída inválido.", nameof(connections));
+            if (connections.InputInterferenceRules is { } intRules && intRules.Any(r =>
+                r.MinDistinctSingleEntrySources < 1 || r.BlockedInputIndex < 0 ||
+                (connections.InputPorts is not null && r.BlockedInputIndex >= connections.InputPorts.Count)))
+                throw new ArgumentException("As regras de interferência de entrada possuem índice ou limite inválido.", nameof(connections));
 
             exitLocalOffset = connections.Outputs[0].ExitCell;
             Connections = connections with
@@ -144,7 +159,10 @@ StackSize = stackSize;
                 InputFaces = connections.InputFaces.Distinct().ToArray(),
                 Outputs = connections.Outputs.ToArray(),
                 InputPorts = connections.InputPorts?.Distinct().ToArray(),
-                BeltInputs = connections.BeltInputs?.Distinct().ToArray()
+                BeltInputs = connections.BeltInputs?.Distinct().ToArray(),
+                RoundRobinSequence = connections.RoundRobinSequence?.ToArray(),
+                RoundRobinStartupSequence = connections.RoundRobinStartupSequence?.ToArray(),
+                InputInterferenceRules = connections.InputInterferenceRules?.ToArray()
             };
             LocalInputPorts = Connections.ResolveInputs(_occupiedCells);
             foreach (var inputPort in LocalInputPorts)
@@ -153,6 +171,7 @@ StackSize = stackSize;
                 // Caso haja entradas repetidas na mesma face (ex.: com e sem metadados), prefere a que tem alcance/bônus maior.
                 if (!_inputPortByKey.TryGetValue(key, out var existing) ||
                     (inputPort.MaxHorizontalSight ?? 1) > (existing.MaxHorizontalSight ?? 1) ||
+                    (inputPort.MaxVerticalSight ?? 1) > (existing.MaxVerticalSight ?? 1) ||
                     inputPort.DropReceiveBonus > existing.DropReceiveBonus)
                 {
                     _inputPortByKey[key] = inputPort;
@@ -178,6 +197,7 @@ StackSize = stackSize;
             MaxDropReceiveBonus = _inputPortByKey.Values.Select(p => p.DropReceiveBonus).DefaultIfEmpty(0).Max();
             MaxInputHorizontalSight = _inputPortByKey.Values.Select(p => p.MaxHorizontalSight ?? 1).DefaultIfEmpty(1).Max();
             MaxOutputHorizontalSight = Connections.Outputs.Select(p => p.MaxHorizontalSight ?? 1).DefaultIfEmpty(1).Max();
+            MaxInputVerticalSight = _inputPortByKey.Values.Select(p => p.MaxVerticalSight ?? 1).DefaultIfEmpty(1).Max();
         }
         AllowedHeadings = allowedHeadings?.Distinct().ToArray() ?? Array.Empty<Direction3D>();
         if (AllowedHeadings.Any(direction => direction.IsVertical()))
@@ -283,6 +303,28 @@ StackSize = stackSize;
     }
 
     internal bool IsBeltInputPort(TransportPort port) => _beltInputKeys.Contains((port.Cell, port.Face));
+
+    internal bool TryFindDeclaredInputIndex(GridCoord3D origin, Direction3D heading, GridCoord3D cell, Direction3D face,
+        out int inputIndex, out TransportPort matchedPort)
+    {
+        inputIndex = -1;
+        matchedPort = default;
+        if (Connections?.InputPorts is not { Count: > 0 } declared) return false;
+        var inverse = Direction3D.East.RotateClockwiseY((int)Direction3D.East - (int)heading);
+        var local = OrientOffset(cell - origin, inverse);
+        var localFace = OrientFace(face, inverse);
+        for (int i = 0; i < declared.Count; i++)
+        {
+            var p = declared[i];
+            if (p.Cell == local && p.Face == localFace)
+            {
+                inputIndex = i;
+                matchedPort = p;
+                return true;
+            }
+        }
+        return false;
+    }
 
     internal bool HasDeclaredPortAtLocal(GridCoord3D localCell) => _declaredPortCells.Contains(localCell);
 

@@ -5,7 +5,8 @@ namespace FactoryOptimizer.Core.Rules;
 public enum FactoryRuleEffect
 {
     BlockTransfer, ForbidPlacement, DisableRecipe, ReverseOutputPriority, RequireAdjacentInput,
-    PreferLeftOutput, PreferRightOutput, RequireBeltInput, SetDropSightHeight, RequireStraightSidePickup
+    PreferLeftOutput, PreferRightOutput, RequireBeltInput, SetDropSightHeight, RequireStraightSidePickup,
+    IgnoreGlobalOutputPriority
 }
 public enum FactoryRuleCondition { RelativeElement, Always, Grid2D, Grid3D }
 

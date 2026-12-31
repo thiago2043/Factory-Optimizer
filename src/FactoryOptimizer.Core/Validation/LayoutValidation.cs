@@ -685,17 +685,66 @@ public sealed class LayoutValidationPipeline
         }
         if (pieceLookupVal.Count > 0)
         {
+            var segmentsByCell = layout.Routes.Values.SelectMany(route => route.Cells.Select(cell => (route, cell)))
+                .ToLookup(pair => pair.cell.Cell);
             var checkedHeading = new HashSet<(string NetId, string PieceId, GridCoord3D Origin, Direction3D Heading)>();
+            var checkedInputRules = new HashSet<(string NetId, string PieceId, GridCoord3D Origin, Direction3D Heading, GridCoord3D Entry, Direction3D InDir)>();
+            var filterItemsByInst = new Dictionary<(string PieceId, GridCoord3D Origin, Direction3D Heading), string>();
+            var reportedFilters = new HashSet<(string PieceId, GridCoord3D Origin, Direction3D Heading)>();
             foreach (var route in layout.Routes.Values)
             foreach (var seg in route.Cells)
             {
                 if (seg is not { PieceId: { } pid, PieceOrigin: { } origin, PieceHeading: { } heading }) continue;
-                if (!pieceLookupVal.TryGetValue(pid, out var pDef) || pDef.AllowedHeadings.Count == 0) continue;
-                if (!checkedHeading.Add((route.NetId, pid, origin, heading))) continue;
-                if (!pDef.AllowedHeadings.Contains(heading))
+                if (!pieceLookupVal.TryGetValue(pid, out var pDef)) continue;
+                if (pDef.AllowedHeadings.Count > 0 && checkedHeading.Add((route.NetId, pid, origin, heading)) && !pDef.AllowedHeadings.Contains(heading))
                     allIssues.Add(new ValidationIssue("TRANSPORT_HEADING_FORBIDDEN", ValidationSeverity.Error,
                         $"A peça '{pDef.DisplayName}' em {origin} usa orientação {heading}, não permitida ({string.Join(", ", pDef.AllowedHeadings)}).",
                         origin, route.NetId));
+
+                if (seg.Kind != TransportSegmentKind.MachineBypass && pDef is { IsFilter: true, BufferCapacity: > 0 })
+                {
+                    var instKey = (pid, origin, heading);
+                    string expectedItem = seg.FilteredItemId ?? route.ItemId;
+                    if (!filterItemsByInst.TryGetValue(instKey, out var firstItem))
+                    {
+                        filterItemsByInst[instKey] = expectedItem;
+                        if (seg.FilteredItemId is { } configured && !string.Equals(configured, route.ItemId, StringComparison.OrdinalIgnoreCase) &&
+                            reportedFilters.Add(instKey))
+                        {
+                            allIssues.Add(new ValidationIssue("FILTER_MULTIPLE_ITEMS", ValidationSeverity.Error,
+                                $"O filtro '{pDef.DisplayName}' em {origin} está configurado para '{configured}', mas recebe '{route.ItemId}'.",
+                                origin, route.NetId));
+                        }
+                    }
+                    else if (!string.Equals(firstItem, route.ItemId, StringComparison.OrdinalIgnoreCase) &&
+                             reportedFilters.Add(instKey))
+                    {
+                        allIssues.Add(new ValidationIssue("FILTER_MULTIPLE_ITEMS", ValidationSeverity.Error,
+                            $"O filtro '{pDef.DisplayName}' em {origin} não pode filtrar múltiplos itens ('{firstItem}' e '{route.ItemId}').",
+                            origin, route.NetId));
+                    }
+                }
+
+                if (seg.Kind != TransportSegmentKind.MachineBypass && pDef.Connections is not null &&
+                    seg.PieceEntryCell is { } entryCell && seg.PieceEntryDirection is { } entryDir &&
+                    checkedInputRules.Add((route.NetId, pid, origin, heading, entryCell, entryDir)) &&
+                    pDef.TryFindDeclaredInputIndex(origin, heading, entryCell, entryDir.Opposite(), out int inIdx, out var inPort))
+                {
+                    IEnumerable<TransportCell> TransportAt(GridCoord3D c) => segmentsByCell[c].Select(p => p.cell);
+                    if (TransportInputRules.IsInputBlockedByInterference(layout, pDef, origin, heading, inIdx, TransportAt))
+                        allIssues.Add(new ValidationIssue("INPUT_INTERFERENCE_BLOCKED", ValidationSeverity.Error,
+                            $"A entrada #{inIdx} da peça '{pDef.DisplayName}' em {origin} está bloqueada por interferência de fontes individuais.",
+                            entryCell, route.NetId));
+                    if (pDef.Connections.DirectInputBlocksExtendedSight && entryDir.Opposite() == Direction3D.Down &&
+                        (inPort.MaxVerticalSight ?? 1) >= 2 &&
+                        !TransportAt(entryCell.Step(Direction3D.Down)).Any(s => s.PieceId is not null) &&
+                        TransportInputRules.HasDirectContactSupply(layout, pDef, origin, heading, TransportAt))
+                    {
+                        allIssues.Add(new ValidationIssue("EXTENDED_SIGHT_OVERRIDDEN", ValidationSeverity.Error,
+                            $"A entrada estendida (dist=2) da peça '{pDef.DisplayName}' em {origin} é ignorada porque existe contato direto ativo.",
+                            entryCell, route.NetId));
+                    }
+                }
             }
             foreach (var amb in TransportTopology.DetectAmbiguousBuildOrderReceivers(layout, pieceLookupVal))
                 allIssues.Add(new ValidationIssue("AMBIGUOUS_RECEIVER_BUILD_ORDER", ValidationSeverity.Warning,
@@ -818,24 +867,44 @@ public sealed class LayoutValidationPipeline
 
             var first = route.Cells[0];
             if (first.PieceId is not { } tapId || !pieces.TryGetValue(tapId, out var tapPiece) ||
-                tapPiece.TakeUnitsPerVolume <= 0 ||
+                (tapPiece.TakeUnitsPerVolume <= 0 && !(tapPiece.IsFilter && tapPiece.BufferCapacity > 0) &&
+                 !(tapPiece.BufferCapacity > 0 && first.PieceEntryDirection == Direction3D.Up)) ||
                 first.PieceOrigin is not { } tapOrigin || first.PieceHeading is not { } tapHeading ||
                 first.PieceEntryCell is not { } entry || first.PieceEntryDirection is not { } direction ||
                 !tapPiece.TryFindInputPort(tapOrigin, tapHeading, entry, direction.Opposite(), requireBelt: false, out _, out var inPort))
                 continue;
 
-            int maxInDist = inPort.MaxHorizontalSight ?? 1;
-            (string PieceId, GridCoord3D Origin, Direction3D Heading)? supplyKey = null;
-            for (int dist = 1; dist <= maxInDist && supplyKey is null; dist++)
+            IEnumerable<GridCoord3D> probes;
+            if (direction.Opposite() == Direction3D.Down)
             {
-                if (dist > 1)
+                tapPiece.TryFindDeclaredInputIndex(tapOrigin, tapHeading, entry, Direction3D.Down, out int downIdx, out _);
+                probes = TransportInputRules.EnumerateDownwardSupplyCells(
+                    layout, tapPiece, tapOrigin, tapHeading, inPort, downIdx,
+                    c2 => TransportInputRules.SegmentsFromLayout(layout, c2))
+                    .Select(s => s.SupplyCell)
+                    .ToArray();
+            }
+            else
+            {
+                var horizProbes = new List<GridCoord3D>();
+                int maxInDist = inPort.MaxHorizontalSight ?? 1;
+                for (int dist = 1; dist <= maxInDist; dist++)
                 {
-                    var mid = entry.Step(direction.Opposite(), dist - 1);
-                    if (!layout.Space.Contains(mid) || layout.IsCellOccupiedByPlaceable(mid) ||
-                        layout.Space.IsCellOccupiedByAnchor(mid) || layout.GetRouteIdsAt(mid).Count > 0)
-                        break;
+                    if (dist > 1)
+                    {
+                        var mid = entry.Step(direction.Opposite(), dist - 1);
+                        if (!layout.Space.Contains(mid) || layout.IsCellOccupiedByPlaceable(mid) ||
+                            layout.Space.IsCellOccupiedByAnchor(mid) || layout.GetRouteIdsAt(mid).Count > 0)
+                            break;
+                    }
+                    horizProbes.Add(entry.Step(direction.Opposite(), dist));
                 }
-                var neighbor = entry.Step(direction.Opposite(), dist);
+                probes = horizProbes;
+            }
+            (string PieceId, GridCoord3D Origin, Direction3D Heading)? supplyKey = null;
+            foreach (var neighbor in probes)
+            {
+                if (supplyKey is not null) break;
                 foreach (var lineId in layout.GetRouteIdsAt(neighbor))
                 {
                     if (!layout.Routes.TryGetValue(lineId, out var line) || line.IsSidePickup ||
@@ -901,7 +970,9 @@ public sealed class LayoutValidationPipeline
             double totalBufferDrain = 0.0;
             foreach (var ((tapKey, qKey), rawRate) in rawMap)
             {
-                double tapCap = pieces[tapKey.PieceId].MaxRatePerSecond * pieces[tapKey.PieceId].TakeUnitsPerVolume;
+                var tapDef = pieces[tapKey.PieceId];
+                int takeFactor = tapDef.TakeUnitsPerVolume > 0 ? tapDef.TakeUnitsPerVolume : System.Math.Max(1, tapDef.BufferCapacity);
+                double tapCap = tapDef.MaxRatePerSecond * takeFactor;
                 // As saídas e os materiais que compartilham o Limit usam a mesma capacidade física.
                 double wanted = requestedByTap[tapKey];
                 double capped = wanted > tapCap ? rawRate * (tapCap / wanted) : rawRate;
@@ -933,8 +1004,12 @@ public sealed class LayoutValidationPipeline
             double Drain((string PieceId, GridCoord3D Origin, Direction3D Heading) at, double arrivingVolumes)
             {
                 if (!perPieceDrain.TryGetValue(at, out var taps)) return 0;
-                return taps.Sum(tap => System.Math.Min(tap.Value,
-                    arrivingVolumes * pieces[tap.Key.PieceId].TakeUnitsPerVolume));
+                return taps.Sum(tap =>
+                {
+                    var tapDef = pieces[tap.Key.PieceId];
+                    int takeFactor = tapDef.TakeUnitsPerVolume > 0 ? tapDef.TakeUnitsPerVolume : System.Math.Max(1, tapDef.BufferCapacity);
+                    return System.Math.Min(tap.Value, arrivingVolumes * takeFactor);
+                });
             }
 
             var sourceUnits = new Dictionary<(string PieceId, GridCoord3D Origin, Direction3D Heading), double>();
@@ -1076,7 +1151,7 @@ public sealed class LayoutValidationPipeline
             {
                 if (succs.Count <= 1) continue;
                 if (!pieces.TryGetValue(from.PieceId, out var fromPiece) ||
-                    fromPiece.Connections?.Distribution != OutputDistribution.RoundRobin)
+                    fromPiece.Connections?.IsRoundRobinDistribution != true)
                 {
                     hasUnsupportedSplit = true;
                     break;
@@ -1104,25 +1179,37 @@ public sealed class LayoutValidationPipeline
             if (packedTopo.Count != packedNodes.Count) continue;
 
             var packedIncoming = new Dictionary<(string PieceId, GridCoord3D Origin, Direction3D Heading), (double Units, double Volumes)>();
+            // Propaga a vazão reempilhada somente por subárvores limpas após um reempilhador (sem drenagem lateral).
+            var packedRepacked = new HashSet<(string PieceId, GridCoord3D Origin, Direction3D Heading)>();
+            var unRepackedTarget = new HashSet<(string PieceId, GridCoord3D Origin, Direction3D Heading)>();
             foreach (var p in packedTopo)
             {
                 var incoming = packedIncoming.GetValueOrDefault(p);
                 double inflow = packedSourceUnits.GetValueOrDefault(p) + incoming.Units;
                 double volumes = packedSourceVolumes.GetValueOrDefault(p) + incoming.Volumes;
+                bool isRepacked = packedRepacked.Contains(p) &&
+                                  !unRepackedTarget.Contains(p) &&
+                                  packedSourceVolumes.GetValueOrDefault(p) <= 1e-9;
                 if (pieces.TryGetValue(p.PieceId, out var pDef) && pDef.StackSize > 1)
+                {
+                    volumes = inflow / pDef.StackSize;
+                    isRepacked = true;
+                }
+                if (isRepacked)
                 {
                     if (!packedResult.TryGetValue(p, out var perStream))
                     {
                         perStream = [];
                         packedResult[p] = perStream;
                     }
-                    volumes = inflow / pDef.StackSize;
                     perStream[streamKey] = volumes;
                 }
 
-                double outflow = System.Math.Max(0.0, inflow - Drain(p, volumes));
+                double drained = Drain(p, volumes);
+                double outflow = System.Math.Max(0.0, inflow - drained);
                 // A retirada diminui o conteúdo da pilha. Apenas um reempilhador muda o tamanho dos volumes.
                 double outVolumes = System.Math.Min(volumes, outflow);
+                bool outRepacked = isRepacked && drained <= 1e-9;
                 if (!packedSuccessors.TryGetValue(p, out var succs) || succs.Count == 0) continue;
                 if (succs.Count == 1)
                 {
@@ -1145,6 +1232,8 @@ public sealed class LayoutValidationPipeline
                 {
                     var previous = packedIncoming.GetValueOrDefault(target);
                     packedIncoming[target] = (previous.Units + outflow * share, previous.Volumes + outVolumes * share);
+                    if (outRepacked) packedRepacked.Add(target);
+                    else unRepackedTarget.Add(target);
                 }
             }
         }

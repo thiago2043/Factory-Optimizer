@@ -36,6 +36,15 @@ public static class TransportTimeline
         }
     }
 
+    private sealed class DispatchState
+    {
+        public List<(Track Track, int Stage, int Length, int OutputIndex, Direction3D LocalFace)> Tracks { get; } = [];
+        public int[] StartupIndices { get; set; } = [];
+        public int[] CycleIndices { get; set; } = [];
+        public int StartupPos { get; set; }
+        public int CyclePos { get; set; }
+    }
+
     private sealed class Lane(TransportPieceDef? piece, double capacity)
     {
         public TransportPieceDef? Piece { get; } = piece;
@@ -50,12 +59,40 @@ public static class TransportTimeline
         public long BufferedUnits { get; set; }
         public double BufferAvailableAt { get; set; }
         public bool BufferReleaseScheduled { get; set; }
+        public string? ActiveFilterItemId { get; set; }
+        public long FilterRetainedUnits { get; set; }
         public List<(Track Track, int Stage, int Length)> OutputTracks { get; } = new();
+        public Dictionary<string, DispatchState> DispatchByMaterial { get; } = new(StringComparer.OrdinalIgnoreCase);
         public int RoundRobinCursor { get; set; }
         public List<(int Position, Lane Tap, string MaterialId, List<Track> Outputs)> SidePickups { get; } = [];
         public int RelayLength { get; set; }
         public int RelayVolumes { get; set; }
         public Queue<Action<double>>? WaitingForRelay { get; set; }
+
+        public (Track Track, int Stage, int Length)? SelectNextOutputTrack(string materialId)
+        {
+            if (!DispatchByMaterial.TryGetValue(materialId, out var state) || state.Tracks.Count == 0)
+                return null;
+            if (state.Tracks.Count == 1)
+            {
+                var only = state.Tracks[0];
+                return (only.Track, only.Stage, only.Length);
+            }
+            if (state.StartupPos < state.StartupIndices.Length)
+            {
+                var picked = state.Tracks[state.StartupIndices[state.StartupPos++]];
+                return (picked.Track, picked.Stage, picked.Length);
+            }
+            if (state.CycleIndices.Length > 0)
+            {
+                var picked = state.Tracks[state.CycleIndices[state.CyclePos % state.CycleIndices.Length]];
+                state.CyclePos++;
+                return (picked.Track, picked.Stage, picked.Length);
+            }
+            var next = state.Tracks[RoundRobinCursor % state.Tracks.Count];
+            RoundRobinCursor = (RoundRobinCursor + 1) % state.Tracks.Count;
+            return (next.Track, next.Stage, next.Length);
+        }
     }
 
     private sealed class PackingQueue
@@ -136,6 +173,37 @@ public static class TransportTimeline
         blocked.UnionWith(priorities.MissingInputs.Select(issue => issue.NetId));
         blocked.UnionWith(layout.Routes.Values.Where(route => TransportTopology.ExcessiveDrops(layout, route,
             catalog.TransportPieces, priorities).Any()).Select(route => route.NetId));
+        var layoutSegmentsByCell = layout.Routes.Values.SelectMany(r => r.Cells).ToLookup(c => c.Cell);
+        IEnumerable<TransportCell> AllSegmentsAt(GridCoord3D cell) => layoutSegmentsByCell[cell];
+        foreach (var route in layout.Routes.Values)
+        {
+            foreach (var seg in route.Cells)
+            {
+                if (seg.Kind == TransportSegmentKind.MachineBypass || seg.PieceId is not { } pid ||
+                    !catalog.TransportPieces.TryGetValue(pid, out var pDef) ||
+                    seg.PieceOrigin is not { } pOrig || seg.PieceHeading is not { } pHead)
+                    continue;
+                if (pDef is { IsFilter: true, BufferCapacity: > 0 } && seg.FilteredItemId is { } configuredItem &&
+                    !string.Equals(configuredItem, route.ItemId, StringComparison.OrdinalIgnoreCase))
+                {
+                    blocked.Add(route.NetId);
+                    break;
+                }
+                if (pDef.Connections is not null && seg.PieceEntryCell is { } entryCell && seg.PieceEntryDirection is { } entryDir &&
+                    pDef.TryFindDeclaredInputIndex(pOrig, pHead, entryCell, entryDir.Opposite(), out int inIdx, out var inPort))
+                {
+                    if (TransportInputRules.IsInputBlockedByInterference(layout, pDef, pOrig, pHead, inIdx, AllSegmentsAt) ||
+                        (pDef.Connections.DirectInputBlocksExtendedSight && entryDir.Opposite() == Direction3D.Down &&
+                         (inPort.MaxVerticalSight ?? 1) >= 2 &&
+                         !AllSegmentsAt(entryCell.Step(Direction3D.Down)).Any(s => s.PieceId is not null) &&
+                         TransportInputRules.HasDirectContactSupply(layout, pDef, pOrig, pHead, AllSegmentsAt)))
+                    {
+                        blocked.Add(route.NetId);
+                        break;
+                    }
+                }
+            }
+        }
         foreach (var route in layout.Routes.Values.Where(route => route.RequiredRatePerSecond > 0 && double.IsFinite(route.RequiredRatePerSecond)))
         {
             var tags = catalog.Items.GetValueOrDefault(route.ItemId)?.Tags ?? TagSet.Empty;
@@ -155,6 +223,9 @@ public static class TransportTimeline
                 }
                 var cell = group.First();
                 if (priorities.SkippedStages.Contains((route.NetId, cell))) continue;
+                if (lane.Piece is { IsFilter: true, BufferCapacity: > 0 } && lane.ActiveFilterItemId is null &&
+                    !string.IsNullOrWhiteSpace(cell.FilteredItemId))
+                    lane.ActiveFilterItemId = cell.FilteredItemId;
                 if ((cell.UnitsPerVolume ?? route.SourceUnitsPerVolume) == 1) lane.CarriesLoose = true;
                 else lane.CarriesPackages = true;
                 stages.Add((lane, cell, group.Count()));
@@ -241,24 +312,39 @@ public static class TransportTimeline
             if (!bufferInputs.ContainsKey(pickup) || !SidePickupPlanner.IsConnected(layout, pickup.Route, catalog.TransportPieces)) continue;
             var inlet = pickup.Stages[0].Cell;
             if (inlet.PieceEntryCell is not { } entry || inlet.PieceEntryDirection is not { } direction) continue;
-            int maxInDist = 1;
-            if (inlet.PieceId is { } tapId && catalog.TransportPieces.TryGetValue(tapId, out var tapPiece) &&
-                inlet.PieceOrigin is { } tapOrigin && inlet.PieceHeading is { } tapHeading &&
-                tapPiece.TryFindInputPort(tapOrigin, tapHeading, entry, direction.Opposite(), requireBelt: false, out _, out var tapInPort))
+            var tap = pickup.Stages[0].Lane;
+            if (tap.Piece is not { } tapPiece || inlet.PieceOrigin is not { } tapOrigin || inlet.PieceHeading is not { } tapHeading ||
+                !tapPiece.TryFindInputPort(tapOrigin, tapHeading, entry, direction.Opposite(), requireBelt: false, out _, out var tapInPort))
+                continue;
+            IEnumerable<GridCoord3D> probes;
+            if (direction.Opposite() == Direction3D.Down)
             {
-                maxInDist = tapInPort.MaxHorizontalSight ?? 1;
+                tapPiece.TryFindDeclaredInputIndex(tapOrigin, tapHeading, entry, Direction3D.Down, out int downIdx, out _);
+                probes = TransportInputRules.EnumerateDownwardSupplyCells(layout, tapPiece, tapOrigin, tapHeading, tapInPort, downIdx, AllSegmentsAt)
+                    .Select(s => s.SupplyCell)
+                    .ToArray();
+            }
+            else
+            {
+                var horizProbes = new List<GridCoord3D>();
+                int maxInDist = tapInPort.MaxHorizontalSight ?? 1;
+                for (int dist = 1; dist <= maxInDist; dist++)
+                {
+                    if (dist > 1)
+                    {
+                        var mid = entry.Step(direction.Opposite(), dist - 1);
+                        if (!layout.Space.Contains(mid) || layout.IsCellOccupiedByPlaceable(mid) ||
+                            layout.Space.IsCellOccupiedByAnchor(mid) || layout.GetRouteIdsAt(mid).Count > 0)
+                            break;
+                    }
+                    horizProbes.Add(entry.Step(direction.Opposite(), dist));
+                }
+                probes = horizProbes;
             }
             bool matchedSupply = false;
-            for (int dist = 1; dist <= maxInDist && !matchedSupply; dist++)
+            foreach (var neighbor in probes)
             {
-                if (dist > 1)
-                {
-                    var mid = entry.Step(direction.Opposite(), dist - 1);
-                    if (!layout.Space.Contains(mid) || layout.IsCellOccupiedByPlaceable(mid) ||
-                        layout.Space.IsCellOccupiedByAnchor(mid) || layout.GetRouteIdsAt(mid).Count > 0)
-                        break;
-                }
-                var neighbor = entry.Step(direction.Opposite(), dist);
+                if (matchedSupply) break;
                 foreach (var supply in outgoing[pickup.Route.SourcePort.Key].Where(t => t.MaterialId == pickup.MaterialId))
                 {
                     foreach (var cell in supply.Route.Cells.Where(c => c.Cell == neighbor))
@@ -268,8 +354,7 @@ public static class TransportTimeline
                         // direção da correia mesmo se as máquinas forem cadastradas ao contrário.
                         var flow = cell.OutgoingDirection.ToUnitVector();
                         int position = neighbor.X * flow.X + neighbor.Z * flow.Z;
-                        var tap = pickup.Stages[0].Lane;
-                        // As várias saídas do mesmo Limit correspondem a uma única retirada da pilha.
+                        // As várias saídas do mesmo Limit/Filter/Elevator correspondem a uma única retirada da pilha.
                         var link = lane.SidePickups.FirstOrDefault(link => link.Tap == tap &&
                             string.Equals(link.MaterialId, pickup.MaterialId, StringComparison.OrdinalIgnoreCase));
                         if (link.Outputs is null) lane.SidePickups.Add((position, tap, pickup.MaterialId, [pickup]));
@@ -295,13 +380,52 @@ public static class TransportTimeline
                 outputs.Sort((a, b) => orderByPort.IndexOf(a.Stages[0].Cell.OutputIndex ?? 0)
                     .CompareTo(orderByPort.IndexOf(b.Stages[0].Cell.OutputIndex ?? 0)));
             }
-            if (lane.OutputTracks.Count < 2 || lane.Piece is not { BufferCapacity: > 0, Connections.Outputs.Count: > 1 } piece ||
-                key.Heading is not { } heading) continue;
-            // Calcule a ordem uma vez por peça, antes de liberar os itens do buffer.
+            if (lane.Piece is not { Connections: { } laneConn } piece || key.Heading is not { } heading)
+                continue;
+
             var outputOrder = TransportTopology.OrderTransportOutputs(layout, piece, heading).ToList();
-            var sorted = lane.OutputTracks.OrderBy(o => outputOrder.IndexOf(o.Track.Stages[o.Stage].Cell.OutputIndex ?? 0)).ToList();
-            lane.OutputTracks.Clear();
-            lane.OutputTracks.AddRange(sorted);
+            if (lane.OutputTracks.Count >= 2 && (piece.BufferCapacity > 0 || laneConn.IsRoundRobinDistribution))
+            {
+                var sorted = lane.OutputTracks.OrderBy(o => outputOrder.IndexOf(o.Track.Stages[o.Stage].Cell.OutputIndex ?? 0)).ToList();
+                lane.OutputTracks.Clear();
+                lane.OutputTracks.AddRange(sorted);
+            }
+
+            if (!laneConn.IsRoundRobinDistribution || lane.OutputTracks.Count == 0)
+                continue;
+
+            foreach (var matGroup in lane.OutputTracks.GroupBy(o => o.Track.MaterialId, StringComparer.OrdinalIgnoreCase))
+            {
+                var state = new DispatchState();
+                var seenFaces = laneConn.Distribution == OutputDistribution.RoundRobinByFace
+                    ? new HashSet<Direction3D>()
+                    : null;
+
+                foreach (var entry in matGroup)
+                {
+                    int outIdx = entry.Track.Stages[entry.Stage].Cell.OutputIndex ?? -1;
+                    if (outIdx < 0 || outIdx >= laneConn.Outputs.Count) continue;
+                    var localFace = laneConn.Outputs[outIdx].Face;
+                    if (seenFaces is not null && !seenFaces.Add(localFace))
+                        continue;
+                    state.Tracks.Add((entry.Track, entry.Stage, entry.Length, outIdx, localFace));
+                }
+
+                if (state.Tracks.Count > 1 && laneConn.Distribution == OutputDistribution.RoundRobin &&
+                    laneConn.RoundRobinSequence is { Count: > 0 } cycleSeq)
+                {
+                    var outToPos = new Dictionary<int, int>();
+                    for (int i = 0; i < state.Tracks.Count; i++)
+                        outToPos.TryAdd(state.Tracks[i].OutputIndex, i);
+                    var activeOutIndices = outToPos.Keys.ToHashSet();
+                    state.StartupIndices = TransportConnections.BuildFilteredSequence(laneConn.RoundRobinStartupSequence, activeOutIndices)
+                        .Select(oi => outToPos[oi]).ToArray();
+                    state.CycleIndices = TransportConnections.BuildFilteredSequence(cycleSeq, activeOutIndices)
+                        .Select(oi => outToPos[oi]).ToArray();
+                }
+
+                lane.DispatchByMaterial[matGroup.Key] = state;
+            }
         }
         var relays = tracks.Where(track => track.Route.IsSidePickup && track.Stages.Count > 1 &&
             !blocked.Contains(track.Route.NetId) && bufferInputs.ContainsKey(track)).ToArray();
@@ -652,35 +776,106 @@ public static class TransportTimeline
             if (onExit is not null)
                 Schedule(begin + transit, onExit);
             else if (lane.SidePickups.Count == 0)
-                Enqueue(track, stage + 1, begin + transit, units);
+            {
+                if (lane.Piece is { IsFilter: true, BufferCapacity: > 0 } filterPiece)
+                {
+                    lane.ActiveFilterItemId ??= track.MaterialId;
+                    if (!string.Equals(track.MaterialId, lane.ActiveFilterItemId, StringComparison.OrdinalIgnoreCase))
+                        return begin + transit <= seconds;
+                    long needRetain = System.Math.Max(0L, filterPiece.EffectiveFilterRetentionUnits - lane.FilterRetainedUnits);
+                    long retainNow = System.Math.Min(units, needRetain);
+                    lane.FilterRetainedUnits += retainNow;
+                    units -= retainNow;
+                    if (units == 0)
+                        return begin + transit <= seconds;
+                }
+
+                if (lane.Piece is { StackSize: 1, TakeUnitsPerVolume: 0, Connections.IsRoundRobinDistribution: true } &&
+                    lane.SelectNextOutputTrack(track.MaterialId) is { } chosen)
+                {
+                    Enqueue(chosen.Track, chosen.Stage + 1, begin + transit, units);
+                }
+                else
+                {
+                    Enqueue(track, stage + 1, begin + transit, units);
+                }
+            }
             else
                 Schedule(begin + transit, time =>
                 {
                     foreach (var (_, tap, material, outputs) in lane.SidePickups)
                     {
-                        // A esteira pode receber o mesmo material de vários produtores.
-                        if (!string.Equals(material, track.MaterialId, StringComparison.OrdinalIgnoreCase) ||
-                            tap.Piece is not { TakeUnitsPerVolume: > 0 } piece) continue;
-                        long free = piece.BufferCapacity - tap.BufferedUnits;
-                        long taken = System.Math.Min(units, System.Math.Min(free, piece.TakeUnitsPerVolume));
-                        if (taken <= 0) continue;
-                        int outputIndex = 0;
-                        if (piece.Connections?.Distribution == OutputDistribution.RoundRobin)
+                        if (tap.Piece is not { } piece) continue;
+                        bool isFilterTap = piece is { IsFilter: true, BufferCapacity: > 0 };
+                        if (isFilterTap)
                         {
-                            outputIndex = tap.RoundRobinCursor % outputs.Count;
-                            tap.RoundRobinCursor = (outputIndex + 1) % outputs.Count;
+                            // Auto-configura com o primeiro item que passar pela linha se não houver filtro manual.
+                            tap.ActiveFilterItemId ??= track.MaterialId;
+                            if (!string.Equals(tap.ActiveFilterItemId, track.MaterialId, StringComparison.OrdinalIgnoreCase))
+                                continue;
                         }
-                        var pickup = outputs[outputIndex];
+                        // A esteira pode receber o mesmo material de vários produtores.
+                        if (!string.Equals(material, track.MaterialId, StringComparison.OrdinalIgnoreCase))
+                            continue;
+
+                        long taken;
+                        long forwardUnits;
+                        if (piece.TakeUnitsPerVolume > 0)
+                        {
+                            long free = piece.BufferCapacity - tap.BufferedUnits;
+                            taken = System.Math.Min(units, System.Math.Min(free, piece.TakeUnitsPerVolume));
+                            forwardUnits = taken;
+                        }
+                        else if (isFilterTap)
+                        {
+                            // Retém 1 unidade (auto ou manual) e envia todo o restante do volume filtrado.
+                            long free = piece.BufferCapacity - tap.BufferedUnits - tap.FilterRetainedUnits;
+                            if (free <= 0) continue;
+                            taken = System.Math.Min(units, free);
+                            long needRetain = System.Math.Max(0L, piece.EffectiveFilterRetentionUnits - tap.FilterRetainedUnits);
+                            long retainNow = System.Math.Min(taken, needRetain);
+                            tap.FilterRetainedUnits += retainNow;
+                            forwardUnits = taken - retainNow;
+                        }
+                        else if (piece.BufferCapacity > 0)
+                        {
+                            long free = piece.BufferCapacity - tap.BufferedUnits;
+                            taken = System.Math.Min(units, free);
+                            forwardUnits = taken;
+                        }
+                        else
+                        {
+                            continue;
+                        }
+
+                        if (taken <= 0) continue;
                         units -= taken;
-                        tap.BufferedUnits += taken;
+                        if (forwardUnits <= 0)
+                        {
+                            if (units == 0) return;
+                            continue;
+                        }
+
+                        Track pickup;
+                        if (piece.Connections?.IsRoundRobinDistribution == true &&
+                            tap.SelectNextOutputTrack(material) is { } selectedOut)
+                        {
+                            pickup = selectedOut.Track;
+                        }
+                        else
+                        {
+                            pickup = outputs[0];
+                        }
+
+                        tap.BufferedUnits += forwardUnits;
                         double ready = System.Math.Max(time, tap.BufferAvailableAt) + 1 / tap.Capacity;
                         tap.BufferAvailableAt = ready;
                         pickup.ProducedByRecipe = track.ProducedByRecipe;
-                        // Se a esteira aceitar o volume, o Limit libera espaço. Um ramal cheio repassa o bloqueio até a retirada.
+                        // Se a esteira aceitar o volume, o Limit/Filter libera espaço. Um ramal cheio repassa o bloqueio até a retirada.
                         if (pickup.HasRelayBuffers)
-                            Schedule(ready, now => MovePickupRelay(pickup, 1, now, taken, _ => tap.BufferedUnits -= taken));
+                            Schedule(ready, now => MovePickupRelay(pickup, 1, now, forwardUnits, _ => tap.BufferedUnits -= forwardUnits));
                         else
-                            Enqueue(pickup, 1, ready, taken);
+                            Enqueue(pickup, 1, ready, forwardUnits);
                         if (units == 0) return;
                     }
                     Enqueue(track, stage + 1, time, units);
@@ -710,11 +905,10 @@ public static class TransportTimeline
                 if (candidates.Count > 0)
                 {
                     (Track Track, int Stage, int Length) chosen;
-                    if (lane.Piece?.Connections?.Distribution == OutputDistribution.RoundRobin)
+                    if (lane.Piece?.Connections?.IsRoundRobinDistribution == true &&
+                        lane.SelectNextOutputTrack(mat) is { } selectedTrack)
                     {
-                        int idx = lane.RoundRobinCursor % candidates.Count;
-                        lane.RoundRobinCursor++;
-                        chosen = candidates[idx];
+                        chosen = selectedTrack;
                     }
                     else
                     {

@@ -92,8 +92,8 @@ internal static partial class SidePickupBusPlacer
         LShapeGeometry shape,
         RoutingOptions routingOptions)
     {
-        if (topo.Chain0.PreAlloc is not null) return false;
-        if (topo.Chain1.PreAlloc is null || topo.Chain1.PreDef is null) return false;
+        if (topo.Chain0.PreStages.Count > 0) return false;
+        if (topo.Chain1.PreStages.Count != 1 || topo.Chain1.PreDef is null) return false;
         if (topo.DC != topo.WC || topo.ExtW != topo.ExtD || topo.DeckCount < 2) return false;
         if (topo.BeltWidth != 2 || topo.DC != 6 || topo.ExtW != 5 || topo.ExtH != 5 || topo.HC != 4) return false;
         if (topo.SellDepth != 3 || topo.SellTemplate.UnrotatedSize.X != 3 || topo.SellTemplate.UnrotatedSize.Y != 1)

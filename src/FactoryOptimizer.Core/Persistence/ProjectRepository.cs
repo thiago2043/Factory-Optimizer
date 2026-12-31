@@ -18,6 +18,7 @@ public sealed class ProjectDocument
     public FactoryLayout? Layout { get; }
     public PhysicsConfig Physics { get; }
     public IReadOnlyList<ActiveMachineMinimum> MinimumActiveMachines { get; init; } = [];
+    public IReadOnlyList<SavedTerrain> SavedTerrains { get; init; } = [];
 
     public ProjectDocument(
         string projectName,
@@ -57,8 +58,8 @@ public interface IProjectRepository
 
 public sealed class JsonProjectRepository : IProjectRepository
 {
-    private const int CurrentSchemaVersion = 6;
-    private static readonly JsonSerializerOptions JsonOptions = new()
+    private const int CurrentSchemaVersion = 7;
+    internal static readonly JsonSerializerOptions SharedJsonOptions = new()
     {
         WriteIndented = true,
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
@@ -68,13 +69,13 @@ public sealed class JsonProjectRepository : IProjectRepository
     public string Serialize(ProjectDocument document)
     {
         ArgumentNullException.ThrowIfNull(document);
-        return JsonSerializer.Serialize(MapToDto(document), JsonOptions);
+        return JsonSerializer.Serialize(MapToDto(document), SharedJsonOptions);
     }
 
     public ProjectDocument Deserialize(string rawData)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(rawData);
-        var dto = JsonSerializer.Deserialize<ProjectFileDto>(rawData, JsonOptions)
+        var dto = JsonSerializer.Deserialize<ProjectFileDto>(rawData, SharedJsonOptions)
             ?? throw new InvalidDataException("Arquivo de projeto vazio ou inválido.");
         if (dto.SchemaVersion < 0 || dto.SchemaVersion > CurrentSchemaVersion)
             throw new InvalidDataException($"Versão de projeto {dto.SchemaVersion} incompatível com esta versão do aplicativo.");
@@ -142,36 +143,7 @@ public sealed class JsonProjectRepository : IProjectRepository
             InTransitItemPenaltyWeight = doc.Physics.InTransitItemPenaltyWeight
         };
 
-        var spaceDto = new BuildSpaceDto
-        {
-            AllowedRegions = doc.BuildSpace.AllowedRegions.Select(BoxDto.From).ToList(),
-            BlockedRegions = doc.BuildSpace.BlockedRegions.Select(BoxDto.From).ToList(),
-            FixedAnchors = doc.BuildSpace.FixedAnchors.Select(a => new AnchorDto
-            {
-                InstanceId = a.InstanceId,
-                DisplayName = a.DisplayName,
-                Kind = a.Kind,
-                Tags = a.Tags.Values.ToList(),
-                Origin = CoordDto.From(a.Origin),
-                Size = CoordDto.From(a.UnrotatedSize),
-                RotationQuarterTurns = a.RotationQuarterTurns,
-                PlacementMode = a.PlacementMode,
-                MinSize = CoordDto.From(a.MinSize),
-                MaxSize = CoordDto.From(a.MaxSize),
-                AutoGenerateEdgePorts = a.AutoGenerateEdgePorts,
-                UseManualPorts = a.UseManualPorts,
-                AutoPortFace = a.AutoPortFace,
-                AutoPortChannel = a.AutoPortChannel,
-                AutoPortCustomChannelId = a.AutoPortCustomChannelId,
-                AutoPortMaxRate = double.IsFinite(a.AutoPortMaxRate) ? a.AutoPortMaxRate : null,
-                AutoPortCapturesAirborne = a.AutoPortCapturesAirborne,
-                AutoPortCaptureHeight = a.AutoPortCaptureHeight,
-                AutoPortAcceptsMultipleItems = a.AutoPortAcceptsMultipleItems,
-                PurchasePrice = a.PurchasePrice,
-                Ports = a.Ports.Select(MapPortToDto).ToList()
-            }).ToList(),
-            Platforms = doc.BuildSpace.Platforms.Select(p => new PlatformDto { Id = p.Id, FloorY = p.FloorY, MinX = p.MinX, MinZ = p.MinZ, SizeX = p.SizeX, SizeZ = p.SizeZ, ObjectCount = p.ObjectCount, BuildCost = new Dictionary<string, double>(p.BuildCost) }).ToList()
-        };
+        var spaceDto = MapBuildSpaceToDto(doc.BuildSpace);
 
         var channels = doc.Catalog.Channels.Values
             .OrderBy(c => c.Id, StringComparer.OrdinalIgnoreCase)
@@ -275,6 +247,7 @@ public sealed class JsonProjectRepository : IProjectRepository
                 StackSize = t.StackSize,
                 BufferCapacity = t.BufferCapacity,
                 TakeUnitsPerVolume = t.TakeUnitsPerVolume,
+                FilterRetentionUnits = t.FilterRetentionUnits,
                 ColorHex = t.ColorHex,
                 Paint = t.Paint.Select(entry => new VoxelPaint(entry.Key, entry.Value)).ToList(),
                 RoutingCost = t.RoutingCost,
@@ -341,7 +314,8 @@ public sealed class JsonProjectRepository : IProjectRepository
                         MachineEntryPortId = c.MachineEntryPortId,
                         MachineExitPortId = c.MachineExitPortId,
                         UnitsPerVolume = c.UnitsPerVolume,
-                        IsSidePickup = c.IsSidePickup
+                        IsSidePickup = c.IsSidePickup,
+                        FilteredItemId = c.FilteredItemId
                     }).ToList()
                 });
             }
@@ -352,6 +326,7 @@ public sealed class JsonProjectRepository : IProjectRepository
             SchemaVersion = CurrentSchemaVersion,
             ProjectName = doc.ProjectName,
             MinimumActiveMachines = doc.MinimumActiveMachines.Count == 0 ? null : doc.MinimumActiveMachines,
+            SavedTerrains = doc.SavedTerrains.Count == 0 ? null : doc.SavedTerrains.Select(MapSavedTerrainToDto).ToList(),
             BuildAreaMin = CoordDto.From(doc.BuildArea.Min),
             BuildAreaSize = CoordDto.From(doc.BuildArea.Size),
             BuildSpace = spaceDto,
@@ -372,31 +347,7 @@ public sealed class JsonProjectRepository : IProjectRepository
         BuildSpace space;
         if (dto.BuildSpace is { AllowedRegions.Count: > 0 })
         {
-            var allowed = dto.BuildSpace.AllowedRegions.Select(b => b.ToBox()).ToList();
-            var blocked = dto.BuildSpace.BlockedRegions?.Select(b => b.ToBox()).ToList();
-            var anchors = dto.BuildSpace.FixedAnchors?.Select(a => new FixedAnchor(
-                a.InstanceId,
-                a.DisplayName ?? a.InstanceId,
-                a.Kind,
-                a.Origin?.ToCoord() ?? GridCoord3D.Zero,
-                a.Size?.ToCoord() ?? GridCoord3D.One,
-                a.Ports?.Select(MapPortFromDto),
-                a.RotationQuarterTurns,
-                a.PlacementMode,
-                a.MinSize?.ToCoord(),
-                a.MaxSize?.ToCoord(),
-                a.AutoGenerateEdgePorts,
-                a.AutoPortFace,
-                a.AutoPortChannel,
-                a.AutoPortCustomChannelId,
-                a.AutoPortMaxRate,
-                a.AutoPortCapturesAirborne,
-                a.AutoPortCaptureHeight,
-                a.AutoPortAcceptsMultipleItems,
-                a.PurchasePrice,
-                a.UseManualPorts, a.Tags)).ToList();
-            var platforms = dto.BuildSpace.Platforms?.Select(p => new PlatformFloor(p.Id, p.FloorY, p.MinX, p.MinZ, p.SizeX, p.SizeZ, p.ObjectCount, p.BuildCost)).ToList();
-            space = new BuildSpace(allowed, blocked, anchors, platforms);
+            space = MapBuildSpaceFromDto(dto.BuildSpace);
         }
         else
         {
@@ -529,7 +480,7 @@ public sealed class JsonProjectRepository : IProjectRepository
                 tDto.OutputRateCap,
                 tDto.AllowsTurns,
                 tDto.Connections,
-                tDto.AllowedHeadings, tDto.MaxPackedRatePerSecond, tDto.MaxMixedRatePerSecond, tDto.ColorHex, tDto.StackSize, tDto.Paint, tDto.BufferCapacity, tDto.TakeUnitsPerVolume, tDto.Tags));
+                tDto.AllowedHeadings, tDto.MaxPackedRatePerSecond, tDto.MaxMixedRatePerSecond, tDto.ColorHex, tDto.StackSize, tDto.Paint, tDto.BufferCapacity, tDto.TakeUnitsPerVolume, tDto.Tags, tDto.FilterRetentionUnits));
         }
 
         var layout = new FactoryLayout(space, ruleset, physics);
@@ -561,7 +512,7 @@ public sealed class JsonProjectRepository : IProjectRepository
                 c.PieceOrigin?.ToCoord(),
                 c.PieceObjectCount, c.PieceHeading, c.OutputIndex,
                 c.PieceEntryCell?.ToCoord(), c.PieceEntryDirection, c.MachineEntryPortId, c.MachineExitPortId,
-                c.UnitsPerVolume is > 0 ? c.UnitsPerVolume : null, c.IsSidePickup)).ToList();
+                c.UnitsPerVolume is > 0 ? c.UnitsPerVolume : null, c.IsSidePickup, c.FilteredItemId)).ToList();
 
             layout.SetRoute(new TransportRoute(
                 rtDto.NetId,
@@ -579,10 +530,101 @@ public sealed class JsonProjectRepository : IProjectRepository
         }
 
         layout.RefreshRouteEndpoints();
+        var savedTerrains = dto.SavedTerrains?
+            .Select(MapSavedTerrainFromDto)
+            .Where(t => t is not null)
+            .Cast<SavedTerrain>()
+            .ToArray() ?? [];
         return new ProjectDocument(dto.ProjectName ?? "Projeto", catalog, ruleset, space, layout, physics)
         {
-            MinimumActiveMachines = dto.MinimumActiveMachines ?? []
+            MinimumActiveMachines = dto.MinimumActiveMachines ?? [],
+            SavedTerrains = savedTerrains
         };
+    }
+
+    internal static BuildSpaceDto MapBuildSpaceToDto(BuildSpace space) => new()
+    {
+        AllowedRegions = space.AllowedRegions.Select(BoxDto.From).ToList(),
+        BlockedRegions = space.BlockedRegions.Select(BoxDto.From).ToList(),
+        FixedAnchors = space.FixedAnchors.Select(a => new AnchorDto
+        {
+            InstanceId = a.InstanceId,
+            DisplayName = a.DisplayName,
+            Kind = a.Kind,
+            Tags = a.Tags.Values.ToList(),
+            Origin = CoordDto.From(a.Origin),
+            Size = CoordDto.From(a.UnrotatedSize),
+            RotationQuarterTurns = a.RotationQuarterTurns,
+            PlacementMode = a.PlacementMode,
+            MinSize = CoordDto.From(a.MinSize),
+            MaxSize = CoordDto.From(a.MaxSize),
+            AutoGenerateEdgePorts = a.AutoGenerateEdgePorts,
+            UseManualPorts = a.UseManualPorts,
+            AutoPortFace = a.AutoPortFace,
+            AutoPortChannel = a.AutoPortChannel,
+            AutoPortCustomChannelId = a.AutoPortCustomChannelId,
+            AutoPortMaxRate = double.IsFinite(a.AutoPortMaxRate) ? a.AutoPortMaxRate : null,
+            AutoPortCapturesAirborne = a.AutoPortCapturesAirborne,
+            AutoPortCaptureHeight = a.AutoPortCaptureHeight,
+            AutoPortAcceptsMultipleItems = a.AutoPortAcceptsMultipleItems,
+            PurchasePrice = a.PurchasePrice,
+            Ports = a.Ports.Select(MapPortToDto).ToList()
+        }).ToList(),
+        Platforms = space.Platforms.Select(p => new PlatformDto
+        {
+            Id = p.Id,
+            FloorY = p.FloorY,
+            MinX = p.MinX,
+            MinZ = p.MinZ,
+            SizeX = p.SizeX,
+            SizeZ = p.SizeZ,
+            ObjectCount = p.ObjectCount,
+            BuildCost = new Dictionary<string, double>(p.BuildCost)
+        }).ToList()
+    };
+
+    internal static BuildSpace MapBuildSpaceFromDto(BuildSpaceDto dto)
+    {
+        var allowed = dto.AllowedRegions!.Select(b => b.ToBox()).ToList();
+        var blocked = dto.BlockedRegions?.Select(b => b.ToBox()).ToList();
+        var anchors = dto.FixedAnchors?.Select(a => new FixedAnchor(
+            a.InstanceId,
+            a.DisplayName ?? a.InstanceId,
+            a.Kind,
+            a.Origin?.ToCoord() ?? GridCoord3D.Zero,
+            a.Size?.ToCoord() ?? GridCoord3D.One,
+            a.Ports?.Select(MapPortFromDto),
+            a.RotationQuarterTurns,
+            a.PlacementMode,
+            a.MinSize?.ToCoord(),
+            a.MaxSize?.ToCoord(),
+            a.AutoGenerateEdgePorts,
+            a.AutoPortFace,
+            a.AutoPortChannel,
+            a.AutoPortCustomChannelId,
+            a.AutoPortMaxRate,
+            a.AutoPortCapturesAirborne,
+            a.AutoPortCaptureHeight,
+            a.AutoPortAcceptsMultipleItems,
+            a.PurchasePrice,
+            a.UseManualPorts,
+            a.Tags)).ToList();
+        var platforms = dto.Platforms?.Select(p => new PlatformFloor(p.Id, p.FloorY, p.MinX, p.MinZ, p.SizeX, p.SizeZ, p.ObjectCount, p.BuildCost)).ToList();
+        return new BuildSpace(allowed, blocked, anchors, platforms);
+    }
+
+    internal static SavedTerrainDto MapSavedTerrainToDto(SavedTerrain terrain) => new()
+    {
+        Name = terrain.Name,
+        IncludeAnchors = terrain.IncludeAnchors,
+        BuildSpace = MapBuildSpaceToDto(terrain.Space)
+    };
+
+    internal static SavedTerrain? MapSavedTerrainFromDto(SavedTerrainDto? dto)
+    {
+        if (dto is null || string.IsNullOrWhiteSpace(dto.Name) || dto.BuildSpace is not { AllowedRegions.Count: > 0 })
+            return null;
+        return new SavedTerrain(dto.Name, MapBuildSpaceFromDto(dto.BuildSpace), dto.IncludeAnchors);
     }
 
     private static PortDto MapPortToDto(PortDef p) => new()
@@ -637,6 +679,8 @@ public sealed class JsonProjectRepository : IProjectRepository
         public string? ProjectName { get; set; }
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public IReadOnlyList<ActiveMachineMinimum>? MinimumActiveMachines { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public List<SavedTerrainDto>? SavedTerrains { get; set; }
         public CoordDto? BuildAreaMin { get; set; }
         public CoordDto? BuildAreaSize { get; set; }
         public BuildSpaceDto? BuildSpace { get; set; }
@@ -651,7 +695,14 @@ public sealed class JsonProjectRepository : IProjectRepository
         public List<RouteDto>? Routes { get; set; }
     }
 
-    private sealed class CoordDto
+    internal sealed class SavedTerrainDto
+    {
+        public string? Name { get; set; }
+        public bool IncludeAnchors { get; set; }
+        public BuildSpaceDto? BuildSpace { get; set; }
+    }
+
+    internal sealed class CoordDto
     {
         public int X { get; set; }
         public int Y { get; set; }
@@ -660,7 +711,7 @@ public sealed class JsonProjectRepository : IProjectRepository
         public GridCoord3D ToCoord() => new(X, Y, Z);
     }
 
-    private sealed class BoxDto
+    internal sealed class BoxDto
     {
         public CoordDto Min { get; set; } = new();
         public CoordDto Size { get; set; } = new();
@@ -668,7 +719,7 @@ public sealed class JsonProjectRepository : IProjectRepository
         public BoundingBox3D ToBox() => new(Min.ToCoord(), Size.ToCoord());
     }
 
-    private sealed class AnchorDto
+    internal sealed class AnchorDto
     {
         public double PurchasePrice { get; set; }
         public string InstanceId { get; set; } = string.Empty;
@@ -694,7 +745,7 @@ public sealed class JsonProjectRepository : IProjectRepository
         public List<PortDto>? Ports { get; set; }
     }
 
-    private sealed class BuildSpaceDto
+    internal sealed class BuildSpaceDto
     {
         public List<BoxDto>? AllowedRegions { get; set; }
         public List<BoxDto>? BlockedRegions { get; set; }
@@ -752,7 +803,7 @@ public sealed class JsonProjectRepository : IProjectRepository
         public List<string>? Tags { get; set; }
     }
 
-    private sealed class PortDto
+    internal sealed class PortDto
     {
         public string Id { get; set; } = string.Empty;
         public CoordDto? LocalOffset { get; set; }
@@ -841,6 +892,8 @@ public sealed class JsonProjectRepository : IProjectRepository
         public int StackSize { get; set; } = 1;
         public int BufferCapacity { get; set; }
         public int TakeUnitsPerVolume { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public int FilterRetentionUnits { get; set; }
         public double? MaxPackedRatePerSecond { get; set; }
         public double? MaxMixedRatePerSecond { get; set; }
         public string? ColorHex { get; set; }
@@ -865,7 +918,7 @@ public sealed class JsonProjectRepository : IProjectRepository
         public List<Direction3D>? AllowedHeadings { get; set; }
     }
 
-    private sealed class PlatformDto
+    internal sealed class PlatformDto
     {
         public string Id { get; set; } = string.Empty;
         public int FloorY { get; set; } = 1;
@@ -907,6 +960,8 @@ public sealed class JsonProjectRepository : IProjectRepository
         public int? UnitsPerVolume { get; set; }
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
         public bool IsSidePickup { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? FilteredItemId { get; set; }
     }
 
     private sealed class RouteDto

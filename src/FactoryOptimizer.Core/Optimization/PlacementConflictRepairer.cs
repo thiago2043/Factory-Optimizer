@@ -68,6 +68,13 @@ internal static class PlacementConflictRepairer
         bool improvedAny = false;
 
         int minSpan = ComputeMinTransportSpan(catalog);
+        var repairRoutingOptions = currentPlacement.Layout.Placeables.Count > 40
+            ? routingOptions with
+            {
+                MaxNodeExpansionsPerNet = System.Math.Min(routingOptions.MaxNodeExpansionsPerNet, 15_000),
+                MaxNegotiationIterations = System.Math.Min(routingOptions.MaxNegotiationIterations, 4)
+            }
+            : routingOptions;
         int attemptsUsed = 0;
 
         for (int round = 0; round < 2 && attemptsUsed < maxAttempts && sw.ElapsedMilliseconds < maxElapsedMs; round++)
@@ -106,7 +113,7 @@ internal static class PlacementConflictRepairer
                         continue;
 
                     var (trialRouting, trialNotes) = FlowPortMatcher.RouteProduction(
-                        catalog, plan, trialInstances, trialLayout, routingOptions, routingSolver,
+                        catalog, plan, trialInstances, trialLayout, repairRoutingOptions, routingSolver,
                         includeSurplus: includeSurplus, abortOnUnpairedNotes: abortOnUnpairedNotes);
                     var trialDiag = new Dictionary<string, string>(PathFinder3DRouter.LastNetDiagnostics, StringComparer.OrdinalIgnoreCase);
 
@@ -161,11 +168,13 @@ internal static class PlacementConflictRepairer
         return new RepairOutcome(bestPlacement, bestRouting, bestNotes, bestSpace, improvedAny);
     }
 
-    private static bool ShouldAttemptRepair(
+    internal static bool ShouldAttemptRepair(
         RoutingResult routing,
         List<string> notes,
         IReadOnlyDictionary<string, string> diag)
     {
+        if (notes.Count >= 3)
+            return false;
         if (notes.Count > 0)
             return true;
         if (routing.FailedNetIds.Count <= 2 && routing.RemainingConflicts <= 8)

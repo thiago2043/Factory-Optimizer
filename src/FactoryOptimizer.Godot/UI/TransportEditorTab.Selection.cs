@@ -28,7 +28,12 @@ public sealed partial class TransportEditorTab
                 .Distinct().ToArray();
             var outputs = connections.SelectMany(connection => connection.Outputs).DistinctBy(FaceOnly).ToArray();
             Connections = new TransportConnections([], outputs, connections[0].Distribution,
-                inputs, BeltInputs: pieces.SelectMany(piece => piece.BeltInputs).Distinct().ToArray());
+                inputs, BeltInputs: pieces.SelectMany(piece => piece.BeltInputs).Distinct().ToArray(),
+                UseFixedLocalOutputPriority: connections[0].UseFixedLocalOutputPriority,
+                RoundRobinSequence: connections[0].RoundRobinSequence,
+                RoundRobinStartupSequence: connections[0].RoundRobinStartupSequence,
+                InputInterferenceRules: connections[0].InputInterferenceRules,
+                DirectInputBlocksExtendedSight: connections[0].DirectInputBlocksExtendedSight);
         }
 
         public IEnumerable<int> DropHeights() =>
@@ -59,7 +64,9 @@ public sealed partial class TransportEditorTab
                         ExitOffset = commonOffset.HasValue && edited.ExitOffset == Offset(commonOffset.Value) ? edited.ExitOffset :
                             CatalogEdits.Value(old.ExitOffset, edited.ExitOffset, output.ExitOffset),
                         MaxHorizontalSight = CatalogEdits.Value(old.MaxHorizontalSight, edited.MaxHorizontalSight, output.MaxHorizontalSight),
-                        DropReceiveBonus = CatalogEdits.Value(old.DropReceiveBonus, edited.DropReceiveBonus, output.DropReceiveBonus)
+                        MaxVerticalSight = CatalogEdits.Value(old.MaxVerticalSight, edited.MaxVerticalSight, output.MaxVerticalSight),
+                        DropReceiveBonus = CatalogEdits.Value(old.DropReceiveBonus, edited.DropReceiveBonus, output.DropReceiveBonus),
+                        BypassBeltInputRequirement = CatalogEdits.Value(old.BypassBeltInputRequirement, edited.BypassBeltInputRequirement, output.BypassBeltInputRequirement)
                     });
                 else outputs.Add(key, output);
             }
@@ -94,7 +101,17 @@ public sealed partial class TransportEditorTab
 
             var connections = new TransportConnections(automaticInputs ? submitted.InputFaces : entriesChanged ? [] : local?.InputFaces ?? [],
                 ordered, distribution, entriesChanged ? inputs : local?.InputPorts, submitted.AllExternalInputs ||
-                (!entriesChanged && local?.AllExternalInputs == true));
+                (!entriesChanged && local?.AllExternalInputs == true),
+                UseFixedLocalOutputPriority: baseline is null ? submitted.UseFixedLocalOutputPriority :
+                    CatalogEdits.Value(baseline.UseFixedLocalOutputPriority, submitted.UseFixedLocalOutputPriority, local?.UseFixedLocalOutputPriority ?? false),
+                RoundRobinSequence: baseline is null ? submitted.RoundRobinSequence :
+                    (baseline.RoundRobinSequence?.SequenceEqual(submitted.RoundRobinSequence ?? []) == true ? local?.RoundRobinSequence : submitted.RoundRobinSequence),
+                RoundRobinStartupSequence: baseline is null ? submitted.RoundRobinStartupSequence :
+                    (baseline.RoundRobinStartupSequence?.SequenceEqual(submitted.RoundRobinStartupSequence ?? []) == true ? local?.RoundRobinStartupSequence : submitted.RoundRobinStartupSequence),
+                InputInterferenceRules: baseline is null ? submitted.InputInterferenceRules :
+                    (baseline.InputInterferenceRules?.SequenceEqual(submitted.InputInterferenceRules ?? []) == true ? local?.InputInterferenceRules : submitted.InputInterferenceRules),
+                DirectInputBlocksExtendedSight: baseline is null ? submitted.DirectInputBlocksExtendedSight :
+                    CatalogEdits.Value(baseline.DirectInputBlocksExtendedSight, submitted.DirectInputBlocksExtendedSight, local?.DirectInputBlocksExtendedSight ?? false));
             var validInputKeys = connections.ResolveInputs(cells).Select(p => (p.Cell, p.Face)).ToHashSet();
             return connections with { BeltInputs = belts.Where(b => validInputKeys.Contains((b.Cell, b.Face))).ToArray() };
         }

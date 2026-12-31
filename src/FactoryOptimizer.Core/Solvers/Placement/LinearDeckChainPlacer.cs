@@ -272,9 +272,9 @@ internal static class LinearDeckChainPlacer
 
         var routingOk = useStacking
             ? RoutePreStackedBays(layout, catalog, pieces, flatBelt, shortBelt, longBelt, stackPacer!,
-                groupMachines, chainHeads, geom, extRecipe, router, routingOptions)
+                groupMachines, chainHeads, geom.RawItemId, geom.LooseBeltRatePerSecond, geom.ExtractorUnitRatePerSecond, router, routingOptions)
             : RouteUnstackedPartitions(layout, catalog, pieces, flatBelt, shortBelt, longBelt,
-                groupMachines, chainHeads, geom, extRecipe, router, routingOptions);
+                groupMachines, chainHeads, geom.RawItemId, geom.EffectiveChainRatePerSecond, geom.ExtractorUnitRatePerSecond, router, routingOptions);
 
         if (!routingOk)
         {
@@ -317,7 +317,7 @@ internal static class LinearDeckChainPlacer
         public List<MergedBranch> MergedBranches { get; } = [];
     }
 
-    private static bool RoutePreStackedBays(
+    internal static bool RoutePreStackedBays(
         FactoryLayout layout,
         FactoryCatalog catalog,
         IReadOnlyList<TransportPieceDef> pieces,
@@ -327,30 +327,35 @@ internal static class LinearDeckChainPlacer
         TransportPieceDef stackPacer,
         List<(ExtractorBayGroup Group, List<MachineInstance> Machines)> groupMachines,
         List<MachineInstance> chainHeads,
-        LayeredChainGeometry geom,
-        RecipeDef extRecipe,
+        string rawItemId,
+        double looseBeltRatePerSecond,
+        double extractorUnitRatePerSecond,
         IRoutingSolver router,
         RoutingOptions routingOptions)
     {
         if (chainHeads.Count == 0) return false;
         double stackerVolumeRate = System.Math.Min(stackPacer.MaxRatePerSecond,
             stackPacer.MaxPackedRatePerSecond ?? double.PositiveInfinity);
-        double maxSubRate = System.Math.Min(geom.LooseBeltRatePerSecond, stackerVolumeRate * stackPacer.StackSize);
+        double maxSubRate = System.Math.Min(looseBeltRatePerSecond, stackerVolumeRate * stackPacer.StackSize);
+        // Bloqueia também células já ocupadas por rotas pré-existentes (ex.: troncos/retiradas do fanout).
         var locked = new HashSet<GridCoord3D>();
-        var rawItem = catalog.Items[geom.RawItemId];
+        foreach (var existingRoute in layout.Routes.Values)
+            foreach (var cell in existingRoute.Cells)
+                locked.Add(cell.Cell);
+        var rawItem = catalog.Items[rawItemId];
         var pieceById = pieces.ToDictionary(p => p.Id, StringComparer.OrdinalIgnoreCase);
 
         // Calcula os sub-grupos de coleta (cada um com 1 empilhador próprio respeitando a vazão solta).
         var subGroups = new List<(ExtractorBayGroup Group, List<MachineInstance> Machines)>();
         foreach (var (group, machines) in groupMachines)
         {
-            double groupRate = machines.Count * geom.ExtractorUnitRatePerSecond;
+            double groupRate = machines.Count * extractorUnitRatePerSecond;
             if (groupRate <= maxSubRate + Eps)
             {
                 subGroups.Add((group, machines));
                 continue;
             }
-            int maxPerSub = System.Math.Max(1, (int)System.Math.Floor(maxSubRate / geom.ExtractorUnitRatePerSecond + 1e-6));
+            int maxPerSub = System.Math.Max(1, (int)System.Math.Floor(maxSubRate / extractorUnitRatePerSecond + 1e-6));
             var ordered = machines
                 .OrderBy(m => group.BeltAxisAlongX ? m.Origin.X : m.Origin.Z)
                 .ToList();
@@ -486,7 +491,7 @@ internal static class LinearDeckChainPlacer
                     foreach (var drops in mineEntries.Values)
                         foreach (var c in drops) locked.Add(c.Cell);
 
-                    double subRate = machines.Count * geom.ExtractorUnitRatePerSecond;
+                    double subRate = machines.Count * extractorUnitRatePerSecond;
                     trunkRequests.Add(new TrunkRequest
                     {
                         Machines = machines,
@@ -629,7 +634,7 @@ internal static class LinearDeckChainPlacer
                         foreach (var drops in mineEntries.Values)
                             foreach (var c in drops) locked.Add(c.Cell);
 
-                        double subRate = machines.Count * geom.ExtractorUnitRatePerSecond;
+                        double subRate = machines.Count * extractorUnitRatePerSecond;
                         trunkRequests.Add(new TrunkRequest
                         {
                             Machines = machines,
@@ -654,7 +659,7 @@ internal static class LinearDeckChainPlacer
             //    desce por uma chaminé vertical compartilhada até a extremidade a montante da faixa perimetral do deck 0.
             if (!placed && group.IsStaggeredPerimeter && group.DeckIndex > 0)
             {
-                double subRate = machines.Count * geom.ExtractorUnitRatePerSecond;
+                double subRate = machines.Count * extractorUnitRatePerSecond;
                 int maxBeltDrop = shortBelt.Connections?.Outputs.Select(o => o.MaxDropSightHeight ?? 9).DefaultIfEmpty(9).Min() ?? 9;
 
                 foreach (var host in trunkRequests)
@@ -796,17 +801,23 @@ internal static class LinearDeckChainPlacer
             }
         }
         foreach (var cell in locked)
+        {
+            if (layout.GetRouteIdsAt(cell).Count > 0) continue;
             maskByCell.TryAdd(cell, new TransportCell(cell, Direction3D.East, Direction3D.East,
                 rawItem.Channel, TransportSegmentKind.BeltOrPipe, shortBelt.Id,
                 CustomChannelId: rawItem.CustomChannelId, PieceOrigin: cell, PieceHeading: Direction3D.East,
                 UnitsPerVolume: 1));
+        }
         var collectorMaskCells = maskByCell.Values.ToList();
-        var dummySrc = trunkRequests[0].Machines[0].GetExternalPorts().First(p => p.Definition.Direction != PortDirection.Input);
-        var dummyTgt = chainHeads[0].GetExternalPorts().First(p => p.Definition.Direction == PortDirection.Input);
-        routingLayout.SetRoute(new TransportRoute("__mask__", geom.RawItemId, rawItem.Channel, 0,
-            dummySrc, dummyTgt, collectorMaskCells, 0, customChannelId: rawItem.CustomChannelId));
+        if (collectorMaskCells.Count > 0)
+        {
+            var dummySrc = trunkRequests[0].Machines[0].GetExternalPorts().First(p => p.Definition.Direction != PortDirection.Input);
+            var dummyTgt = chainHeads[0].GetExternalPorts().First(p => p.Definition.Direction == PortDirection.Input);
+            routingLayout.SetRoute(new TransportRoute("__mask__", rawItemId, rawItem.Channel, 0,
+                dummySrc, dummyTgt, collectorMaskCells, 0, customChannelId: rawItem.CustomChannelId));
+        }
 
-        var packedPackage = new PackageContents(geom.RawItemId, stackPacer.StackSize);
+        var packedPackage = new PackageContents(rawItemId, stackPacer.StackSize);
         var nets = new List<RouteNetRequest>();
         for (int i = 0; i < trunkRequests.Count; i++)
         {
@@ -823,7 +834,7 @@ internal static class LinearDeckChainPlacer
             var pickedPort = targetPorts.OrderBy(p => p.WorldCell.ManhattanDistanceTo(tr.StackerExit.WorldCell)).First();
             nets.Add(new RouteNetRequest(
                 NetId: $"packed-trunk-{i}",
-                ItemId: geom.RawItemId,
+                ItemId: rawItemId,
                 Channel: rawItem.Channel,
                 RequiredRatePerSecond: tr.SubRate / stackPacer.StackSize,
                 SourcePort: tr.StackerExit,
@@ -835,6 +846,7 @@ internal static class LinearDeckChainPlacer
 
         var trunkOpt = routingOptions with
         {
+            TransportPieces = pieces.Where(p => p.TakeUnitsPerVolume == 0).ToArray(),
             AllowIntermediateRoutingLayers = true,
             DisableNegotiationFastFail = true,
             MaxNegotiationIterations = System.Math.Max(routingOptions.MaxNegotiationIterations, 20),
@@ -895,9 +907,9 @@ internal static class LinearDeckChainPlacer
 
                 layout.SetRoute(new TransportRoute(
                     netId: $"line-{m.InstanceId}",
-                    itemId: geom.RawItemId,
+                    itemId: rawItemId,
                     channel: rawItem.Channel,
-                    requiredRatePerSecond: geom.ExtractorUnitRatePerSecond,
+                    requiredRatePerSecond: extractorUnitRatePerSecond,
                     sourcePort: outPort,
                     targetPort: packedTrunk.TargetPort,
                     cells: fullCells,
@@ -938,9 +950,9 @@ internal static class LinearDeckChainPlacer
 
                     layout.SetRoute(new TransportRoute(
                         netId: $"line-{m.InstanceId}",
-                        itemId: geom.RawItemId,
+                        itemId: rawItemId,
                         channel: rawItem.Channel,
-                        requiredRatePerSecond: geom.ExtractorUnitRatePerSecond,
+                        requiredRatePerSecond: extractorUnitRatePerSecond,
                         sourcePort: outPort,
                         targetPort: packedTrunk.TargetPort,
                         cells: fullCells,
@@ -987,7 +999,7 @@ internal static class LinearDeckChainPlacer
         return true;
     }
 
-    private static bool RouteUnstackedPartitions(
+    internal static bool RouteUnstackedPartitions(
         FactoryLayout layout,
         FactoryCatalog catalog,
         IReadOnlyList<TransportPieceDef> pieces,
@@ -996,15 +1008,16 @@ internal static class LinearDeckChainPlacer
         TransportPieceDef? longBelt,
         List<(ExtractorBayGroup Group, List<MachineInstance> Machines)> groupMachines,
         List<MachineInstance> chainHeads,
-        LayeredChainGeometry geom,
-        RecipeDef extRecipe,
+        string rawItemId,
+        double effectiveChainRatePerSecond,
+        double extractorUnitRatePerSecond,
         IRoutingSolver router,
         RoutingOptions routingOptions)
     {
-        var rawItem = catalog.Items[geom.RawItemId];
+        var rawItem = catalog.Items[rawItemId];
         var nets = new List<RouteNetRequest>();
         var allMines = groupMachines.SelectMany(g => g.Machines).ToList();
-        int maxPerChain = System.Math.Max(1, (int)System.Math.Floor(geom.EffectiveChainRatePerSecond / geom.ExtractorUnitRatePerSecond + 1e-6));
+        int maxPerChain = System.Math.Max(1, (int)System.Math.Floor(effectiveChainRatePerSecond / extractorUnitRatePerSecond + 1e-6));
 
         for (int i = 0; i < allMines.Count; i++)
         {
@@ -1022,9 +1035,9 @@ internal static class LinearDeckChainPlacer
             var picked = targetPorts.OrderBy(p => p.WorldCell.ManhattanDistanceTo(outPort.WorldCell)).First();
             nets.Add(new RouteNetRequest(
                 NetId: $"line-{m.InstanceId}",
-                ItemId: geom.RawItemId,
+                ItemId: rawItemId,
                 Channel: rawItem.Channel,
-                RequiredRatePerSecond: geom.ExtractorUnitRatePerSecond,
+                RequiredRatePerSecond: extractorUnitRatePerSecond,
                 SourcePort: outPort,
                 TargetPort: picked,
                 TargetPortOptions: targetPorts,
@@ -1088,7 +1101,7 @@ internal static class LinearDeckChainPlacer
         return cells.Count > 0;
     }
 
-    private static bool TryPlacePieceInBox(
+    internal static bool TryPlacePieceInBox(
         FactoryLayout layout,
         TransportPieceDef piece,
         Direction3D heading,
@@ -1278,7 +1291,7 @@ internal static class LinearDeckChainPlacer
         return true;
     }
 
-    private static List<(ExtractorBayGroup Group, List<ExtractorSlot> Slots)> SelectSlotsForTarget(
+    internal static List<(ExtractorBayGroup Group, List<ExtractorSlot> Slots)> SelectSlotsForTarget(
         IReadOnlyList<ExtractorBayGroup> groups, int targetCount)
     {
         var result = new List<(ExtractorBayGroup, List<ExtractorSlot>)>();
@@ -1294,7 +1307,7 @@ internal static class LinearDeckChainPlacer
         return result;
     }
 
-    private static (List<(RecipeAllocation Alloc, MachineDef Def)> Extractors, List<LinearStageInfo> Stages, string RawItem, string SoldItem)?
+    internal static (List<(RecipeAllocation Alloc, MachineDef Def)> Extractors, List<LinearStageInfo> Stages, string RawItem, string SoldItem)?
         TryExtractLinearChain(FactoryCatalog catalog, ProductionPlan plan, IReadOnlySet<string>? allowedRecipeIds)
     {
         var active = plan.Allocations.Where(a => a.RoundedMachines > 0).ToArray();
@@ -1346,7 +1359,7 @@ internal static class LinearDeckChainPlacer
         return (extAllocs, stages, rawItem, currentItem);
     }
 
-    private static bool TrySelectTransportPieces(
+    internal static bool TrySelectTransportPieces(
         IReadOnlyList<TransportPieceDef> pieces,
         string channelId,
         out TransportPieceDef flatBelt,
@@ -1378,7 +1391,7 @@ internal static class LinearDeckChainPlacer
         return true;
     }
 
-    private static bool CanExtractorDropOne(FactoryLayout layout, MachineDef extDef)
+    internal static bool CanExtractorDropOne(FactoryLayout layout, MachineDef extDef)
     {
         if (FactoryRuleEvaluator.RequiresAdjacentInput(layout, extDef.Id, Direction3D.East, extDef.Tags) ||
             FactoryRuleEvaluator.RequiresAdjacentInput(layout, extDef.Id, Direction3D.West, extDef.Tags) ||
@@ -1393,7 +1406,7 @@ internal static class LinearDeckChainPlacer
         return sight is null || sight >= 1;
     }
 
-    private static int? GetPerimeterHeight(BoundingBox3D bounds, int firstDeckY, int deckCount, bool allowDropOne)
+    internal static int? GetPerimeterHeight(BoundingBox3D bounds, int firstDeckY, int deckCount, bool allowDropOne)
     {
         // Num único andar, manter a fileira lateral na mesma altura libera espaço para retornar sob a esteira.
         int height = deckCount == 1 ? firstDeckY : firstDeckY - 1;
@@ -1441,7 +1454,7 @@ internal static class LinearDeckChainPlacer
             exactByM, roundByM, empty, empty, flows, 0, 0, 0, targetRates: targets);
     }
 
-    private static bool IsBoxFree(FactoryLayout layout, BoundingBox3D box, HashSet<GridCoord3D> locked)
+    internal static bool IsBoxFree(FactoryLayout layout, BoundingBox3D box, HashSet<GridCoord3D> locked)
     {
         if (!layout.Space.Contains(box) || layout.Space.IntersectsAnyAnchor(box))
             return false;
@@ -1456,7 +1469,7 @@ internal static class LinearDeckChainPlacer
         return true;
     }
 
-    private static bool IsValidPlaceable(MachineInstance inst, FactoryLayout layout)
+    internal static bool IsValidPlaceable(MachineInstance inst, FactoryLayout layout)
     {
         var box = inst.Bounds;
         if (!layout.Space.Contains(box) || layout.Space.IntersectsAnyAnchor(box)) return false;
@@ -1468,7 +1481,7 @@ internal static class LinearDeckChainPlacer
         return true;
     }
 
-    private static void AddBoxCells(HashSet<GridCoord3D> set, BoundingBox3D box)
+    internal static void AddBoxCells(HashSet<GridCoord3D> set, BoundingBox3D box)
     {
         for (int y = box.Min.Y; y < box.MaxExclusive.Y; y++)
             for (int z = box.Min.Z; z < box.MaxExclusive.Z; z++)
@@ -1476,7 +1489,7 @@ internal static class LinearDeckChainPlacer
                     set.Add(new GridCoord3D(x, y, z));
     }
 
-    private static int SpanAlong(IReadOnlyList<GridCoord3D> cells, bool axisX) =>
+    internal static int SpanAlong(IReadOnlyList<GridCoord3D> cells, bool axisX) =>
         axisX
             ? cells.Max(c => c.X) - cells.Min(c => c.X) + 1
             : cells.Max(c => c.Z) - cells.Min(c => c.Z) + 1;

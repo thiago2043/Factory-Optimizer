@@ -35,7 +35,11 @@ public sealed class Stage44MultiRegionBusTests
             new ProductionRequest(new Dictionary<string, double> { ["diamond charm"] = 5 }));
         var pieces = catalog.TransportPieces.Values.ToArray();
         var options = RoutingOptions.FromPhysics(reference.Physics) with { TransportPieces = pieces };
-        var bus = SidePickupBusPlacer.TryBuild(catalog, plan, reference.Space, reference.Ruleset,
+        var singleRegion = new BoundingBox3D(GridCoord3D.Zero, new GridCoord3D(30, 14, 30));
+        var singleSpace = new BuildSpace(
+            [singleRegion],
+            fixedAnchors: reference.Space.FixedAnchors.Where(a => a.IsAutoPlaced || singleRegion.Contains(a.Bounds)).ToArray());
+        var bus = SidePickupBusPlacer.TryBuild(catalog, plan, singleSpace, reference.Ruleset,
             new PlacementOptions { Physics = reference.Physics }, options, compactCorridor: true);
         Assert.NotNull(bus);
         Assert.Equal(5, bus!.ReservedBusZones[0].Size.Z);

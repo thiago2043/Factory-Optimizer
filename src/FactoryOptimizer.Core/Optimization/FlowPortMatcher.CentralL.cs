@@ -542,15 +542,22 @@ public static partial class FlowPortMatcher
             var cur = CentralLChainCursor.FromPort(src);
             if (!AddFlatRun(cs, own, ref cost, ref cur, ox + 39, ox + 34, true, oz + 28, oy + 2, W, stackSize, false, "pre1-f1"))
                 return null;
-            // Saída primária em West é Z=29 (sem porta em Final1); seleciona explicitamente Z=28.
-            if (!TrySelectMatchingExit(cs, ref cur, p => p.ExternalNeighborCell == G(33, oy + 2, 28), out _))
+            var dstOpt = FindMachineInput(spec.Final1, G(33, oy, 29), U)
+                ?? FindMachineInput(spec.Final1, G(33, oy, 28), U);
+            if (dstOpt is not { } dst)
             {
-                OptimizationRunContext.Log($"CENTRAL_L missing Pre1->Final1 exit at {G(33, oy + 2, 28)}");
+                OptimizationRunContext.Log($"CENTRAL_L missing Final1 input at {G(33, oy, 28)}..{G(33, oy, 29)}");
                 return null;
             }
-            if (FindMachineInput(spec.Final1, G(33, oy, 28), U) is not { } dst)
+            var dropCell = G(33, oy + 2, dst.WorldCell.Z - oz);
+            if (dropCell.Y >= spec.Final1.Bounds.MaxExclusive.Y)
             {
-                OptimizationRunContext.Log($"CENTRAL_L missing Final1 input at {G(33, oy, 28)}");
+                if (!AddFreefall(cs, own, ref cost, ref cur, dropCell, spec.Final1.Bounds.MaxExclusive.Y, pre1Ch, stackSize, false, "pre1-f1-drop"))
+                    return null;
+            }
+            else if (!TrySelectMatchingExit(cs, ref cur, p => p.ExternalNeighborCell == dropCell, out _))
+            {
+                OptimizationRunContext.Log($"CENTRAL_L missing Pre1->Final1 exit at {dropCell}");
                 return null;
             }
             CommitRoute(new TransportRoute("central-pre1-final1", pre1OutItem, pre1Ch, chain1Rate / stackSize,
@@ -581,14 +588,22 @@ public static partial class FlowPortMatcher
                 !AddPiece(cs, own, ref cost, ref cur, belt1, N, B(23, oy + 2, 35, 2, 1, 1), stackSize, false, "p0f0-n2") ||
                 !AddPiece(cs, own, ref cost, ref cur, belt1, E, B(24, oy + 2, 33, 1, 1, 2), stackSize, false, "p0f0-e1"))
                 return null;
-            if (!TrySelectMatchingExit(cs, ref cur, p => p.ExternalNeighborCell == G(25, oy + 2, 33), out _))
+            var dstOpt = FindMachineInput(spec.Final0, G(25, oy, 34), U)
+                ?? FindMachineInput(spec.Final0, G(25, oy, 33), U);
+            if (dstOpt is not { } dst)
             {
-                OptimizationRunContext.Log($"CENTRAL_L missing Pre0->Final0 exit at {G(25, oy + 2, 33)}");
+                OptimizationRunContext.Log($"CENTRAL_L missing Final0 input at {G(25, oy, 33)}..{G(25, oy, 34)}");
                 return null;
             }
-            if (FindMachineInput(spec.Final0, G(25, oy, 33), U) is not { } dst)
+            var dropCell = G(25, oy + 2, dst.WorldCell.Z - oz);
+            if (dropCell.Y >= spec.Final0.Bounds.MaxExclusive.Y)
             {
-                OptimizationRunContext.Log($"CENTRAL_L missing Final0 input at {G(25, oy, 33)}");
+                if (!AddFreefall(cs, own, ref cost, ref cur, dropCell, spec.Final0.Bounds.MaxExclusive.Y, pre0Ch, stackSize, false, "p0f0-drop"))
+                    return null;
+            }
+            else if (!TrySelectMatchingExit(cs, ref cur, p => p.ExternalNeighborCell == dropCell, out _))
+            {
+                OptimizationRunContext.Log($"CENTRAL_L missing Pre0->Final0 exit at {dropCell}");
                 return null;
             }
             CommitRoute(new TransportRoute("central-pre0-final0", pre0OutItem, pre0Ch, chain0Rate / stackSize,
@@ -653,13 +668,13 @@ public static partial class FlowPortMatcher
             CommitRoute(new TransportRoute("trunk-a", spec.Item0, ch0, chain0Rate / stackSize, src, dst, cs, cost, package: pkg0));
         }
 
-        // 3b. trunk-b: Final1(rot=0, saída secundária em (34,0,27)) -> Corredor 2(Y=2) -> C1(Y=0) -> SW(Y=1) -> rampa -> ColE[0](Y=1, Item1).
+        // 3b. trunk-b: Final1(rot=0, saída Leste em Z=26..27) -> Corredor 2(Y=2) -> C1(Y=0) -> SW(Y=1) -> rampa -> ColE[0](Y=1, Item1).
         var final1Outs = spec.Final1.GetExternalPorts().Where(p => p.Definition.Direction != PortDirection.Input).ToArray();
         var trunkBSrc = TransportTopology.OrderMachineOutputs(candidate, spec.Final1, final1Outs)
-            .FirstOrDefault(p => p.ExternalNeighborCell == G(34, oy, 27));
+            .FirstOrDefault(p => p.ExternalNeighborCell == G(34, oy, 27) || p.ExternalNeighborCell == G(34, oy, 26));
         if (trunkBSrc.Definition is null)
         {
-            OptimizationRunContext.Log($"CENTRAL_L missing Final1 East output at {G(34, oy, 27)}");
+            OptimizationRunContext.Log($"CENTRAL_L missing Final1 East output at {G(34, oy, 26)}..{G(34, oy, 27)}");
             return null;
         }
         {

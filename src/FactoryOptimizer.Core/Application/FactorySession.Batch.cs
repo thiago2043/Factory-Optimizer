@@ -74,9 +74,11 @@ public sealed partial class FactorySession
 
     public void ReplaceTerrainBatch(BuildSpace space, string description)
     {
-        var rules = Ruleset is Voxel3DRuleset voxel && space.OverallBounds.MaxExclusive.Y > voxel.MaxHeightY
-            ? new Voxel3DRuleset(voxel.Name, space.OverallBounds.MaxExclusive.Y, voxel.SupportsFreefall, voxel.RequireGroundOrSupport, voxel.Gravity)
-            : Ruleset;
+        var rules = !Ruleset.Is3D && space.OverallBounds.MaxExclusive.Y > 1
+            ? new Voxel3DRuleset("3D Voxel Customizado", space.OverallBounds.MaxExclusive.Y)
+            : Ruleset is Voxel3DRuleset voxel && space.OverallBounds.MaxExclusive.Y > voxel.MaxHeightY
+                ? new Voxel3DRuleset(voxel.Name, space.OverallBounds.MaxExclusive.Y, voxel.SupportsFreefall, voxel.RequireGroundOrSupport, voxel.Gravity)
+                : Ruleset;
         ApplyBatch((Space: BuildSpace, Rules: Ruleset), (Space: space, Rules: rules), updated =>
         {
             BuildSpace = updated.Space;

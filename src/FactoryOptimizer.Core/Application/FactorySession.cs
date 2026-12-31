@@ -21,6 +21,9 @@ public sealed partial class FactorySession
     private readonly IPlotProfitOptimizer _plotProfitOptimizer;
     private (DateTime ModifiedAt, long Length)? _savedFileVersion;
 
+    private readonly List<SavedTerrain> _savedTerrains = [];
+    public IReadOnlyList<SavedTerrain> SavedTerrains => _savedTerrains;
+    public string? ActiveTerrainName { get; private set; }
     public FactoryCatalog Catalog { get; private set; }
     public GameRuleset Ruleset { get; private set; }
     public BuildSpace BuildSpace { get; private set; }
@@ -124,6 +127,8 @@ public sealed partial class FactorySession
         BuildSpace = BuildSpace.FromBox(box);
         Physics = PhysicsConfig.Default with { AllowDirectCoupling = false };
         MinimumActiveMachines = [];
+        if (!cloneCurrentCatalog) _savedTerrains.Clear();
+        ActiveTerrainName = null;
         ActiveProfileName = cleanName;
         IsBuiltInPreset = false;
         CurrentFilePath = null;
@@ -159,6 +164,8 @@ public sealed partial class FactorySession
         BuildSpace = preset.EffectiveBuildSpace;
         Physics = preset.DefaultPhysics ?? (PhysicsConfig.Default with { MaxBeltRatePerSecond = preset.DefaultMaxBeltRate });
         MinimumActiveMachines = [];
+        _savedTerrains.Clear();
+        ActiveTerrainName = null;
         ActiveProfileName = preset.DisplayName;
         IsBuiltInPreset = true;
         CurrentFilePath = null;
@@ -238,6 +245,7 @@ public void ResizePrimaryPlot(int sizeX, int sizeY, int sizeZ, GameRuleset? upda
         }
 
         HasUnsavedChanges = true;
+        ActiveTerrainName = null;
         RebuildActiveLayoutPreservingEntities();
         Notify($"Plot redimensionada para {sizeX}x{sizeY}x{sizeZ} (preservando {BuildSpace.FixedAnchors.Count} âncora(s) e {BuildSpace.Platforms.Count} plataforma(s)).");
     }
@@ -257,6 +265,7 @@ public void ResizePrimaryPlot(int sizeX, int sizeY, int sizeZ, GameRuleset? upda
         }
 
         HasUnsavedChanges = true;
+        ActiveTerrainName = null;
         RebuildActiveLayoutPreservingEntities();
         Notify($"Região permitida #{index + 1} atualizada: {updatedRegion.Min} -> {updatedRegion.Size.X}x{updatedRegion.Size.Y}x{updatedRegion.Size.Z}.");
         return true;
@@ -317,6 +326,7 @@ public void ResizePrimaryPlot(int sizeX, int sizeY, int sizeZ, GameRuleset? upda
     {
         BuildSpace = BuildSpace.WithAddedRegion(region);
         HasUnsavedChanges = true;
+        ActiveTerrainName = null;
         RebuildActiveLayoutPreservingEntities();
         Notify($"Região permitida adicionada: {region.Min} + {region.Size}.");
     }
@@ -330,6 +340,7 @@ public void ResizePrimaryPlot(int sizeX, int sizeY, int sizeZ, GameRuleset? upda
         list.RemoveAt(index);
         BuildSpace = new BuildSpace(list, BuildSpace.BlockedRegions, BuildSpace.FixedAnchors, BuildSpace.Platforms);
         HasUnsavedChanges = true;
+        ActiveTerrainName = null;
         RebuildActiveLayoutPreservingEntities();
         Notify($"Região permitida #{index + 1} removida.");
         return true;
@@ -344,6 +355,7 @@ public void ResizePrimaryPlot(int sizeX, int sizeY, int sizeZ, GameRuleset? upda
         }
         BuildSpace = BuildSpace.WithBlockedRegion(blocked);
         HasUnsavedChanges = true;
+        ActiveTerrainName = null;
         RebuildActiveLayoutPreservingEntities();
         Notify($"Zona bloqueada adicionada: {blocked.Min} + {blocked.Size}.");
     }
@@ -355,6 +367,7 @@ public void ResizePrimaryPlot(int sizeX, int sizeY, int sizeZ, GameRuleset? upda
         var list = BuildSpace.BlockedRegions.Where((b, i) => i != index && b != target).ToList();
         BuildSpace = new BuildSpace(BuildSpace.AllowedRegions, list, BuildSpace.FixedAnchors, BuildSpace.Platforms);
         HasUnsavedChanges = true;
+        ActiveTerrainName = null;
         RebuildActiveLayoutPreservingEntities();
         Notify($"Zona bloqueada #{index + 1} removida.");
         return true;
@@ -365,8 +378,68 @@ public void ResizePrimaryPlot(int sizeX, int sizeY, int sizeZ, GameRuleset? upda
         if (BuildSpace.BlockedRegions.Count == 0) return false;
         BuildSpace = new BuildSpace(BuildSpace.AllowedRegions, Array.Empty<BoundingBox3D>(), BuildSpace.FixedAnchors, BuildSpace.Platforms);
         HasUnsavedChanges = true;
+        ActiveTerrainName = null;
         RebuildActiveLayoutPreservingEntities();
         Notify("Todas as zonas bloqueadas foram removidas.");
+        return true;
+    }
+
+    // --------------------------------------------------------------------------
+    // TERRENOS SALVOS (REUTILIZÁVEIS)
+    // --------------------------------------------------------------------------
+
+    public SavedTerrain SaveCurrentTerrain(string name, bool includeAnchors = false)
+    {
+        var terrain = SavedTerrain.CaptureFrom(name, BuildSpace, includeAnchors);
+        UpsertSavedTerrain(terrain, markAsUnsaved: true);
+        ActiveTerrainName = terrain.Name;
+        Notify($"Terreno salvo: {terrain.Name} ({terrain.DescribeSummary()}).");
+        return terrain;
+    }
+
+    public void UpsertSavedTerrain(SavedTerrain terrain, bool markAsUnsaved = true)
+    {
+        ArgumentNullException.ThrowIfNull(terrain);
+        int idx = _savedTerrains.FindIndex(t => string.Equals(t.Name, terrain.Name, StringComparison.OrdinalIgnoreCase));
+        if (idx >= 0) _savedTerrains[idx] = terrain;
+        else _savedTerrains.Add(terrain);
+
+        if (markAsUnsaved)
+            HasUnsavedChanges = true;
+        StateChanged?.Invoke();
+    }
+
+    public bool DeleteSavedTerrain(string name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return false;
+        string cleanName = name.Trim();
+        int removed = _savedTerrains.RemoveAll(t => string.Equals(t.Name, cleanName, StringComparison.OrdinalIgnoreCase));
+        if (removed == 0) return false;
+
+        if (string.Equals(ActiveTerrainName, cleanName, StringComparison.OrdinalIgnoreCase))
+            ActiveTerrainName = null;
+
+        HasUnsavedChanges = true;
+        Notify($"Terreno removido: {cleanName}.");
+        return true;
+    }
+
+    public void ApplySavedTerrain(SavedTerrain terrain)
+    {
+        ArgumentNullException.ThrowIfNull(terrain);
+        var nextSpace = terrain.ApplyTo(BuildSpace);
+        ReplaceTerrainBatch(nextSpace, $"Aplicar terreno '{terrain.Name}'");
+        ActiveTerrainName = terrain.Name;
+        Notify($"Terreno aplicado: {terrain.Name} ({terrain.DescribeSummary()}).");
+    }
+
+    public bool ApplySavedTerrainByName(string name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return false;
+        var terrain = _savedTerrains.FirstOrDefault(t => string.Equals(t.Name, name.Trim(), StringComparison.OrdinalIgnoreCase));
+        if (terrain is null) return false;
+
+        ApplySavedTerrain(terrain);
         return true;
     }
 
@@ -504,7 +577,8 @@ public void ResizePrimaryPlot(int sizeX, int sizeY, int sizeZ, GameRuleset? upda
                 machine.Buffers.Values.Any(buffer => buffer.InitialItems?.Any(item => References(item.ItemId, id)) == true)) ||
             Catalog.TransportPieces.Values.Any(piece => Matches(piece.BuildCost.Keys)) ||
             BuildSpace.FixedAnchors.Any(anchor => anchor.Ports.Any(port => FilterReferences(port.ItemFilter, id))) ||
-            ActiveLayout?.Routes.Values.Any(route => route.ItemId == id || route.Package?.ItemId == id) == true;
+            ActiveLayout?.Routes.Values.Any(route => route.ItemId == id || route.Package?.ItemId == id ||
+                route.Cells.Any(c => string.Equals(c.FilteredItemId, id, StringComparison.OrdinalIgnoreCase))) == true;
     }
 
     public void UpsertMachine(MachineDef machine, string? previousId = null)
@@ -768,7 +842,7 @@ public void ResizePrimaryPlot(int sizeX, int sizeY, int sizeZ, GameRuleset? upda
                 tp.IsSplitter, tp.IsMerger, tp.IsFilter, tp.IsTeleporter, tp.OutputRateCap, tp.AllowsTurns,
                 tp.Connections, tp.AllowedHeadings, tp.MaxPackedRatePerSecond, tp.MaxMixedRatePerSecond,
                 tp.ColorHex, tp.StackSize, tp.Paint.Select(e => new VoxelPaint(e.Key, e.Value)),
-                tp.BufferCapacity, tp.TakeUnitsPerVolume, tp.Tags.Values));
+                tp.BufferCapacity, tp.TakeUnitsPerVolume, tp.Tags.Values, tp.FilterRetentionUnits));
         }
 
         // 5. Ancoras fixas (filtros de portas)
@@ -804,11 +878,21 @@ public void ResizePrimaryPlot(int sizeX, int sizeY, int sizeZ, GameRuleset? upda
             {
                 bool itemMatch = string.Equals(r.ItemId, oldId, StringComparison.OrdinalIgnoreCase);
                 bool pkgMatch = r.Package is not null && string.Equals(r.Package.ItemId, oldId, StringComparison.OrdinalIgnoreCase);
-                if (!itemMatch && !pkgMatch) continue;
+                bool filterChanged = false;
+                var nextCells = r.Cells;
+                if (r.Cells.Any(c => string.Equals(c.FilteredItemId, oldId, StringComparison.OrdinalIgnoreCase)))
+                {
+                    filterChanged = true;
+                    nextCells = r.Cells.Select(c =>
+                        string.Equals(c.FilteredItemId, oldId, StringComparison.OrdinalIgnoreCase)
+                            ? c with { FilteredItemId = newId }
+                            : c).ToList();
+                }
+                if (!itemMatch && !pkgMatch && !filterChanged) continue;
                 var newPkg = pkgMatch ? new PackageContents(newId, r.Package!.Quantity) : r.Package;
                 ActiveLayout.SetRoute(new TransportRoute(
                     r.NetId, itemMatch ? newId : r.ItemId, r.Channel, r.RequiredRatePerSecond,
-                    r.SourcePort, r.TargetPort, r.Cells, r.TotalCost, r.IsDirectCoupling,
+                    r.SourcePort, r.TargetPort, nextCells, r.TotalCost, r.IsDirectCoupling,
                     r.CustomChannelId, r.PlacedObjectCount, newPkg));
             }
         }
@@ -954,7 +1038,8 @@ public void ResizePrimaryPlot(int sizeX, int sizeY, int sizeZ, GameRuleset? upda
             throw new IOException("O arquivo mudou fora desta janela. Use Salvar arquivo para gravar suas alterações em outra cópia.");
         var doc = new ProjectDocument(ActiveProfileName, Catalog, Ruleset, BuildSpace, ActiveLayout, Physics)
         {
-            MinimumActiveMachines = MinimumActiveMachines
+            MinimumActiveMachines = MinimumActiveMachines,
+            SavedTerrains = _savedTerrains.ToArray()
         };
         _repository.SaveToFile(fullPath, doc);
         CurrentFilePath = fullPath;
@@ -975,6 +1060,9 @@ public void ResizePrimaryPlot(int sizeX, int sizeY, int sizeZ, GameRuleset? upda
         BuildSpace = doc.BuildSpace;
         Physics = doc.Physics;
         MinimumActiveMachines = doc.MinimumActiveMachines;
+        _savedTerrains.Clear();
+        _savedTerrains.AddRange(doc.SavedTerrains);
+        ActiveTerrainName = null;
         IsBuiltInPreset = false;
         CurrentFilePath = fullPath;
         _savedFileVersion = ReadFileVersion(fullPath);
@@ -1472,6 +1560,90 @@ public bool TryPlaceManualTransport(
         LatestValidation = _validator.Validate(ActiveLayout, Catalog.TransportPieces.Values, Catalog);
         string label = anchorSeg?.PieceId ?? "transporte";
         Notify($"Removido '{label}' em {cell} (Ctrl+Z desfaz).");
+        return true;
+    }
+
+    public string? GetTransportFilteredItemAt(GridCoord3D cell, out bool isFilterPiece)
+    {
+        isFilterPiece = false;
+        if (ActiveLayout is null) return null;
+        foreach (var rid in ActiveLayout.GetRouteIdsAt(cell))
+        {
+            if (!ActiveLayout.Routes.TryGetValue(rid, out var route)) continue;
+            var seg = route.Cells.FirstOrDefault(c => c.Cell == cell && c.Kind != TransportSegmentKind.MachineBypass);
+            if (seg.PieceId is null || !Catalog.TransportPieces.TryGetValue(seg.PieceId, out var piece) || !piece.IsFilter)
+                continue;
+            isFilterPiece = true;
+            return seg.FilteredItemId;
+        }
+        return null;
+    }
+
+    public bool TrySetTransportFilteredItem(GridCoord3D cell, string? itemId)
+    {
+        if (ActiveLayout is null) return false;
+        string? normalizedItem = string.IsNullOrWhiteSpace(itemId) ? null : TagSet.NormalizeId(itemId);
+        if (normalizedItem is not null && !Catalog.Items.ContainsKey(normalizedItem))
+        {
+            StatusMessage?.Invoke($"Item '{itemId}' não encontrado no catálogo.");
+            return false;
+        }
+
+        TransportCell? anchorSeg = null;
+        foreach (var rid in ActiveLayout.GetRouteIdsAt(cell))
+        {
+            if (!ActiveLayout.Routes.TryGetValue(rid, out var route)) continue;
+            var seg = route.Cells.FirstOrDefault(c => c.Cell == cell && c.Kind != TransportSegmentKind.MachineBypass);
+            if (seg.PieceId is null || !Catalog.TransportPieces.TryGetValue(seg.PieceId, out var piece) || !piece.IsFilter)
+                continue;
+            anchorSeg = seg;
+            break;
+        }
+
+        if (anchorSeg is not { PieceId: { } targetPieceId } targetSeg)
+        {
+            StatusMessage?.Invoke("A célula selecionada não pertence a um container de filtro.");
+            return false;
+        }
+
+        var before = new List<TransportRoute>();
+        var after = new List<TransportRoute>();
+        foreach (var route in ActiveLayout.Routes.Values)
+        {
+            bool changed = false;
+            var nextCells = new List<TransportCell>(route.Cells.Count);
+            foreach (var c in route.Cells)
+            {
+                bool sameInst = c.Kind != TransportSegmentKind.MachineBypass &&
+                    string.Equals(c.PieceId, targetPieceId, StringComparison.OrdinalIgnoreCase) &&
+                    c.PieceOrigin == targetSeg.PieceOrigin &&
+                    c.PieceHeading == targetSeg.PieceHeading &&
+                    (targetSeg.PieceOrigin.HasValue || c.Cell == targetSeg.Cell);
+                if (sameInst && !string.Equals(c.FilteredItemId, normalizedItem, StringComparison.OrdinalIgnoreCase))
+                {
+                    changed = true;
+                    nextCells.Add(c with { FilteredItemId = normalizedItem });
+                }
+                else
+                {
+                    nextCells.Add(c);
+                }
+            }
+            if (!changed) continue;
+            before.Add(route);
+            after.Add(new TransportRoute(
+                route.NetId, route.ItemId, route.Channel, route.RequiredRatePerSecond,
+                route.SourcePort, route.TargetPort, nextCells, route.TotalCost,
+                route.IsDirectCoupling, route.CustomChannelId, route.PlacedObjectCount, route.Package));
+        }
+
+        if (before.Count == 0) return false;
+
+        string label = normalizedItem ?? "Automático (1º item)";
+        History.Execute(new ReplaceRoutesCommand(ActiveLayout, before, after, $"Configurar filtro '{label}' em {cell}"));
+        HasUnsavedChanges = true;
+        LatestValidation = _validator.Validate(ActiveLayout, Catalog.TransportPieces.Values, Catalog);
+        Notify($"Filtro em {cell} configurado para: {label}.");
         return true;
     }
 

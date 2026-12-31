@@ -99,9 +99,23 @@ public static class FactoryRuleEvaluator
         return null;
     }
 
-    public static bool ReversesOutputPriority(FactoryLayout? layout, string subjectId, Direction3D heading, TagSet? subjectTags = null) =>
-        layout?.Physics.FactoryRules?.Any(rule => rule.Effect == FactoryRuleEffect.ReverseOutputPriority &&
-            Matches(rule.SubjectId, subjectId, subjectTags) && MatchesHeading(rule, heading) && MatchesGrid(rule.Condition, layout.Ruleset)) == true;
+    public static bool IgnoresGlobalOutputPriority(FactoryLayout? layout, string subjectId, Direction3D heading, TagSet? subjectTags = null)
+    {
+        if (layout?.Physics.FactoryRules is not { Count: > 0 } rules) return false;
+        var winning = rules.LastOrDefault(rule =>
+            (rule.Effect is FactoryRuleEffect.IgnoreGlobalOutputPriority or FactoryRuleEffect.PreferLeftOutput or FactoryRuleEffect.PreferRightOutput) &&
+            MatchesHeading(rule, heading) && MatchesGrid(rule.Condition, layout.Ruleset) && Matches(rule.SubjectId, subjectId, subjectTags));
+        return winning?.Effect == FactoryRuleEffect.IgnoreGlobalOutputPriority;
+    }
+
+    public static bool ReversesOutputPriority(FactoryLayout? layout, string subjectId, Direction3D heading, TagSet? subjectTags = null)
+    {
+        if (layout?.Physics.FactoryRules is not { Count: > 0 } rules) return false;
+        var winning = rules.LastOrDefault(rule =>
+            (rule.Effect is FactoryRuleEffect.ReverseOutputPriority or FactoryRuleEffect.IgnoreGlobalOutputPriority) &&
+            MatchesHeading(rule, heading) && MatchesGrid(rule.Condition, layout.Ruleset) && Matches(rule.SubjectId, subjectId, subjectTags));
+        return winning?.Effect == FactoryRuleEffect.ReverseOutputPriority;
+    }
 
     // Uma saída pode apontar para o lado oposto ao eixo local da peça, como numa rampa de descida.
     internal static IEnumerable<T> OrderByOutputSide<T>(FactoryLayout? layout, string subjectId, TagSet? tags,
@@ -118,9 +132,9 @@ public static class FactoryRuleEvaluator
             var face = group.Key;
             if (face.IsVertical() || group.Count() < 2) continue;
             var rule = rules.LastOrDefault(r =>
-                (r.Effect is FactoryRuleEffect.PreferLeftOutput or FactoryRuleEffect.PreferRightOutput) &&
+                (r.Effect is FactoryRuleEffect.PreferLeftOutput or FactoryRuleEffect.PreferRightOutput or FactoryRuleEffect.IgnoreGlobalOutputPriority) &&
                 MatchesHeading(r, face) && MatchesGrid(r.Condition, layout.Ruleset) && Matches(r.SubjectId, subjectId, tags));
-            if (rule is null) continue;
+            if (rule is null || rule.Effect == FactoryRuleEffect.IgnoreGlobalOutputPriority) continue;
             var side = face.RotateClockwiseY(rule.Effect == FactoryRuleEffect.PreferRightOutput ? 1 : -1).ToUnitVector();
             var sorted = group.Select(i => ports[i]).OrderByDescending(port =>
             {
